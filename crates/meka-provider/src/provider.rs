@@ -4,9 +4,9 @@
 //! A backend is named for the wire protocol it speaks, not for a vendor or an auth method, because
 //! neither of those identifies the request shape: one vendor serves several protocols (OpenAI has
 //! both Chat Completions and Responses) and one protocol is served by many vendors (`/v1/messages`
-//! by Anthropic, LiteLLM, Databricks, Ollama, …). The two subscription backends carry a vendor name
-//! instead, because what they select is a billing relationship whose endpoint and client shape come
-//! with it.
+//! by Anthropic, LiteLLM, Databricks, Ollama, …). A product backend carries the product's name
+//! instead, because what it selects is a billing relationship whose endpoint and client shape come
+//! with it; OpenCode Go is one product served over all three wires.
 
 // A test panics on failure by design, so the workspace's `[workspace.lints.clippy]` panic lints
 // are relaxed for test builds alone.
@@ -34,6 +34,8 @@ pub(crate) mod credential;
 #[cfg(any(debug_assertions, feature = "mock-provider"))]
 pub mod mock;
 pub mod openai;
+/// The OpenCode Go gateway: the session header its endpoints require, and its usage endpoint.
+pub(crate) mod opencode;
 /// Backoff policy for retrying [`meka_base::error::MekaError::RetryableProvider`] failures.
 pub mod retry;
 pub(crate) mod sse;
@@ -91,6 +93,8 @@ pub(crate) const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub(crate) const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 /// See [`DEFAULT_ANTHROPIC_BASE_URL`].
 pub(crate) const DEFAULT_CHATGPT_BASE_URL: &str = "https://chatgpt.com";
+/// See [`DEFAULT_ANTHROPIC_BASE_URL`].
+pub(crate) const DEFAULT_OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 
 /// The default endpoint for `backend`.
 pub fn default_base_url(backend: Backend) -> &'static str {
@@ -98,6 +102,9 @@ pub fn default_base_url(backend: Backend) -> &'static str {
         Backend::AnthropicMessages | Backend::ClaudeSubscription => DEFAULT_ANTHROPIC_BASE_URL,
         Backend::OpenAiChatCompletions | Backend::OpenAiResponses => DEFAULT_OPENAI_BASE_URL,
         Backend::ChatGptSubscription => DEFAULT_CHATGPT_BASE_URL,
+        Backend::OpenCodeGo | Backend::OpenCodeGoResponses | Backend::OpenCodeGoMessages => {
+            DEFAULT_OPENCODE_GO_BASE_URL
+        }
     }
 }
 
@@ -550,9 +557,9 @@ pub trait Provider: Send + Sync {
     ) -> Result<()>;
 
     /// Fetch the account's current rate-limit usage (session / weekly windows and reset times).
-    /// Returns `Ok(None)` for a backend with no per-account usage endpoint, which is every API-key
-    /// backend; the subscription backends override this. Errors propagate so the caller can surface
-    /// a refresh failure rather than silently showing nothing.
+    /// Returns `Ok(None)` for a backend with no per-account usage endpoint; the subscription
+    /// backends and OpenCode Go override this. Errors propagate so the caller can surface a refresh
+    /// failure rather than silently showing nothing.
     async fn fetch_usage(&self) -> Result<Option<AccountUsage>> {
         Ok(None)
     }

@@ -254,3 +254,81 @@ fn an_unconfigured_effort_omits_the_effort() {
     // An empty system prompt sends no `instructions` rather than an empty one.
     assert!(body.get("instructions").is_none(), "{body}");
 }
+
+/// An `opencode-go-responses` stream stamps the conversation's id into `x-opencode-session`
+/// (both `complete` and `stream` route through `authenticated_request`, so one wire test
+/// covers the shared site).
+#[tokio::test]
+async fn an_opencode_go_responses_stream_carries_the_session_header() {
+    let (local, head_receiver) = crate::opencode::mock_endpoint_capturing_the_head().await;
+    let provider = OpenAiResponsesProvider::from_settings(
+        "test-key".to_string(),
+        crate::ProviderBuilder::new(
+            meka_base::config::Backend::OpenCodeGoResponses,
+            meka_store::AuthCredential::ApiKey("test-key".to_string()),
+            "gpt-5.6-luna".to_string(),
+        )
+        .base_url(Some(format!("http://{local}")))
+        .opencode(),
+    )
+    .expect("provider");
+    let session_id = uuid::Uuid::new_v4();
+    let (sender, _receiver) = mpsc::channel(8);
+    if let Ok(()) = provider
+        .stream(
+            CompletionRequest::new("", &[Message::user("hello")], &[]).attributed(
+                crate::Attribution {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                },
+            ),
+            sender,
+            CancellationToken::new(),
+        )
+        .await
+    {
+        panic!("a 400 from the endpoint must not read as a completed stream");
+    }
+    let head = head_receiver.await.expect("the mock saw the request");
+    assert!(
+        head.lines()
+            .any(|line| line == format!("x-opencode-session: {session_id}")),
+        "the stream must carry the session; head:\n{head}"
+    );
+}
+
+/// The generic backend sends what it always sent.
+#[tokio::test]
+async fn a_generic_responses_request_carries_no_session_header() {
+    let (local, head_receiver) = crate::opencode::mock_endpoint_capturing_the_head().await;
+    let provider = OpenAiResponsesProvider::from_settings(
+        "test-key".to_string(),
+        crate::ProviderBuilder::new(
+            meka_base::config::Backend::OpenAiResponses,
+            meka_store::AuthCredential::ApiKey("test-key".to_string()),
+            "gpt-5.6-sol".to_string(),
+        )
+        .base_url(Some(format!("http://{local}"))),
+    )
+    .expect("provider");
+    let (sender, _receiver) = mpsc::channel(8);
+    if let Ok(()) = provider
+        .stream(
+            CompletionRequest::new("", &[Message::user("hello")], &[]),
+            sender,
+            CancellationToken::new(),
+        )
+        .await
+    {
+        panic!("a 400 from the endpoint must not read as a completed stream");
+    }
+    let head = head_receiver.await.expect("the mock saw the request");
+    assert!(
+        !head.contains("x-opencode-session"),
+        "a generic backend must not name a session; head:\n{head}"
+    );
+    assert!(
+        !head.contains("user-agent: meka/"),
+        "a generic backend must keep its wire identity; head:\n{head}"
+    );
+}

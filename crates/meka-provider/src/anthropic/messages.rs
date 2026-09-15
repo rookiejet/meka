@@ -44,6 +44,9 @@ pub(crate) struct AnthropicMessagesProvider {
     max_request_bytes: Option<usize>,
     /// See [`meka_base::config::ProfileConfig::parameters`].
     parameters: serde_json::Map<String, serde_json::Value>,
+    /// The OpenCode Go gateway facts, when this provider is one of the `opencode-*` backends;
+    /// `None` (the generic case) adds nothing to the wire.
+    opencode: Option<crate::opencode::Gateway>,
 }
 
 impl AnthropicMessagesProvider {
@@ -61,6 +64,7 @@ impl AnthropicMessagesProvider {
             max_output_tokens,
             max_request_bytes,
             parameters,
+            opencode,
             ..
         } = settings;
         let resolved_effort = crate::resolve_effort_level(effort.as_deref());
@@ -82,6 +86,7 @@ impl AnthropicMessagesProvider {
             max_output_tokens,
             max_request_bytes,
             parameters,
+            opencode,
         })
     }
 
@@ -225,14 +230,18 @@ impl shared::ClaudeBackend for AnthropicMessagesProvider {
         _has_tools: bool,
         declares_deferred: bool,
         stream: bool,
-        _attribution: &crate::Attribution,
+        attribution: &crate::Attribution,
     ) -> Result<reqwest::RequestBuilder> {
         let request = if stream {
             request.header("accept-encoding", "identity")
         } else {
             request
         };
-        Ok(self.apply_headers(request, declares_deferred))
+        Ok(crate::opencode::apply_request_headers(
+            self.apply_headers(request, declares_deferred),
+            attribution,
+            self.opencode,
+        ))
     }
 }
 
@@ -264,6 +273,23 @@ impl Provider for AnthropicMessagesProvider {
         cancellation: CancellationToken,
     ) -> Result<()> {
         shared::stream(self, request, event_sender, cancellation).await
+    }
+
+    async fn fetch_usage(&self) -> Result<Option<crate::AccountUsage>> {
+        match self.opencode {
+            Some(gateway) => Ok(Some(
+                crate::opencode::fetch_usage(
+                    &self.client,
+                    // `self.base_url` carries no trailing `/v1` (the Messages driver strips it and
+                    // re-appends per request), so the usage endpoint re-appends it too.
+                    format!("{}/v1/usage", self.base_url),
+                    &self.api_key,
+                    gateway,
+                )
+                .await?,
+            )),
+            None => Ok(None),
+        }
     }
 
     fn resolved_effort(&self) -> Option<String> {

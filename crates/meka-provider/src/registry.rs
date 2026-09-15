@@ -12,9 +12,9 @@ pub(crate) struct ProviderBuilder {
     pub(super) base_url: Option<String>,
     pub(super) client_id: Option<String>,
     pub(super) oauth_token_url: Option<String>,
-    /// See `AccountConfig::interleaved_thinking`; read by `anthropic-messages` alone.
+    /// See `AccountConfig::interleaved_thinking`; read by the two Messages providers.
     pub(super) interleaved_thinking: bool,
-    /// See `ProfileConfig::cache_control`; read by `anthropic-messages` alone.
+    /// See `ProfileConfig::cache_control`; read by the two Messages providers.
     pub(super) cache_control: bool,
     pub(super) token_store: Option<Arc<TokenStore>>,
     /// Account name the credential is stored under; OAuth providers use it to write refreshed
@@ -26,25 +26,27 @@ pub(crate) struct ProviderBuilder {
     pub(super) device_id: String,
     pub(super) effort: Option<String>,
     pub(super) thinking_display: meka_base::config::ThinkingDisplay,
-    /// See `ProfileConfig::deferred_tools`; read by every backend but Chat Completions.
+    /// See `ProfileConfig::deferred_tools`; read by every backend but the Chat Completions wires.
     pub(super) deferred_tools: meka_base::config::DeferredTools,
     pub(super) context_window: Option<u64>,
     pub(super) max_output_tokens: Option<u64>,
     pub(super) max_request_bytes: Option<usize>,
-    /// See `ProfileConfig::encrypted_reasoning`; read by `openai-responses` alone.
+    /// See `ProfileConfig::encrypted_reasoning`; read by the two Responses API-key backends.
     pub(super) encrypted_reasoning: bool,
-    /// See `ProfileConfig::reasoning_summary`; read by `openai-responses` alone.
+    /// See `ProfileConfig::reasoning_summary`; read by the two Responses API-key backends.
     pub(super) reasoning_summary: bool,
     /// See `ProfileConfig::cyber_access_program`; read by `chatgpt-subscription` alone.
     pub(super) cyber_access_program: Option<String>,
     /// See `ProfileConfig::parameters`, as the body carries them; read by the API-key backends.
     pub(super) parameters: serde_json::Map<String, serde_json::Value>,
-    /// See `AccountConfig::prompt_cache_key`; read by `openai-responses` alone.
+    /// See `AccountConfig::prompt_cache_key`; read by the two Responses API-key backends.
     pub(super) prompt_cache_key: bool,
-    /// See `AccountConfig::stream_usage`; read by `openai-chat-completions` alone.
+    /// See `AccountConfig::stream_usage`; read by the two Chat Completions API-key backends.
     pub(super) stream_usage: bool,
     /// The longest tool name the endpoint takes; the backend's own when the account states none.
     max_tool_name_bytes: Option<usize>,
+    /// The OpenCode Go gateway facts, set for the three `opencode-go` backends only.
+    pub(super) opencode: Option<opencode::Gateway>,
 }
 impl ProviderBuilder {
     pub(crate) fn new(
@@ -79,6 +81,7 @@ impl ProviderBuilder {
             prompt_cache_key: true,
             stream_usage: true,
             max_tool_name_bytes: None,
+            opencode: None,
         }
     }
 
@@ -89,8 +92,8 @@ impl ProviderBuilder {
         Self::new(backend, credential, "")
     }
 
-    /// Override the HTTP endpoint. Applies to every provider variant; defaults to the Claude or
-    /// OpenAI production URL.
+    /// Override the HTTP endpoint. Applies to every provider variant; defaults to the backend's
+    /// own production URL, which an OpenCode Go gateway account reaches through [`Self::opencode`].
     pub(crate) fn base_url(mut self, value: Option<String>) -> Self {
         self.base_url = value;
         self
@@ -231,6 +234,21 @@ impl ProviderBuilder {
         self
     }
 
+    /// Say the provider is an OpenCode Go gateway client: every request carries the conversation's
+    /// id in `x-opencode-session` and Meka's user agent, and an account that names no `base_url`
+    /// lands on the gateway's own endpoint. The shared wire providers fall back to their vendor's
+    /// URL — right for the backend they are named for, wrong for a gateway riding the same wire —
+    /// so the default comes from [`crate::default_base_url`], the same answer the `account add`
+    /// prompt shows for an empty one. Consumed by the three `opencode-go` backends; every other
+    /// backend ignores it.
+    pub(crate) fn opencode(mut self) -> Self {
+        self.opencode = Some(opencode::Gateway::GO);
+        if self.base_url.is_none() {
+            self.base_url = Some(crate::default_base_url(self.backend).to_string());
+        }
+        self
+    }
+
     /// The row a subscription backend writes refreshed tokens to.
     ///
     /// No default in its place: the registry is the one authority on which row a profile's
@@ -326,6 +344,54 @@ impl ProviderBuilder {
                     ));
                 }
                 Ok(Arc::new(ChatGptSubscriptionProvider::from_settings(self)?))
+            }
+            Backend::OpenCodeGo => {
+                let api_key = match &self.credential {
+                    AuthCredential::ApiKey(key) => key.clone(),
+                    AuthCredential::OAuthToken { .. } => {
+                        return Err(MekaError::Config(
+                            "backend 'opencode-go' takes an API key, not an OAuth token; \
+                             'chatgpt-subscription' bills a subscription"
+                                .to_string(),
+                        ));
+                    }
+                };
+                Ok(Arc::new(OpenAiChatCompletionsProvider::from_settings(
+                    api_key,
+                    self.opencode(),
+                )?))
+            }
+            Backend::OpenCodeGoResponses => {
+                let api_key = match &self.credential {
+                    AuthCredential::ApiKey(key) => key.clone(),
+                    AuthCredential::OAuthToken { .. } => {
+                        return Err(MekaError::Config(
+                            "backend 'opencode-go-responses' takes an API key, not an OAuth \
+                             token; 'chatgpt-subscription' bills a subscription"
+                                .to_string(),
+                        ));
+                    }
+                };
+                Ok(Arc::new(OpenAiResponsesProvider::from_settings(
+                    api_key,
+                    self.opencode(),
+                )?))
+            }
+            Backend::OpenCodeGoMessages => {
+                let api_key = match &self.credential {
+                    AuthCredential::ApiKey(key) => key.clone(),
+                    AuthCredential::OAuthToken { .. } => {
+                        return Err(MekaError::Config(
+                            "backend 'opencode-go-messages' takes an API key, not an OAuth \
+                             token; 'claude-subscription' bills a subscription"
+                                .to_string(),
+                        ));
+                    }
+                };
+                Ok(Arc::new(AnthropicMessagesProvider::from_settings(
+                    api_key,
+                    self.opencode(),
+                )?))
             }
         }
     }

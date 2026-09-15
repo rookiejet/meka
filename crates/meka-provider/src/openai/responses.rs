@@ -50,6 +50,9 @@ pub(crate) struct OpenAiResponsesProvider {
     prompt_cache_key: bool,
     /// See [`meka_base::config::ProfileConfig::parameters`].
     parameters: serde_json::Map<String, serde_json::Value>,
+    /// The OpenCode Go gateway facts, when this provider is one of the `opencode-*` backends;
+    /// `None` (the generic case) adds nothing to the wire.
+    opencode: Option<crate::opencode::Gateway>,
 }
 
 impl OpenAiResponsesProvider {
@@ -66,6 +69,7 @@ impl OpenAiResponsesProvider {
             reasoning_summary,
             prompt_cache_key,
             parameters,
+            opencode,
             ..
         } = settings;
         let resolved_effort = crate::resolve_effort_level(reasoning_effort.as_deref());
@@ -90,6 +94,7 @@ impl OpenAiResponsesProvider {
             reasoning_summary,
             prompt_cache_key,
             parameters,
+            opencode,
         })
     }
 
@@ -185,11 +190,15 @@ impl ResponsesBackend for OpenAiResponsesProvider {
     async fn authenticated_request(
         &self,
         request: reqwest::RequestBuilder,
-        _attribution: &crate::Attribution,
+        attribution: &crate::Attribution,
     ) -> Result<reqwest::RequestBuilder> {
-        Ok(request
-            .header("Authorization", meka_base::text::bearer(&self.api_key))
-            .header("Accept", "text/event-stream"))
+        Ok(crate::opencode::apply_request_headers(
+            request
+                .header("Authorization", meka_base::text::bearer(&self.api_key))
+                .header("Accept", "text/event-stream"),
+            attribution,
+            self.opencode,
+        ))
     }
 }
 
@@ -221,6 +230,21 @@ impl Provider for OpenAiResponsesProvider {
         cancellation: CancellationToken,
     ) -> Result<()> {
         super::responses_wire::stream(self, request, event_sender, cancellation).await
+    }
+
+    async fn fetch_usage(&self) -> Result<Option<crate::AccountUsage>> {
+        match self.opencode {
+            Some(gateway) => Ok(Some(
+                crate::opencode::fetch_usage(
+                    &self.client,
+                    format!("{}/usage", self.base_url),
+                    &self.api_key,
+                    gateway,
+                )
+                .await?,
+            )),
+            None => Ok(None),
+        }
     }
 
     fn resolved_effort(&self) -> Option<String> {

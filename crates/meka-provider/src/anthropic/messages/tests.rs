@@ -643,3 +643,84 @@ async fn a_successful_answer_is_the_main_thread_s_last_and_a_refusal_is_not() {
     let refused = main_thread_after("400 Bad Request").await;
     assert_eq!(*meka_base::sync::lock(&refused.last), None);
 }
+
+/// An `opencode-go-messages` completion stamps the conversation's id into `x-opencode-session`
+/// (both `complete` and `stream` route through `authenticated_request`, so one wire test
+/// covers the shared site).
+#[tokio::test]
+async fn an_opencode_go_messages_completion_carries_the_session_header() {
+    let (local, head_receiver) = crate::opencode::mock_endpoint_capturing_the_head().await;
+    let provider = AnthropicMessagesProvider::from_settings(
+        "test-key".to_string(),
+        crate::ProviderBuilder::new(
+            meka_base::config::Backend::OpenCodeGoMessages,
+            meka_store::AuthCredential::ApiKey("test-key".to_string()),
+            "minimax-m3".to_string(),
+        )
+        .base_url(Some(format!("http://{local}")))
+        .opencode(),
+    )
+    .expect("provider");
+    let session_id = uuid::Uuid::new_v4();
+    if provider
+        .complete(
+            CompletionRequest::new("", &[Message::user("hello")], &[]).attributed(
+                crate::Attribution {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                },
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .is_ok()
+    {
+        panic!("a 400 from the endpoint must not read as a completed completion");
+    }
+    let head = head_receiver.await.expect("the mock saw the request");
+    assert!(
+        head.lines()
+            .any(|line| line == format!("x-opencode-session: {session_id}")),
+        "the completion must carry the session; head:\n{head}"
+    );
+    assert!(
+        head.lines()
+            .any(|line| line.starts_with("user-agent: meka/")),
+        "the completion must carry meka's user agent; head:\n{head}"
+    );
+}
+
+/// The generic backend sends what it always sent.
+#[tokio::test]
+async fn a_generic_messages_request_carries_no_session_header() {
+    let (local, head_receiver) = crate::opencode::mock_endpoint_capturing_the_head().await;
+    let provider = AnthropicMessagesProvider::from_settings(
+        "test-key".to_string(),
+        crate::ProviderBuilder::new(
+            meka_base::config::Backend::AnthropicMessages,
+            meka_store::AuthCredential::ApiKey("test-key".to_string()),
+            "claude-opus-5".to_string(),
+        )
+        .base_url(Some(format!("http://{local}"))),
+    )
+    .expect("provider");
+    if provider
+        .complete(
+            CompletionRequest::new("", &[Message::user("hello")], &[]),
+            CancellationToken::new(),
+        )
+        .await
+        .is_ok()
+    {
+        panic!("a 400 from the endpoint must not read as a completed completion");
+    }
+    let head = head_receiver.await.expect("the mock saw the request");
+    assert!(
+        !head.contains("x-opencode-session"),
+        "a generic backend must not name a session; head:\n{head}"
+    );
+    assert!(
+        !head.contains("user-agent: meka/"),
+        "a generic backend must keep its wire identity; head:\n{head}"
+    );
+}

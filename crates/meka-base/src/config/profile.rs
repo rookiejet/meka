@@ -15,8 +15,9 @@ use super::*;
 /// catch-all at runtime.
 ///
 /// An API-key backend is named for the protocol it speaks, because `base_url` decides the endpoint
-/// and the same protocol is served by many vendors. A subscription backend is named for the
-/// product, because the endpoint is fixed and what the account holds is a billing relationship.
+/// and the same protocol is served by many vendors. A product backend is named for the product,
+/// because the endpoint is fixed and what the account holds is a billing relationship; the three
+/// `opencode-go` backends are one product, reached over all three protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Backend {
     /// Anthropic's Messages API, billed to an API key.
@@ -29,6 +30,15 @@ pub enum Backend {
     OpenAiChatCompletions,
     /// An OpenAI-compatible Responses endpoint, billed to an API key.
     OpenAiResponses,
+    /// OpenCode Go's subscription gateway over the Chat Completions protocol; every request must
+    /// carry the conversation's id in `x-opencode-session`.
+    OpenCodeGo,
+    /// OpenCode Go's subscription gateway over the Anthropic Messages protocol, for the models
+    /// served there.
+    OpenCodeGoMessages,
+    /// OpenCode Go's subscription gateway over the Responses protocol, for the models served
+    /// there.
+    OpenCodeGoResponses,
 }
 
 /// The context window Meka assumes when a profile doesn't state one.
@@ -74,20 +84,20 @@ pub struct AccountConfig {
     pub oauth_token_url: Option<String>,
     /// OAuth client id override (advanced; `claude-subscription` / `chatgpt-subscription`).
     pub client_id: Option<String>,
-    /// Whether the endpoint takes the `interleaved-thinking` beta, which `anthropic-messages`
-    /// sends whenever thinking is on. Unset is `true`, the direct API's answer; an endpoint
+    /// Whether the endpoint takes the `interleaved-thinking` beta, which the Messages providers
+    /// send whenever thinking is on. Unset is `true`, the direct API's answer; an endpoint
     /// that refuses the header sets it `false`. The other backends never read it.
     pub interleaved_thinking: Option<bool>,
-    /// `openai-responses` only: whether the endpoint takes `prompt_cache_key`, OpenAI's hint for
-    /// routing a conversation's requests to one prompt cache. Unset is `true`, OpenAI's own API;
-    /// an endpoint that rejects the field sets it `false`.
+    /// The two Responses API-key backends only: whether the endpoint takes `prompt_cache_key`,
+    /// OpenAI's hint for routing a conversation's requests to one prompt cache. Unset is `true`,
+    /// OpenAI's own API; an endpoint that rejects the field sets it `false`.
     pub prompt_cache_key: Option<bool>,
-    /// `openai-chat-completions` only: whether a streamed request asks for its usage with
-    /// `stream_options.include_usage`, without which OpenAI's own API reports none. Unset is
-    /// `true`; an endpoint that rejects the field sets it `false`, and its usage then reads zero
-    /// unless it reports it unasked.
+    /// The two Chat Completions API-key backends only: whether a streamed request asks for its
+    /// usage with `stream_options.include_usage`, without which OpenAI's own API reports none.
+    /// Unset is `true`; an endpoint that rejects the field sets it `false`, and its usage then
+    /// reads zero unless it reports it unasked.
     pub stream_usage: Option<bool>,
-    /// The longest tool name the endpoint takes, in bytes, on the three backends whose endpoint
+    /// The longest tool name the endpoint takes, in bytes, on the API-key backends whose endpoint
     /// the user names. Unset is the wire's own limit as its owner documents it
     /// ([`crate::config::Backend::max_tool_name_bytes`]); a gateway holding names to less states
     /// what it holds them to, and a longer name is cut to it.
