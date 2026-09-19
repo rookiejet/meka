@@ -1144,14 +1144,24 @@ pub(crate) struct ShellConfig {
     /// `[permissions].confine_reads` is on: where this machine keeps system software that the
     /// platform list does not name.
     pub(crate) additional_readable_directories: Option<Vec<PathBuf>>,
+    /// FreeBSD: the Unix socket `jailbrokerd` listens on. The broker's own configuration is where
+    /// the socket is named, so this is Meka being told where it is;
+    /// [`DEFAULT_JAILBROKER_SOCKET`] is used when it is unset.
+    pub(crate) jailbroker_socket: Option<PathBuf>,
 }
 
-/// The mechanism a confined command runs under. Three values are Linux's and two are Windows's;
-/// macOS has one backend, `sandbox-exec`, and takes no value. Every value parses on every platform,
-/// so a `config.toml` shared across machines loads everywhere, and one from another platform is
-/// refused where it would be used: the probe reports it unsupported, the shell at `read` fails and
-/// the startup warning names the values this platform takes. The absence of a default impl is
-/// intentional: an unset value is meaningful and triggers auto-resolution in
+/// Where `jailbrokerd` listens unless `[shell].jailbroker_socket` names another path.
+///
+/// The broker's configuration owns this fact; Meka only has to be told where it ended up, which is
+/// what makes it a config key rather than a probe over a list of guesses.
+pub const DEFAULT_JAILBROKER_SOCKET: &str = "/var/run/jailbroker.sock";
+
+/// The mechanism a confined command runs under. Three values are Linux's, two are Windows's and
+/// one is FreeBSD's; macOS has one backend, `sandbox-exec`, and takes no value. Every value parses
+/// on every platform, so a `config.toml` shared across machines loads everywhere, and one from
+/// another platform is refused where it would be used: the probe reports it unsupported, the shell
+/// at `read` fails and the startup warning names the values this platform takes. The absence of a
+/// default impl is intentional: an unset value is meaningful and triggers auto-resolution in
 /// [`ResolvedConfig::resolve`].
 ///
 /// The wire spelling is [`Self::name`], which the file, the flag and the variable take; `Display`
@@ -1169,12 +1179,18 @@ pub enum SandboxBackend {
     AppContainer,
     Bubblewrap,
     BubblewrapLandlock,
+    /// FreeBSD's backend: a jail built by `jailbrokerd`. Its value is nameable on every platform
+    /// because the resolver reports the backend that ran a command, while only FreeBSD probes it.
+    Jailbroker,
     Landlock,
     RestrictedToken,
 }
 
 impl SandboxBackend {
-    /// Every backend, in the order the names sort.
+    /// Every backend a user may name, in the order the names sort.
+    ///
+    /// [`Self::Jailbroker`] is deliberately absent: it is the platform's, chosen by the resolver
+    /// rather than by a config key, a flag or a variable.
     pub const ALL: [SandboxBackend; 5] = [
         Self::AppContainer,
         Self::Bubblewrap,
@@ -1189,6 +1205,8 @@ impl SandboxBackend {
         &[Self::Bubblewrap, Self::BubblewrapLandlock, Self::Landlock]
     } else if cfg!(windows) {
         &[Self::AppContainer, Self::RestrictedToken]
+    } else if cfg!(target_os = "freebsd") {
+        &[Self::Jailbroker]
     } else {
         &[]
     };
@@ -1200,6 +1218,7 @@ impl SandboxBackend {
             Self::AppContainer => "appcontainer",
             Self::Bubblewrap => "bubblewrap",
             Self::BubblewrapLandlock => "bubblewrap-landlock",
+            Self::Jailbroker => "jailbroker",
             Self::Landlock => "landlock",
             Self::RestrictedToken => "restricted-token",
         }
@@ -1212,6 +1231,7 @@ impl SandboxBackend {
             Self::AppContainer => "AppContainer",
             Self::Bubblewrap => "Bubblewrap",
             Self::BubblewrapLandlock => "Bubblewrap with Landlock",
+            Self::Jailbroker => "Jailbroker",
             Self::Landlock => "Landlock",
             Self::RestrictedToken => "restricted token",
         }
@@ -2314,6 +2334,11 @@ pub struct ResolvedConfig {
     /// resolves and probes it at startup ([`crate::sandbox::resolve_backend`]) because the pick
     /// depends on what the machine has.
     pub sandbox_backend: Option<SandboxBackend>,
+    /// `[shell].jailbroker_socket`, or [`DEFAULT_JAILBROKER_SOCKET`]. The broker's own config
+    /// names the socket and this is Meka being told where; the host probes it at startup for
+    /// the same reason it probes a backend, because whether anything is listening is a fact
+    /// about the machine.
+    pub jailbroker_socket: PathBuf,
     /// Resolved `[session].retention`. `None`, the default, disables the session sweep.
     pub retention: Option<std::time::Duration>,
     /// Resolved `[session].turn_retention`. `None`, the default, keeps every turn for the life of
@@ -3427,6 +3452,13 @@ impl ResolvedConfig {
         }
         .or(file_shell.sandbox_backend);
 
+        // The socket the broker listens on. Nothing resolves it: the broker's configuration is the
+        // operator's, and Meka takes the path as given, because a guess at where a socket might
+        // be is worse than a probe that names what it looked for and found nothing.
+        let jailbroker_socket = file_shell
+            .jailbroker_socket
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_JAILBROKER_SOCKET));
+
         // A directory that does not resolve contributes nothing to either boundary, because
         // `usable_roots` drops what it cannot canonicalize. Silently, until an access is refused
         // with a boundary the user believed included this path. The path is kept regardless of the
@@ -3486,6 +3518,7 @@ impl ResolvedConfig {
                 .additional_readable_directories
                 .unwrap_or_default(),
             sandbox_backend,
+            jailbroker_socket,
             retention: file_session.retention,
             turn_retention: file_session.turn_retention,
             auto_compact: file_session.auto_compact.unwrap_or(true),

@@ -14,17 +14,23 @@
 //! to Low integrity via `SetTokenInformation(TokenIntegrityLevel, …)`, which blocks writes to
 //! anything outside the documented Low-integrity surface, while `workspace` uses a
 //! `WRITE_RESTRICTED` token plus a per-root capability ACE and deliberately leaves the integrity
-//! label alone. Where no backend is usable, sandboxing is unavailable and shell execution at `read`
-//! hard-errors rather than running unconfined.
+//! label alone. On FreeBSD the confinement is a jail built by `jailbrokerd`, a privileged daemon
+//! reached over a Unix socket (see `jailbroker`, which is FreeBSD-only and so deliberately not an
+//! intra-doc link); Meka spawns nothing itself, and a command at `read` or `workspace` runs only
+//! while that daemon is listening. Where no backend is usable, sandboxing is unavailable and shell
+//! execution at `read` hard-errors rather than running unconfined.
 //!
 //! **What every backend leaves open**: the network, unless `[permissions].network` narrows it,
 //! which each backend holds as far as it can ([`held_network`]): `none` by Bubblewrap unsharing the
 //! namespace, Landlock refusing every TCP port from ABI v4 and every UDP port from ABI v10,
 //! `sandbox-exec` withholding the outbound rule and the AppContainer granting no network
-//! capability, `remote` by the AppContainer's ingress table alone, and nothing by the Windows
-//! restricted token; and reads outside the boundary only where `[permissions].confine_reads` is off
-//! and the session is a root one, since a sub-agent's reads are confined to its scope on every
-//! backend but the restricted token. The boundary these enforce is "this command cannot change the
+//! capability, `remote` by the AppContainer's ingress table alone, nothing by the Windows
+//! restricted token, and a FreeBSD jail leaving it to its operator's policy; and reads outside the
+//! boundary only where `[permissions].confine_reads` is off and the session is a root one, since a
+//! sub-agent's reads are confined to its scope on every backend but the restricted token. FreeBSD
+//! is the one exception to the reads half, and it is the broker's doing rather than a stronger
+//! claim here: a jailed command sees the base the operator's prefix policy admits rather than the
+//! whole host. The boundary these enforce is "this command cannot change the
 //! machine", not "this command cannot send anything". Landlock alone also cannot stop a command
 //! changing a file's mode, owner, timestamps or extended attributes: no ABI has a right for those,
 //! and Bubblewrap's read-only bind is what refuses them. The Windows restricted token at
@@ -34,6 +40,8 @@
 pub mod appcontainer;
 #[cfg(target_os = "linux")]
 mod bubblewrap;
+#[cfg(target_os = "freebsd")]
+pub mod jailbroker;
 #[cfg(target_os = "linux")]
 mod landlock;
 pub mod seatbelt;
@@ -71,8 +79,8 @@ pub fn shell_confines_reads(capability: &SandboxCapability) -> bool {
 /// command reaches; `web_fetch` holds the configured value itself, in-process.
 ///
 /// Bubblewrap, Landlock and Seatbelt hold `remote` as `none`: each can cut a command off whole and
-/// none can keep it off this machine alone. The restricted token is the documented exception: it
-/// has no say over a command's network and nothing is narrower than `none`, so a command under it
+/// none can keep it off this machine alone. The restricted token and a FreeBSD jail are the
+/// documented exceptions: neither has a say over a command's network, so a command under either
 /// reaches the host at every setting. An unavailable backend spawns nothing and holds the setting
 /// as stated.
 pub fn held_network(
@@ -85,6 +93,12 @@ pub fn held_network(
     }
     #[cfg(windows)]
     if matches!(capability, SandboxCapability::RestrictedToken) {
+        return Network::Host;
+    }
+    // A jail shares the host's network stack, so the daemon's policy is what decides what a
+    // command reaches, not this setting.
+    #[cfg(target_os = "freebsd")]
+    if matches!(capability, SandboxCapability::Jailbroker { .. }) {
         return Network::Host;
     }
     // Schema 1.1 holds all three settings. 1.0 has no ingress table and so no loopback
@@ -171,7 +185,8 @@ impl Confinement {
     }
 
     /// What this call may reach on the network. The host's for an unconfined call, since nothing
-    /// holds a narrower setting there.
+    /// holds a narrower setting there. A FreeBSD jail leaves the network to the broker's operator,
+    /// so its spawn path does not read this value.
     pub fn network(&self) -> crate::config::Network {
         match self {
             Self::Unconfined => crate::config::Network::Host,
@@ -185,6 +200,10 @@ impl Confinement {
     }
 
     /// The roots this call may write beneath. Empty for every state but [`Self::Workspace`].
+    ///
+    /// Every platform's spawn path turns this into its own spelling of a writable root: a `bwrap`
+    /// bind, a Landlock rule, a Seatbelt subpath, a Windows ACE, or the writable roots of a
+    /// jailbroker plan.
     pub fn writable(&self) -> &[std::path::PathBuf] {
         match self {
             Self::Workspace { writable, .. } => writable,
@@ -192,7 +211,9 @@ impl Confinement {
         }
     }
 
-    /// The roots this call may read beneath, or `None` when it reads everywhere.
+    /// The roots this call may read beneath, or `None` when it reads everywhere. A FreeBSD jail
+    /// bounds a command's reads by the operator's mount set instead, so `jailbroker::plan_for`
+    /// deliberately ignores this value.
     pub fn readable(&self) -> Option<&[std::path::PathBuf]> {
         match self {
             Self::Unconfined => None,
@@ -201,6 +222,21 @@ impl Confinement {
             }
         }
     }
+}
+
+/// Whether `path` is a directory only root can write to.
+///
+/// The test both the bubblewrap binary check and the jailbroker socket check are built on.
+/// Group- and other-writable are both disqualifying: a directory writable by any group the user is
+/// in is writable by the user.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn only_root_can_write(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    metadata.uid() == 0 && metadata.permissions().mode() & 0o022 == 0
 }
 
 /// Hand back any standing OS-level grant this process placed, before an exit that will not unwind.
@@ -243,9 +279,12 @@ pub(crate) struct PassedOver {
 
 /// Resolve the backend and probe it, when sandboxing is on; a disabled sandbox gets a placeholder
 /// probe nothing consults, so subcommands that never touch the shell do not pay the smoke test.
+/// `jailbroker_socket` is the FreeBSD daemon's configured address; every other platform leaves it
+/// unread.
 pub fn resolve_backend(
     configured: Option<crate::config::SandboxBackend>,
     enabled: bool,
+    jailbroker_socket: &std::path::Path,
 ) -> SandboxResolution {
     if !enabled {
         return SandboxResolution {
@@ -257,7 +296,7 @@ pub fn resolve_backend(
             fallback_from: None,
         };
     }
-    resolve_sandbox_backend(configured)
+    resolve_sandbox_backend(configured, jailbroker_socket)
 }
 /// Resolve the active sandbox backend.
 ///
@@ -270,7 +309,17 @@ pub fn resolve_backend(
 /// picks it if usable, falling back to the other otherwise. The `auto_resolved` flag is propagated
 /// so the startup warn helper can nudge the user once toward the stronger one (without nagging
 /// users who explicitly pinned the fallback).
-pub(crate) fn resolve_sandbox_backend(configured: Option<SandboxBackend>) -> SandboxResolution {
+pub(crate) fn resolve_sandbox_backend(
+    configured: Option<SandboxBackend>,
+    #[cfg_attr(
+        not(target_os = "freebsd"),
+        allow(
+            unused_variables,
+            reason = "only the FreeBSD resolution asks the daemon"
+        )
+    )]
+    jailbroker_socket: &std::path::Path,
+) -> SandboxResolution {
     #[cfg(target_os = "linux")]
     {
         resolve_linux_backend(configured)
@@ -279,7 +328,11 @@ pub(crate) fn resolve_sandbox_backend(configured: Option<SandboxBackend>) -> San
     {
         resolve_windows_backend(configured, probe_backend)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "freebsd")]
+    {
+        resolve_freebsd_backend(configured, jailbroker_socket)
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "freebsd")))]
     {
         match configured {
             Some(explicit) => SandboxResolution {
@@ -395,6 +448,33 @@ fn resolve_windows_backend(
         }),
     }
 }
+/// FreeBSD has a single platform-native sandbox too, and it is not in this process at all: the
+/// confinement is a jail `jailbrokerd` builds, so "what can this machine do" is decided by whether
+/// the socket it listens on is there and trustworthy rather than by anything Meka can probe on its
+/// own. A pin of `jailbroker` is honored like any other; the socket comes from the config, since
+/// probing here means asking the daemon on it.
+#[cfg(target_os = "freebsd")]
+fn resolve_freebsd_backend(
+    configured: Option<SandboxBackend>,
+    jailbroker_socket: &std::path::Path,
+) -> SandboxResolution {
+    match configured {
+        Some(SandboxBackend::Jailbroker) | None => SandboxResolution {
+            backend: SandboxBackend::Jailbroker,
+            auto_resolved: configured.is_none(),
+            probe: jailbroker::probe(jailbroker_socket),
+            fallback_from: None,
+        },
+        // A pin of another platform's value is binding and refused by its probe, as everywhere.
+        Some(explicit) => SandboxResolution {
+            backend: explicit,
+            auto_resolved: false,
+            probe: probe_backend(explicit),
+            fallback_from: None,
+        },
+    }
+}
+
 /// What kind of `read`-level sandbox is available on this platform. Resolved once at config time
 /// and threaded into `tools::shell::ExecuteCommandTool` so the spawn path knows which argv shape
 /// and `pre_exec` hook to use.
@@ -426,6 +506,24 @@ pub enum SandboxCapability {
     /// launchd, pasteboard, LaunchServices, etc.); network is unrestricted.
     #[cfg(target_os = "macos")]
     SandboxExec,
+    /// FreeBSD: a jail built by `jailbrokerd`, whose Unix socket is the `socket` here. Meka spawns
+    /// nothing; it sends the plan and reads the events (see `jailbroker`, which exists only on this
+    /// platform). What that buys over the other backends is on the operator's side: the base is the
+    /// host as their prefix policy admits it, the writable roots are named paths, and the command
+    /// runs as the caller's uid in a jail of its own. The network is not restricted, and neither is
+    /// what the base admits: reads inside the jail are bounded by the mount set rather than by this
+    /// process's own rules.
+    #[cfg(target_os = "freebsd")]
+    Jailbroker {
+        /// The socket the daemon listens on, already checked to be one only root could have put
+        /// there.
+        socket: std::path::PathBuf,
+        /// The prefixes the daemon's policy grants for writing, as its probe reported them. Empty
+        /// means every `workspace` command is refused, which is said once at startup rather than
+        /// left to the first one; the paths are also what a caller needs to name a root the policy
+        /// will admit.
+        writable_prefixes: Vec<std::path::PathBuf>,
+    },
     /// Windows: the child runs under a token derived from Meka's own, dropped to Low integrity at
     /// `read` and `WRITE_RESTRICTED` to the workspace roots at `workspace`. Blocks writes outside
     /// those surfaces, though at `workspace` not a deletion; it confines neither reads nor the
@@ -452,6 +550,10 @@ pub enum SandboxCapability {
 /// Result of probing a specific sandbox backend at config-resolution time. The probe is run once
 /// per Meka launch (twice when the resolver needs to consider both Landlock and Bubblewrap for
 /// auto-pick) and cached on `ResolvedConfig.backend_probe`.
+///
+/// A platform with no sandbox backend at all never reports a capability: its resolver answers
+/// [`BackendProbe::Missing`] unconditionally, so `Ok` is unconstructed there. Which platforms
+/// those are is the resolver's business (`resolve_sandbox_backend`), not a fixed list.
 #[derive(Debug, Clone)]
 pub enum BackendProbe {
     Ok(SandboxCapability),
@@ -573,9 +675,14 @@ pub fn sandbox_warnings(state: &SandboxState, context: WarnContext) -> Vec<Strin
         } else {
             String::new()
         };
+        // A FreeBSD jail holds `workspace` too, so there the failure names both levels.
+        #[cfg(target_os = "freebsd")]
+        const ALSO: &str = " and `workspace`";
+        #[cfg(not(target_os = "freebsd"))]
+        const ALSO: &str = "";
         warnings.push(format!(
-            "no usable `read` sandbox ({named}{reason}{passed_over}); shell commands at `read` \
-             fail{remedy}"
+            "no usable `read` sandbox ({named}{reason}{passed_over}); shell commands at \
+             `read`{ALSO} fail{remedy}"
         ));
         return warnings;
     }
@@ -616,6 +723,21 @@ pub fn sandbox_warnings(state: &SandboxState, context: WarnContext) -> Vec<Strin
             "`[permissions].confine_reads` holds for the file tools only: the {label} backend \
              cannot confine a command's reads"
         ));
+    }
+
+    // FreeBSD: a policy that grants no writable path refuses every `workspace` shell, which
+    // otherwise surfaces as a refusal at the first command rather than at startup.
+    #[cfg(target_os = "freebsd")]
+    if let BackendProbe::Ok(SandboxCapability::Jailbroker {
+        writable_prefixes, ..
+    }) = &state.probe
+        && writable_prefixes.is_empty()
+    {
+        warnings.push(
+            "the jailbroker's policy grants no path for writing, so shell commands at `workspace` \
+             are refused until its configuration names one"
+                .to_string(),
+        );
     }
 
     // Quiet once the backend is pinned: a user who wrote the fallback into the config chose it
@@ -709,6 +831,8 @@ const PLATFORM_NAME: &str = if cfg!(target_os = "linux") {
     "Linux"
 } else if cfg!(target_os = "macos") {
     "macOS"
+} else if cfg!(target_os = "freebsd") {
+    "FreeBSD"
 } else if cfg!(windows) {
     "Windows"
 } else {
@@ -738,14 +862,24 @@ pub fn backend_label(backend: SandboxBackend, probe: &BackendProbe) -> Option<&'
 
 /// What fixes an unusable backend, appended to the startup warning and the shell's hard error, or
 /// `None` where no setting can: macOS has one backend and no value for it, so only a pin from
-/// another platform is fixable there.
+/// another platform is fixable there; a FreeBSD jail needs its daemon running, which a config key
+/// cannot start.
 pub fn backend_remedy(probe: &BackendProbe) -> Option<&'static str> {
     match probe {
         BackendProbe::Ok(_) => None,
         BackendProbe::UnsupportedPlatform if SandboxBackend::ON_THIS_PLATFORM.is_empty() => {
             Some("unset `[shell].sandbox_backend`")
         }
+        // A value from another platform, on one that takes values: the key is the fix, and the
+        // reason already names what this platform takes. FreeBSD's catch-all below would otherwise
+        // send a user with a foreign pin after a daemon that cannot honour it.
+        BackendProbe::UnsupportedPlatform => {
+            Some("set `[shell].sandbox_backend` to a value this platform takes")
+        }
         _ if SandboxBackend::ON_THIS_PLATFORM.is_empty() => None,
+        #[cfg(target_os = "freebsd")]
+        _ => Some("start `jailbrokerd` on the configured socket"),
+        #[cfg(not(target_os = "freebsd"))]
         _ => Some("set `[shell].sandbox_backend` to a usable one"),
     }
 }
@@ -756,10 +890,11 @@ pub fn backend_remedy(probe: &BackendProbe) -> Option<&'static str> {
 /// ahead of anything that costs. The arms are the authority on which values this platform takes;
 /// [`SandboxBackend::ON_THIS_PLATFORM`] names the same set for the messages, and a test holds the
 /// two in step. macOS has no value, so a pin there is always refused and its one backend is reached
-/// by leaving the field unset.
+/// by leaving the field unset. FreeBSD takes `jailbroker`; the configured socket is carried by the
+/// resolver, so a direct probe here asks the daemon's default address.
 pub(crate) fn probe_backend(
     #[cfg_attr(
-        not(any(target_os = "linux", windows)),
+        not(any(target_os = "linux", windows, target_os = "freebsd")),
         allow(unused_variables, reason = "no value is this platform's")
     )]
     backend: SandboxBackend,
@@ -772,9 +907,9 @@ pub(crate) fn probe_backend(
             SandboxBackend::BubblewrapLandlock => {
                 require_landlock_layer(probe_bubblewrap(), landlock_abi_or_errno())
             }
-            SandboxBackend::AppContainer | SandboxBackend::RestrictedToken => {
-                BackendProbe::UnsupportedPlatform
-            }
+            SandboxBackend::AppContainer
+            | SandboxBackend::RestrictedToken
+            | SandboxBackend::Jailbroker => BackendProbe::UnsupportedPlatform,
         }
     }
     #[cfg(windows)]
@@ -786,10 +921,20 @@ pub(crate) fn probe_backend(
             SandboxBackend::AppContainer => appcontainer::probe(),
             SandboxBackend::Landlock
             | SandboxBackend::Bubblewrap
-            | SandboxBackend::BubblewrapLandlock => BackendProbe::UnsupportedPlatform,
+            | SandboxBackend::BubblewrapLandlock
+            | SandboxBackend::Jailbroker => BackendProbe::UnsupportedPlatform,
         }
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "freebsd")]
+    {
+        match backend {
+            SandboxBackend::Jailbroker => jailbroker::probe(std::path::Path::new(
+                crate::config::DEFAULT_JAILBROKER_SOCKET,
+            )),
+            _ => BackendProbe::UnsupportedPlatform,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "freebsd")))]
     {
         BackendProbe::UnsupportedPlatform
     }
@@ -832,7 +977,8 @@ pub(crate) fn require_landlock_layer(
 /// The strongest sandbox available right now. The production entry on a platform with one backend
 /// and no value for it; elsewhere production takes the backend `ResolvedConfig` settled from
 /// `[shell].sandbox_backend`, `--sandbox-backend` and `MEKA_SANDBOX_BACKEND`, and only tests reach
-/// for whatever capability the host happens to support.
+/// for whatever capability the host happens to support. On FreeBSD, a test or a developer asking
+/// what this host can do probes the daemon's default socket; the resolver uses the configured one.
 #[cfg(any(test, feature = "testing", not(any(target_os = "linux", windows))))]
 pub fn detect() -> SandboxCapability {
     #[cfg(target_os = "linux")]
@@ -850,6 +996,15 @@ pub fn detect() -> SandboxCapability {
     {
         if std::path::Path::new("/usr/bin/sandbox-exec").exists() {
             return SandboxCapability::SandboxExec;
+        }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    {
+        if let BackendProbe::Ok(capability) = jailbroker::probe(std::path::Path::new(
+            crate::config::DEFAULT_JAILBROKER_SOCKET,
+        )) {
+            return capability;
         }
     }
 

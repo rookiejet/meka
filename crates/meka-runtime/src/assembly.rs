@@ -199,7 +199,11 @@ impl Assembly {
         // Detection, not configuration: which backend this machine can run is probed once here, and
         // the startup warning about an unusable or improvable sandbox is given from the same
         // answer.
-        let sandbox = meka_base::sandbox::resolve_backend(config.sandbox_backend, config.sandbox);
+        let sandbox = meka_base::sandbox::resolve_backend(
+            config.sandbox_backend,
+            config.sandbox,
+            &config.jailbroker_socket,
+        );
         let state = meka_base::sandbox::SandboxState::new(
             config.sandbox,
             config.confine_reads,
@@ -326,7 +330,11 @@ impl Assembly {
         let agent_options = AgentOptions::from_config(&config, false, None, None);
         Self {
             // With sandboxing off the backend is named and not probed.
-            sandbox: meka_base::sandbox::resolve_backend(config.sandbox_backend, false),
+            sandbox: meka_base::sandbox::resolve_backend(
+                config.sandbox_backend,
+                false,
+                &config.jailbroker_socket,
+            ),
             read_boundary: meka_base::workspace::ReadBoundary::unconfined(&config.directories),
             gate_tools: None,
             instructions: Arc::new(std::sync::RwLock::new(None)),

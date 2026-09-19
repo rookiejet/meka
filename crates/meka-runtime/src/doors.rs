@@ -1050,7 +1050,11 @@ impl BuiltinTools {
         // sandbox is on and usable, so a listing built with the sandbox off would print
         // `unrestricted` on every machine whose sessions run the tool at `read`. The warning is
         // the one a session start gives, and it explains an `unrestricted` row.
-        let sandbox = meka_base::sandbox::resolve_backend(config.sandbox_backend, config.sandbox);
+        let sandbox = meka_base::sandbox::resolve_backend(
+            config.sandbox_backend,
+            config.sandbox,
+            &config.jailbroker_socket,
+        );
         meka_base::sandbox::warn_if_sandbox_issues(
             &meka_base::sandbox::SandboxState::new(
                 config.sandbox,

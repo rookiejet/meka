@@ -4,7 +4,8 @@
 //! The sandbox is Landlock or Bubblewrap on Linux (see [`meka_base::sandbox`] for which is
 //! preferred), `sandbox-exec` on macOS, and a low-integrity token on Windows, which is spawned
 //! through `CreateProcessAsUserW` rather than `tokio::process` because the standard library offers
-//! no hook for injecting one.
+//! no hook for injecting one. On FreeBSD, `jailbrokerd` builds the jail and streams its output;
+//! Meka sends the plan over a Unix socket and spawns no shell of its own at a confined level.
 
 use std::sync::Arc;
 
@@ -618,6 +619,45 @@ impl ExecuteCommandTool {
             cmd
         };
 
+        // FreeBSD: the confinement is a jail `jailbrokerd` builds, so there is nothing to spawn
+        // here and the whole drain/cancel/assemble path is the daemon's shape of work rather than
+        // this one's. See `run_jailbroker`.
+        #[cfg(target_os = "freebsd")]
+        if sandboxed {
+            // Admitted as sandboxed on the probe, spawned on the capability: the two agree today,
+            // and this is what keeps a disagreement from running the command unconfined. FreeBSD
+            // has no other backend, so the jail is the only thing that can confine the command and
+            // a capability that is anything else is a disagreement rather than a level to fall
+            // back to.
+            let meka_base::sandbox::SandboxCapability::Jailbroker { socket, .. } =
+                &self.sandbox_capability
+            else {
+                return Err(unconfinable_command());
+            };
+            let cwd = self.site.cwd.get();
+            let private = meka_base::workspace::private_directories(self.scope.directories());
+            let environment = meka_base::sandbox::sandbox_child_env();
+            let plan = meka_base::sandbox::jailbroker::plan_for(
+                &confinement,
+                &cwd,
+                &private,
+                &environment,
+                &command,
+            );
+            let relay = OutputRelay::for_call(&context);
+            return run_jailbroker(socket, plan, timeout, cancellation, relay).await;
+        }
+
+        // Every Unix platform runs `sh -c` unless a sandbox replaces the builder with the program
+        // that imposes it. FreeBSD's confined calls returned above; its unconfined calls use this
+        // builder, as do the Unix platforms with no sandbox backend of their own.
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+        let mut command_builder = {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c").arg(&command);
+            cmd
+        };
+
         #[cfg(target_os = "macos")]
         let mut command_builder = if sandboxed
             && matches!(
@@ -1226,6 +1266,175 @@ fn assemble_command_output(stdout: &str, stderr: &str, exit_code: i32) -> ToolOu
     )
 }
 
+/// Run a command in a jail the broker builds.
+///
+/// The FreeBSD sibling of the Unix spawn path, and a different shape of work: there is no child in
+/// this process to kill and no pipes to drain. The daemon owns the command, and its output arrives
+/// as two streams the same tasks read; everything downstream of the run is shared, so the relay,
+/// the residency ceiling, the capture to a file and the assembly behave exactly as they do for a
+/// command Meka spawned itself.
+#[cfg(target_os = "freebsd")]
+async fn run_jailbroker(
+    socket: &std::path::Path,
+    plan: meka_base::sandbox::jailbroker::Plan,
+    timeout: std::time::Duration,
+    cancellation: tokio_util::sync::CancellationToken,
+    relay: Option<OutputRelay>,
+) -> Result<ToolOutput> {
+    let meka_base::sandbox::jailbroker::Running {
+        stdout,
+        stderr,
+        mut outcome,
+        cancel,
+    } = meka_base::sandbox::jailbroker::run(socket, plan)
+        .await
+        .map_err(|failure| MekaError::ToolExecution {
+            tool_name: "shell_execute".to_string(),
+            message: failure.message().to_string(),
+        })?;
+
+    // Both drains start before anything is awaited, so a command writing faster than the turn
+    // reads cannot fill the socket and stall the daemon. The output bound is the same one the
+    // spawn path uses, so a runaway command is stopped on this backend as it is on the others.
+    let budget = Arc::new(meka_base::process::OutputBudget::new(MAX_OUTPUT_BYTES));
+    let drains = meka_base::process::Drains::start(
+        Some(stdout),
+        Some(stderr),
+        command_capture(&budget, relay),
+    );
+
+    // What the run ended as, short of the stop: its arm returns in its own right.
+    enum Ended {
+        // The output bound was reached while the command ran.
+        Bound,
+        // The command outlived its timeout and Meka stopped it.
+        TimedOut,
+        // The daemon reported the command's end.
+        Ran(meka_base::sandbox::jailbroker::Outcome),
+    }
+
+    // `biased`, so a bound reached in the same instant the command exits is reported as the bound,
+    // as it is on the spawn path: the random pick would otherwise call the command clean while its
+    // last reads were never taken.
+    let ended = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            stop_jailbroker_command(&cancel).await;
+            abort_after_timeout(outcome, JAILBROKER_STOP_GRACE).await;
+            // The stop is all the record needs: returning drops the drains, whose drop guard stops
+            // their reads at once and keeps nothing of what they read after the stop.
+            return Err(MekaError::Interrupted);
+        }
+        () = drains.bound_reached() => {
+            stop_jailbroker_command(&cancel).await;
+            abort_after_timeout(outcome, JAILBROKER_STOP_GRACE).await;
+            Ended::Bound
+        }
+        _ = tokio::time::sleep(timeout) => {
+            stop_jailbroker_command(&cancel).await;
+            abort_after_timeout(outcome, JAILBROKER_STOP_GRACE).await;
+            Ended::TimedOut
+        }
+        outcome = &mut outcome => {
+            let outcome = outcome
+                .map_err(|error| MekaError::ToolExecution {
+                    tool_name: "shell_execute".to_string(),
+                    message: format!("failed to wait for the jailbroker: {error}"),
+                })?
+                .map_err(|failure| MekaError::ToolExecution {
+                    tool_name: "shell_execute".to_string(),
+                    message: failure.message().to_string(),
+                })?;
+            Ended::Ran(outcome)
+        }
+    };
+    let drained = DrainedOutput::from(drains.collect(DRAIN_TIMEOUT).await);
+    match ended {
+        Ended::Bound => Ok(killed_command_output(&drained, &output_bound_reason())),
+        // Timed out means Meka stopped it, so this reports the stop rather than inventing an
+        // exit status; a frontend rendering a terminal shows "terminated" rather than "exit 0".
+        Ended::TimedOut => Ok(killed_command_output(
+            &drained,
+            &timed_out_reason(timeout, &budget),
+        )),
+        Ended::Ran(outcome) => {
+            if drained.stopped_early {
+                tracing::warn!(
+                    "command output drain stopped after {DRAIN_TIMEOUT:?}; a background process may \
+                     be holding the pipe open"
+                );
+            }
+            // The drains may cross the bound after the command exits, for the reason the spawn path
+            // gives: a clean exit code over an incomplete transcript is the one shape the record
+            // must never take.
+            if budget.is_exhausted() {
+                let cut = output_cut_note();
+                Ok(
+                    led_by_reason(&drained, &cut).with_metadata(jailbroker_exit_metadata(
+                        outcome.status,
+                        Some(&cut),
+                        closing_words("", drained.stopped_early),
+                    )),
+                )
+            } else {
+                let mut output =
+                    assemble_command_output(&drained.stdout, &drained.stderr, outcome.status);
+                if drained.stopped_early {
+                    append_drain_stopped_note(&mut output);
+                }
+                Ok(output.with_metadata(jailbroker_exit_metadata(
+                    outcome.status,
+                    None,
+                    closing_words(&exit_words(outcome.status), drained.stopped_early),
+                )))
+            }
+        }
+    }
+}
+
+/// How long a stopped command has to report its exit before Meka stops waiting for it.
+///
+/// The daemon kills the process group on a cancel and answers promptly. If it does not answer, the
+/// tool call must still end, and dropping the session is what stops the command in any case: the
+/// daemon takes a session apart when its client goes away.
+#[cfg(target_os = "freebsd")]
+const JAILBROKER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ask the daemon to stop the running command.
+///
+/// A failure here is not fatal and is not silent: the session is about to be dropped, which stops
+/// the command anyway, so what went wrong is a diagnostic rather than something to report to the
+/// model as the outcome of a command it asked for.
+#[cfg(target_os = "freebsd")]
+async fn stop_jailbroker_command(cancel: &meka_base::sandbox::jailbroker::Cancel) {
+    if let Err(failure) = cancel.send().await {
+        tracing::debug!(
+            "failed to ask the jailbroker to stop the command: {}",
+            failure.message()
+        );
+    }
+}
+
+/// The exit status of a command the daemon ran.
+///
+/// The daemon reports a code, or 128 plus the signal that killed the command, which is the shell's
+/// own convention. Nothing on the wire says which of the two a number above 128 is, and a command
+/// that exits 137 is a thing that happens, so Meka reports the number it was given and claims no
+/// signal: a name in a client's terminal is worth having only when the kernel is what said it.
+#[cfg(target_os = "freebsd")]
+fn jailbroker_exit_metadata(
+    status: i32,
+    reason: Option<&str>,
+    closing: Option<String>,
+) -> meka_base::ports::ToolOutputMetadata {
+    meka_base::ports::ToolOutputMetadata::CommandExit {
+        exit_code: Some(status),
+        signal: None,
+        reason: reason.map(str::to_string),
+        closing,
+    }
+}
+
 /// Windows-only: spawn via `CreateProcessAsUserW` with a Low-integrity token, read stdout/stderr
 /// from the pipe `File`s, and wait/kill through blocking tasks. Mirrors the timeout/cancellation
 /// semantics of the standard path.
@@ -1322,7 +1531,7 @@ async fn run_windows_sandboxed(
 
 /// Abort any pending `JoinHandle` after `timeout`. Used on cancel/timeout cleanup paths where we
 /// don't need the task's output, just its termination.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "freebsd"))]
 async fn abort_after_timeout<T: 'static>(
     mut handle: tokio::task::JoinHandle<T>,
     timeout: std::time::Duration,

@@ -3047,17 +3047,46 @@ mod workspace_shell_boundary {
         assert!(!text.contains("CREATED"), "{text}");
     }
 
-    /// macOS has one `read`-level backend and `detect()` names it, so there is nothing to add.
+    /// macOS and FreeBSD each have one `read`-level backend and `detect()` names it, so there is
+    /// nothing to add.
     #[cfg(not(target_os = "linux"))]
     fn a_backend_detect_does_not_name() -> Option<meka_base::sandbox::SandboxCapability> {
         None
+    }
+
+    /// A directory the backend under test will accept as a workspace root.
+    ///
+    /// Every backend but the jailbroker takes a path anywhere: its writable roots are the
+    /// operator's to admit, and a root under `/tmp` is refused by name when the policy grants
+    /// nothing there, so a fixture placed by habit would exercise the refusal rather than the
+    /// boundary. `None` when the policy grants no writable path at all, which is a host where
+    /// this boundary cannot be exercised and the test says so instead of failing.
+    fn fixture_directory(
+        capability: &meka_base::sandbox::SandboxCapability,
+    ) -> Option<tempfile::TempDir> {
+        #[cfg(target_os = "freebsd")]
+        if let meka_base::sandbox::SandboxCapability::Jailbroker {
+            writable_prefixes, ..
+        } = capability
+        {
+            let parent = writable_prefixes.iter().find(|prefix| prefix.is_dir())?;
+            return tempfile::Builder::new()
+                .prefix("meka-boundary-")
+                .tempdir_in(parent)
+                .ok();
+        }
+        let _ = capability;
+        tempfile::tempdir().ok()
     }
 
     /// One backend's worth of the boundary check above.
     async fn a_workspace_shell_boundary_holds_for(
         capability: meka_base::sandbox::SandboxCapability,
     ) {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let Some(temp) = fixture_directory(&capability) else {
+            eprintln!("skipping {capability:?}: its policy grants no path a workspace root may be");
+            return;
+        };
         let base = meka_base::workspace::canonical_for_test(temp.path());
         let work = base.join("work");
         let outside = base.join("outside");
