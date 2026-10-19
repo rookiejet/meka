@@ -186,7 +186,7 @@ pub fn streaming_rows(text: &str, width: usize, reasoning: bool) -> Vec<Row> {
 const MIN_NESTED_WIDTH: usize = 10;
 /// The columns between two cells of a table, and under them in its rule.
 const TABLE_GAP: usize = 2;
-const BULLET: char = '•';
+const BULLET: char = '–';
 const QUOTE_BAR: char = '▐';
 const RULE: char = '―';
 const TABLE_RULE: char = '─';
@@ -744,6 +744,82 @@ pub(crate) fn is_blank(line: &Line<'static>) -> bool {
         .all(|span| span.content.trim().is_empty() && !has_background(span.style))
 }
 
+/// The rows as strings for a terminal nothing is drawing on: one styled string per row.
+pub fn lines_to_ansi(lines: &[Line<'_>]) -> Vec<String> {
+    lines.iter().map(line_to_ansi).collect()
+}
+
+/// One row as bytes for the write-once renderer: each span's styles applied to it and closed with
+/// it, so a row is a string a writer can print and forget. A screen redraws at another width; a
+/// row printed once cannot take a style back, so every span closes its own.
+pub fn line_to_ansi(line: &Line<'_>) -> String {
+    use crossterm::style::Stylize;
+    let mut row = String::new();
+    for span in &line.spans {
+        let mut styled = span.content.as_ref().with(match span.style.fg {
+            Some(color) => terminal_color(color),
+            None => crossterm::style::Color::Reset,
+        });
+        if let Some(background) = span.style.bg {
+            styled = styled.on(terminal_color(background));
+        }
+        for attribute in terminal_attributes(span.style.add_modifier) {
+            styled = styled.attribute(attribute);
+        }
+        row.push_str(&styled.to_string());
+    }
+    row
+}
+
+/// A ratatui color as the terminal's own.
+fn terminal_color(color: Color) -> crossterm::style::Color {
+    match color {
+        Color::Reset => crossterm::style::Color::Reset,
+        Color::Black => crossterm::style::Color::Black,
+        Color::Red => crossterm::style::Color::DarkRed,
+        Color::Green => crossterm::style::Color::DarkGreen,
+        Color::Yellow => crossterm::style::Color::DarkYellow,
+        Color::Blue => crossterm::style::Color::DarkBlue,
+        Color::Magenta => crossterm::style::Color::DarkMagenta,
+        Color::Cyan => crossterm::style::Color::DarkCyan,
+        Color::Gray => crossterm::style::Color::Grey,
+        Color::DarkGray => crossterm::style::Color::DarkGrey,
+        Color::LightRed => crossterm::style::Color::Red,
+        Color::LightGreen => crossterm::style::Color::Green,
+        Color::LightYellow => crossterm::style::Color::Yellow,
+        Color::LightBlue => crossterm::style::Color::Blue,
+        Color::LightMagenta => crossterm::style::Color::Magenta,
+        Color::LightCyan => crossterm::style::Color::Cyan,
+        Color::White => crossterm::style::Color::White,
+        Color::Rgb(red, green, blue) => crossterm::style::Color::Rgb {
+            r: red,
+            g: green,
+            b: blue,
+        },
+        Color::Indexed(index) => crossterm::style::Color::AnsiValue(index),
+    }
+}
+
+/// The attributes a ratatui modifier asks for, one per bit it holds.
+fn terminal_attributes(modifier: Modifier) -> Vec<crossterm::style::Attribute> {
+    use crossterm::style::Attribute;
+    [
+        (Modifier::BOLD, Attribute::Bold),
+        (Modifier::DIM, Attribute::Dim),
+        (Modifier::ITALIC, Attribute::Italic),
+        (Modifier::UNDERLINED, Attribute::Underlined),
+        (Modifier::SLOW_BLINK, Attribute::SlowBlink),
+        (Modifier::RAPID_BLINK, Attribute::RapidBlink),
+        (Modifier::REVERSED, Attribute::Reverse),
+        (Modifier::HIDDEN, Attribute::Hidden),
+        (Modifier::CROSSED_OUT, Attribute::CrossedOut),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| modifier.contains(*bit))
+    .map(|(_, attribute)| attribute)
+    .collect()
+}
+
 /// A fenced block's body, highlighted for `language` in the screen's code theme, one row per source
 /// line, left for the caller to fold at its width.
 pub(crate) fn code_lines(body: &[String], language: Option<&str>) -> Vec<Line<'static>> {
@@ -1112,6 +1188,195 @@ pub fn edge_rows(rows: Vec<Line<'static>>) -> Vec<Line<'static>> {
             line
         })
         .collect()
+}
+
+/// The mark a status line opens with: the `•` the gutter's act always wore, kept at column 0 where
+/// no gutter runs. A list's bullet wears a dash of its own, so the two are told apart by their
+/// first character alone.
+pub const STATUS_ACT: &str = "•";
+/// The mark a status line of an error opens with: the `■` the gutter's error always wore, kept at
+/// column 0 where no gutter runs.
+pub const STATUS_ERROR: &str = "■";
+
+/// Rows as the left-aligned print-once renderer prints them: each row's text where the screen's
+/// copy model puts it — past the gutter and a code block's margin, without the shading's trailing
+/// fill, a folded code line whole again where the width broke it — and what the gutter said kept
+/// as status lines in the stream: an act opens with [`STATUS_ACT`], an error with
+/// [`STATUS_ERROR`], a warning its `!`, a run its fold glyph and a boundary its own icon, each at
+/// column 0 in the color its kind wears, over the dim that says a row is the screen's own rather
+/// than words said in the conversation. What hangs under a tool call's row prints at column 0
+/// with the call's row above holding the link, while a list's hang and a quote's bar stay, since
+/// they are the text's own shape.
+pub fn flush_rows(rows: Vec<Row>) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::with_capacity(rows.len());
+    for (line, copy) in rows {
+        match copy {
+            // The screen's own and no text: a block's padding prints as the blank row it is.
+            RowCopy::Padding => out.push(Line::default()),
+            RowCopy::Code {
+                from,
+                columns,
+                continues,
+            } => {
+                let code = take_columns(line.spans, from, Some(columns));
+                // A line the width folded prints whole again: the terminal wraps it, and a
+                // selection then copies the line that was written rather than its fold.
+                if continues && let Some(last) = out.last_mut() {
+                    last.spans.extend(code);
+                } else {
+                    out.push(Line::from(code));
+                }
+            }
+            RowCopy::Text => out.push(flush_text_row(line)),
+        }
+    }
+    out
+}
+
+/// [`flush_rows`] for rows that all copy as text.
+pub fn flush_text_rows(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    flush_rows(
+        lines
+            .into_iter()
+            .map(|line| (line, RowCopy::Text))
+            .collect(),
+    )
+}
+
+/// A row of text as it prints flush: the gutter gone, and with it the lead a tool call draws its
+/// tree with — the call's status line above the result holds that link — while a list's hang and
+/// a quote's bar, which begin past the gutter, stay. The shading's trailing fill goes with the
+/// gutter, since a row copies as its text and nothing after it.
+fn flush_text_row(line: Line<'static>) -> Line<'static> {
+    let spans = line.spans;
+    match gutter_mark(&spans) {
+        Some(ACT_GLYPH) => status_row(spans, STATUS_ACT, Style::default().fg(ACCENT)),
+        Some(WARNING_GLYPH) => status_row(spans, WARNING_GLYPH, Style::default().fg(Color::Yellow)),
+        Some(ERROR_GLYPH) => status_row(spans, STATUS_ERROR, Style::default().fg(Color::Red)),
+        Some(FOLDED_GLYPH | OPENED_GLYPH) if spans.iter().any(is_rule) => {
+            boundary_status_row(spans)
+        }
+        Some(FOLDED_GLYPH) => status_row(spans, FOLDED_GLYPH, gray()),
+        Some(OPENED_GLYPH) => status_row(spans, OPENED_GLYPH, gray()),
+        _ => {
+            let lead = if tree_lead(&spans) {
+                connector_indent()
+            } else {
+                TEXT_EDGE
+            };
+            Line::from(trim_trailing_blanks(take_columns(spans, lead, None)))
+        }
+    }
+}
+
+/// The gutter's mark a row carries, its kind told by the glyph the lead opens with: a marked row
+/// opens with the glyph at its first column, where a row of text opens with the gutter's blanks.
+fn gutter_mark(spans: &[Span<'static>]) -> Option<&'static str> {
+    let lead = spans.first()?.content.as_ref();
+    [
+        ACT_GLYPH,
+        WARNING_GLYPH,
+        ERROR_GLYPH,
+        FOLDED_GLYPH,
+        OPENED_GLYPH,
+    ]
+    .into_iter()
+    .find(|glyph| lead.starts_with(*glyph))
+}
+
+/// Whether the row's lead is the one a tool call draws its tree with: the elbow or bar a result
+/// hangs on, a program's `$`, or the blank under them — [`connector_indent`] columns where the
+/// gutter takes [`TEXT_EDGE`].
+fn tree_lead(spans: &[Span<'static>]) -> bool {
+    let Some(lead) = spans.first().map(|span| span.content.as_ref()) else {
+        return false;
+    };
+    lead == "    "
+        || ["│", "$", "└"]
+            .iter()
+            .any(|glyph| lead == format!("  {glyph} "))
+}
+
+/// Whether the span is the rule a boundary draws across the width: the screen's fill, as the
+/// shading's trailing blanks are. Both rule glyphs count — a boundary draws the table's, and a
+/// fold the screen's own.
+fn is_rule(span: &Span<'static>) -> bool {
+    !span.content.is_empty()
+        && span
+            .content
+            .chars()
+            .all(|character| character == RULE || character == TABLE_RULE)
+}
+
+/// A marked row as a status line: the gutter's mark replaced by `icon` in `icon_style`, the words
+/// past the gutter kept with the colors their kind wears, and what stands in the terminal's own
+/// color dimmed, so a status line reads as the screen's own wherever its kind has no color.
+fn status_row(spans: Vec<Span<'static>>, icon: &str, icon_style: Style) -> Line<'static> {
+    let words = trim_trailing_blanks(take_columns(spans, TEXT_EDGE, None));
+    let mut words = dim_status(words);
+    let mut out = Vec::with_capacity(words.len() + 1);
+    out.push(Span::styled(format!("{icon} "), icon_style));
+    out.append(&mut words);
+    Line::from(out)
+}
+
+/// A boundary's row as a status line: the rules it drew across the width go with the shading's
+/// fill, its fold glyph says nothing a row that never redraws can hold, and the icon and words
+/// between the rules are the line.
+fn boundary_status_row(spans: Vec<Span<'static>>) -> Line<'static> {
+    let words: Vec<Span<'static>> = spans.into_iter().filter(|span| !is_rule(span)).collect();
+    let words = trim_trailing_blanks(take_columns(words, TEXT_EDGE, None));
+    let mut words = dim_status(words);
+    if let Some(first) = words.first_mut() {
+        let trimmed = first.content.trim_start();
+        if trimmed.len() != first.content.len() {
+            first.content = trimmed.to_string().into();
+        }
+    }
+    Line::from(words)
+}
+
+/// Spans dimmed where they stand in the terminal's own color; a kind's own color stays, since it
+/// is what says the kind.
+fn dim_status(mut spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    for span in &mut spans {
+        if span.style.fg.is_none() && span.style.bg.is_none() {
+            span.style = gray();
+        }
+    }
+    spans
+}
+
+/// Spans without the blanks their row ends in: the shading's fill and any trailing space, which
+/// the copy model drops together with the gutter.
+fn trim_trailing_blanks(mut spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    while spans
+        .last()
+        .is_some_and(|span| span.content.trim().is_empty())
+    {
+        spans.pop();
+    }
+    if let Some(last) = spans.last_mut() {
+        let trimmed = last.content.trim_end();
+        if trimmed.len() != last.content.len() {
+            last.content = trimmed.to_string().into();
+        }
+    }
+    spans
+}
+
+/// Spans without their first `skip` columns and, where `keep` says so, past their next `keep`: the
+/// cut [`RowCopy`] describes, whole characters and their styles kept. A lead's columns leave it
+/// whole, since a lead is drawn to the columns its row cuts at.
+fn take_columns(spans: Vec<Span<'static>>, skip: usize, keep: Option<usize>) -> Vec<Span<'static>> {
+    let characters = characters_of(&spans);
+    let front = front_columns(&characters, skip);
+    let rest = characters.get(front.len()..).unwrap_or_default();
+    let kept = match keep {
+        Some(keep) => front_columns(rest, keep),
+        None => rest,
+    };
+    join_characters(kept).spans
 }
 
 /// Rows an image is drawn in at most, two pixels to a row.

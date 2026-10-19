@@ -1047,6 +1047,68 @@ fn deferred_tools_defaults_to_native_on_an_official_endpoint_only() {
     }
 }
 
+/// The renderer has one spelling per value, as the flag and the file take it; anything else is
+/// refused naming the words it takes.
+#[test]
+fn the_renderer_has_one_spelling_and_refuses_the_rest() {
+    crate::text::assert_one_spelling(
+        &Renderer::ALL,
+        &["screen", "append"],
+        "retained",
+        "screen, append",
+    );
+}
+
+/// `[display].renderer` is the standing preference and `--renderer` the per-run one; the flag
+/// wins, and a run with neither opens on the screen.
+#[test]
+fn the_renderer_follows_the_file_and_the_flag() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[display]\nrenderer = \"append\"\n",
+    )
+    .expect("write config.toml");
+    let directories = Directories::new(Some(dir.path().to_path_buf()), None);
+    let resolve = |renderer| {
+        ResolvedConfig::resolve(
+            CliOverrides {
+                renderer,
+                ..CliOverrides::default()
+            },
+            &Environment::default(),
+            &directories,
+        )
+        .renderer
+    };
+    assert_eq!(resolve(None), Renderer::Append, "the file's standing word");
+    assert_eq!(
+        resolve(Some(Renderer::Screen)),
+        Renderer::Screen,
+        "the flag overrides it"
+    );
+    let unknown = toml::from_str::<ConfigFile>("[display]\nrenderer = \"retained\"\n")
+        .expect_err("a word that is not a renderer must not parse")
+        .to_string();
+    assert!(
+        unknown.contains("'retained' is not a renderer"),
+        "{unknown}"
+    );
+
+    let empty = tempfile::tempdir().expect("tempdir");
+    let directories = Directories::new(Some(empty.path().to_path_buf()), None);
+    assert_eq!(
+        ResolvedConfig::resolve(
+            CliOverrides::default(),
+            &Environment::default(),
+            &directories
+        )
+        .renderer,
+        Renderer::Screen,
+        "the screen is the default"
+    );
+}
+
 #[test]
 fn the_status_row_is_a_list_of_facts_in_order() {
     let parsed = toml::from_str::<ConfigFile>("[display]\nstatus_row = [\"profile\", \"path\"]\n")

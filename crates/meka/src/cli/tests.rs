@@ -47,10 +47,28 @@ fn cli_defaults() {
     assert!(cli.profile.is_none());
     assert_eq!(cli.format, OutputFormat::Plain);
     assert!(!cli.no_stream);
+    assert!(cli.renderer.is_none());
     assert!(cli.skill.is_none());
     assert!(!cli.oneshot);
     assert!(cli.eager_load_tool.is_empty());
     assert_eq!(cli.verbosity, 0);
+}
+
+/// `--renderer` takes one of the two words the config file takes, and reaches the overrides the
+/// config resolves from. Any other word is refused by clap.
+#[test]
+fn the_renderer_flag_takes_its_two_words() {
+    let cli = Cli::parse_from(["meka", "--renderer", "append"]);
+    assert_eq!(
+        cli.overrides().renderer,
+        Some(meka_base::config::Renderer::Append)
+    );
+    let cli = Cli::parse_from(["meka", "--renderer", "screen"]);
+    assert_eq!(
+        cli.overrides().renderer,
+        Some(meka_base::config::Renderer::Screen)
+    );
+    assert!(Cli::try_parse_from(["meka", "--renderer", "retained"]).is_err());
 }
 
 #[test]

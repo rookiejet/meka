@@ -277,18 +277,18 @@ fn a_loose_list_keeps_its_bullets_and_its_blanks() {
         vec![
             "Today",
             "",
-            "• One: first thing.",
+            "– One: first thing.",
             "",
-            "• Two: second thing.",
+            "– Two: second thing.",
             "",
             "Next",
             "",
-            "• Three",
+            "– Three",
         ],
         "{rows:?}"
     );
     let tight = plain(&markdown_lines("- **A**: one\n- **B**: two\n", 60));
-    assert_eq!(tight, vec!["• A: one", "• B: two"]);
+    assert_eq!(tight, vec!["– A: one", "– B: two"]);
 }
 
 /// A bullet that does not fit keeps its hanging indent on the rows it wraps onto, which is the
@@ -300,9 +300,9 @@ fn a_wrapped_bullet_keeps_its_hanging_indent() {
         30,
     ));
     assert!(rows.len() >= 2, "{rows:?}");
-    assert!(rows[0].trim_start().starts_with('•'), "{rows:?}");
+    assert!(rows[0].trim_start().starts_with('–'), "{rows:?}");
     assert!(
-        rows[1].starts_with("  ") && !rows[1].trim_start().starts_with('•'),
+        rows[1].starts_with("  ") && !rows[1].trim_start().starts_with('–'),
         "the continuation row is indented under the text, not the bullet: {rows:?}"
     );
     assert!(rows.iter().all(|row| display_width(row) <= 30), "{rows:?}");
@@ -356,7 +356,7 @@ fn a_wrapped_item_hangs_under_its_text_and_so_do_its_blocks() {
     assert_eq!(rows, vec![
         "1. one",
         "",
-        "   • a nested bullet that runs",
+        "   – a nested bullet that runs",
         "     past the width",
         "",
         "   a later paragraph of the",
@@ -405,7 +405,7 @@ fn a_quote_bars_every_row_it_holds() {
     assert_eq!(rows, vec![
         "▐ A quote.",
         "▐",
-        "▐ • an item in it that runs",
+        "▐ – an item in it that runs",
         "▐   past the width",
     ]);
 }
@@ -524,7 +524,7 @@ fn a_container_past_the_depth_is_read_as_text() {
             &format!("{}deep\n", "- ".repeat(depth / 2 + 2)),
             200
         )),
-        vec![format!("{}- - deep", "• ".repeat(depth / 2))]
+        vec![format!("{}- - deep", "– ".repeat(depth / 2))]
     );
     let quotes = ">".repeat(depth);
     let rows = plain(&markdown_lines(
@@ -541,7 +541,7 @@ fn a_container_past_the_depth_is_read_as_text() {
 fn a_list_thirty_levels_deep_nests_at_every_level() {
     assert_eq!(
         plain(&markdown_lines(&format!("{}deep\n", "- ".repeat(30)), 200)),
-        vec![format!("{}deep", "• ".repeat(30))]
+        vec![format!("{}deep", "– ".repeat(30))]
     );
 }
 
@@ -1505,4 +1505,138 @@ fn a_forged_tool_name_cannot_leave_its_row() {
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].contains('\u{1b}'), "{rows:?}");
     assert!(rows[0].contains("file_read"), "{rows:?}");
+}
+
+/// The rows of a left-aligned run as text: what [`flush_rows`] prints.
+fn flush_plain(rows: Vec<Row>) -> Vec<String> {
+    plain(&flush_rows(rows))
+}
+
+/// A marked row prints as a status line: its gutter mark replaced by the status mark in its
+/// kind's color, the words past the gutter kept, and the shading's fill dropped with the
+/// gutter.
+#[test]
+fn a_marked_row_prints_as_a_status_line() {
+    let row = Line::from(vec![
+        Span::styled(format!("{ACT_GLYPH:<TEXT_EDGE$}"), gray()),
+        Span::styled("shell", Style::default().fg(ACCENT)),
+        Span::styled("  ", Style::default().bg(RUN_BACKGROUND)),
+    ]);
+    let rows = flush_rows(vec![(row, RowCopy::Text)]);
+    let cells: Vec<(&str, Option<Color>)> = rows[0]
+        .spans
+        .iter()
+        .map(|span| (span.content.as_ref(), span.style.fg))
+        .collect();
+    assert_eq!(cells.len(), 2, "{cells:?}");
+    assert_eq!(cells[0].0, format!("{STATUS_ACT} "), "{cells:?}");
+    assert_eq!(cells[0].1, Some(ACCENT), "{cells:?}");
+    assert_eq!(cells[1], ("shell", Some(ACCENT)), "{cells:?}");
+    // A warning keeps its `!` and an error gets a mark of its own, each in its color.
+    let marked = |glyph: &str, style: Style| {
+        vec![(
+            Line::from(vec![
+                Span::styled(format!("{glyph:<TEXT_EDGE$}"), gray()),
+                Span::styled("failed", style),
+            ]),
+            RowCopy::Text,
+        )]
+    };
+    assert_eq!(
+        flush_plain(marked(WARNING_GLYPH, Style::default().fg(Color::Yellow))),
+        vec![format!("{WARNING_GLYPH} failed")]
+    );
+    assert_eq!(
+        flush_plain(marked(ERROR_GLYPH, Style::default().fg(Color::Red))),
+        vec![format!("{STATUS_ERROR} failed")]
+    );
+}
+
+/// A boundary prints its icon and words: the rules it drew across the width go with the
+/// shading's fill, and its fold glyph with them.
+#[test]
+fn a_boundary_prints_its_icon_and_words_without_its_rules() {
+    let row = boundary_row(FOLDED_GLYPH, "→←", "Context compacted", 80);
+    let out = flush_plain(vec![(row, RowCopy::Text)]);
+    assert_eq!(out, vec!["→← Context compacted"]);
+    assert!(
+        !out[0].contains(TABLE_RULE) && !out[0].contains(FOLDED_GLYPH),
+        "{out:?}"
+    );
+}
+
+/// What hangs under a tool call's row prints at column 0 with the call's row above holding
+/// the link: the elbow and bar of the tree, and a program's `$`.
+#[test]
+fn a_tool_s_tree_prints_at_the_column_zero() {
+    let leaded = |lead: &str, text: &str| {
+        (
+            Line::from(vec![
+                Span::styled(lead.to_string(), gray()),
+                Span::styled(text.to_string(), Style::default()),
+            ]),
+            RowCopy::Text,
+        )
+    };
+    assert_eq!(
+        flush_plain(vec![
+            leaded("  └ ", "output"),
+            leaded("    ", "continued"),
+            leaded("  │ ", "argument"),
+            leaded("  $ ", "program"),
+        ]),
+        vec!["output", "continued", "argument", "program"]
+    );
+}
+
+/// A list's hang and a quote's bar begin past the gutter and stay with their text: only the
+/// gutter is cut.
+#[test]
+fn a_list_hang_and_a_quote_bar_stay_with_their_text() {
+    let rows = vec![
+        (
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("– ".to_string(), Style::default()),
+                Span::raw("item"),
+            ]),
+            RowCopy::Text,
+        ),
+        (
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(QUOTE_BAR.to_string(), Style::default()),
+                Span::raw(" "),
+                Span::raw("A quote."),
+            ]),
+            RowCopy::Text,
+        ),
+    ];
+    assert_eq!(flush_plain(rows), vec!["– item", "▐ A quote."]);
+}
+
+/// A line the width folded prints whole again, since the terminal wraps it and a selection
+/// copies the line that was written; the block's padding prints as the blank row it is.
+#[test]
+fn a_folded_code_line_prints_whole_again() {
+    let line = "x".repeat(70);
+    let (first, rest) = line.split_at(36);
+    let code = |text: &str, columns: usize, continues: bool| {
+        (
+            Line::from(vec![Span::raw("   "), Span::raw(text.to_string())]),
+            RowCopy::Code {
+                from: 3,
+                columns,
+                continues,
+            },
+        )
+    };
+    assert_eq!(
+        flush_plain(vec![
+            code(first, 36, false),
+            code(rest, 34, true),
+            (Line::default(), RowCopy::Padding),
+        ]),
+        vec![line, String::new()]
+    );
 }

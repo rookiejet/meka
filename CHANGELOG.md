@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The append renderer: `--renderer append`, or `[display].renderer = "append"`, runs the session
+  as rows that print once into the terminal's normal buffer. Its scrollback and selection keep
+  working, nothing is redrawn, and no mouse is captured.
+- The append composer carries the screen's status row under its input line: the permission level
+  always opens it, then whatever `[display].status_row` lists, redrawn in place with the line
+  being typed and never printed into the terminal's buffer.
+- The append composer takes a multi-line paste as one prompt (bracketed paste), sent intact.
+  Alt+Enter and Ctrl+J type a line break, and it grows a row for each line of the prompt.
+- The append composer shows a working row above its input while a turn runs: the spinner, what
+  the agent is doing, the seconds it has run and `Esc to stop`. It says the turn is waiting for an
+  answer while a question is open, and clears when the turn ends.
+- Append mode folds MCP tool progress reports onto the call's own row, as the screen does, and
+  completes slash commands and their arguments on Tab.
+- Append rows print flush left: the gutter is dropped so the terminal's own selection copies what
+  is on the screen, and what the gutter said is kept as status lines in the stream — an act `•`,
+  an error `■`, a warning its `!`, a prompt `>`, a boundary its `→←` — each in its kind's color
+  over the dim that marks the screen's own words. A tool call's result prints flush under its
+  call's status line, a folded code line prints whole again, and a sent prompt's status line
+  states the level and class its bar carried in color.
 - Three `opencode-go` backends, one per protocol, for OpenCode Go's subscription. An account that
   names no `base_url` — `meka account add`'s empty answer — goes to the gateway's own URL.
 - OpenCode Go requests carry the required `x-opencode-session` header per conversation.
@@ -16,7 +35,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FreeBSD: `shell_execute` at `read` and `workspace` runs in a jail `jailbrokerd` builds.
 - `[shell].jailbroker_socket` names the socket that daemon listens on.
 
+### Changed
+
+- A response's unordered list items open with a dash (`–`), not the `•` an act's status rows wear,
+  so a list's rows are never read as tool calls where both sit at column 0.
+
 ### Fixed
+
+- A multi-line paste into the append renderer sends one prompt on Windows as everywhere else:
+  crossterm reports no bracketed paste there, so the terminal is read as a raw VT stream, where
+  the paste markers that make one prompt of a run are visible.
+- Esc stops a running turn in the append renderer, as its working row promises and the screen's
+  Esc does.
 
 - Builds on FreeBSD.
 

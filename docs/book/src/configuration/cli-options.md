@@ -462,6 +462,17 @@ Disable streaming for this run. The agent waits for the complete response before
 meka --no-stream
 ```
 
+### `--renderer <RENDERER>`
+
+Which renderer draws this run's interactive session: `screen` (the default) or `append`, the
+write-once one that prints rows into the terminal's normal buffer and redraws nothing.
+[`display.renderer`](./config-file.md#displayrenderer) is the standing form. A one-shot run is not
+interactive and draws nothing.
+
+```bash
+meka --renderer append
+```
+
 ### `--format <FORMAT>`
 
 What a `--oneshot` run writes to stdout: `plain` (the default) prints the answer's last text block as text when the turn ends; `json` prints one object when it ends. Neither writes anything during the turn. See [One-shot mode](../usage/one-shot-mode.md#json-output) for the object's fields. The flag applies to `--oneshot` alone; a run without it is refused. `meka account usage`, `whoami` and `stats` take the same flag and values, and `meka session export --format` takes `markdown` or `json`.

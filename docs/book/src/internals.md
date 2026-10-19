@@ -451,6 +451,45 @@ hold the words typed meanwhile from the turn.
   `withdraw_unanswered_prompt` takes the items back with the prompt if the turn then fails before
   the provider accepts anything. A tool round is never cut.
 
+## The append renderer
+
+`--renderer append` and `[display].renderer` select a second interactive renderer on the same
+host: `meka_tui::run` hands the same `ScreenLaunch` and `Held` to `append::run_append` instead of
+`screen::run_screen`. The holder attaches to the session as an `Observer` either way, so the
+runtime's events, prompts and commands reach both renderers through the same channel. What differs
+is what the host does with an event: the screen lays the transcript out again, while the append
+renderer feeds each event to `model::Transcript` and prints the rows of the entries it has not
+printed yet, once, through `console::Console`.
+
+One rule governs it: a printed row is never touched again. `Console` decides the blank between two
+blocks in one pure `step(State, Action)`, keeps the cursor's row state, and writes each batch as one
+synchronized update with the cursor hidden. The one thing a run like this redraws is the composer
+block: the line being typed and, under it, `view::status_line` over the same `StatusFacts` the
+screen draws — the permission level first, then `[display].status_row` in order. Both rows are
+transient, erased whole before any content prints over them, so no status chrome reaches the
+scrollback. Hints the screen hangs on the row's right edge print here as rows of their own.
+
+The screen's metadata surfaces are the status row, the transcript rows and `/status`. The append
+renderer shares the transcript vocabulary (`view::entry_rows`) and answers `/status` through
+`commands::answer`, so the status row is the one ambient surface it has to carry. Its facts come
+from the session's `Live` settings and gauge and from the runtime's installation and work counts;
+`shell_mode` is always false, since append mode refuses `!command`. An MCP server's progress
+reports fold into `Item::ToolCall::progress`, the field the screen draws them in, so a settled call
+carries its last progress line rather than a live line per update.
+
+What stays out is what a printed row cannot do: status facts are never transcript rows, inbox
+`delivered` marks are never revised in place, and a compaction prints opened out because a row
+printed once cannot open later. The gutter is gone: `meka_host::render::tui::flush_rows` puts each
+row's text where a selection of it would land — past the gutter and a code block's margin, a line
+folded at the width whole again — and what the gutter said becomes status lines in the stream, an
+act `•`, an error `■`, a warning `!`, a prompt `>`, a boundary `→← Context compacted`. An
+unordered list opens with `–` so its rows cannot be read as tool calls at column 0.
+
+On Windows the terminal is read as a raw VT byte stream (`vt_input`) through a vendored crossterm
+parser (`vt_parse`), because the console input records crossterm reads there never report
+bracketed paste. A multi-line paste therefore arrives as one `Event::Paste` and is sent as one
+prompt everywhere. A resize is polled, since a raw read reports neither it nor the mouse.
+
 ## Ports
 
 An engine is built with three ports (`crates/meka-base/src/ports.rs`): `Events`, which it tells

@@ -659,9 +659,12 @@ async fn async_main(
         let opened = meka_runtime::process::Runtime::open(setup).await?;
         return meka_acp::run(opened, serving).await;
     }
-    // The screen's log queue is attached by its setup, ahead of the runtime, so what opening the
-    // runtime warns of is a row on the screen; a failure to open hands what was queued back to
-    // stderr ahead of its own line.
+    // The interactive renderer the run resolved: the screen draws the terminal, the append
+    // renderer prints each row once into its normal buffer.
+    let renderer = config.renderer;
+    // The log queue is attached by the interactive host's setup, ahead of the runtime, so what
+    // opening the runtime warns of is a row on the run; a failure to open hands what was queued
+    // back to stderr ahead of its own line.
     let (setup, launching) = meka_tui::setup(config, option_env!("MEKA_GIT_REVISION"))?;
     let opened = match meka_runtime::process::Runtime::open(setup).await {
         Ok(opened) => opened,
@@ -671,7 +674,7 @@ async fn async_main(
         }
     };
     let interruptions = meka_host::terminal::Interruptions::of_the_process();
-    meka_tui::run(opened, launching, opening, interruptions).await
+    meka_tui::run(opened, launching, opening, interruptions, renderer).await
 }
 
 #[cfg(test)]

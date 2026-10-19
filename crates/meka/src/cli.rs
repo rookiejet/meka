@@ -1312,6 +1312,18 @@ pub(crate) struct Cli {
     /// Disable streaming for this run
     #[arg(long = "no-stream")]
     pub(crate) no_stream: bool,
+    #[arg(
+        long = "renderer",
+        value_name = "RENDERER",
+        help = listed(
+            "Interactive renderer (see `[display] renderer`)",
+            meka_base::config::Renderer::ALL
+                .iter()
+                .map(|renderer| renderer.name()),
+            ""
+        )
+    )]
+    pub(crate) renderer: Option<meka_base::config::Renderer>,
     #[arg(long = "format", default_value = "plain", value_name = "FORMAT", help = output_format_help())]
     pub(crate) format: OutputFormat,
     /// Exit after the first turn
@@ -1362,6 +1374,7 @@ impl Cli {
             additional_workspace_directories: pinned(&self.additional_workspace_directory),
             additional_readable_directories: pinned(&self.additional_readable_directory),
             no_stream: self.no_stream,
+            renderer: self.renderer,
             resume: self.resume.clone(),
             continue_last: self.continue_last,
             prompt: self.prompt.clone(),
