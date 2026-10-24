@@ -3598,6 +3598,10 @@ pub(crate) fn write_message_markdown(
 /// shortcut reference link only when a matching definition exists, and none does.
 pub const REDACTED_THINKING: &str = "[redacted thinking]";
 
+/// The text block that stands in for an assistant message left with no content, which every wire
+/// refuses: the converter's placeholder for an empty message.
+pub const NO_MESSAGE_CONTENT: &str = "[No message content]";
+
 /// What the tests of a type a store row or an archive holds share, in whichever crate owns it.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {

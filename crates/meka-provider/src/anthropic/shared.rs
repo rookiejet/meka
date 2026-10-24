@@ -170,6 +170,73 @@ pub(super) fn insert_thinking_fields(
     }
 }
 
+/// Ask the API to drop, rather than reject, a replayed thinking block whose signature no longer
+/// matches the prefix it was made under. The prefix moves whenever the system prompt, the tools
+/// array or an earlier message changes: a `tool_load` appends to the array, an MCP server
+/// withdraws a tool, and a compaction that keeps recent turns rewrites what comes before them.
+/// Without this the whole request fails with "Invalid `signature` in `thinking` block". The
+/// dropped reasoning is the only loss; the rest of the history goes out unchanged. Needs the
+/// `thinking-binding-controls-2026-08-01` beta header, which the caller sends alongside it.
+pub(super) fn bind_thinking_blocks(body: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(thinking) = body
+        .get_mut("thinking")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        thinking.insert(
+            "block_binding".to_string(),
+            serde_json::json!({ "prefix_mismatch_behavior": "drop_block" }),
+        );
+    }
+}
+
+/// Whether `thinking.block_binding` is refused outside adaptive thinking on this model. Sonnet 5.5
+/// and Haiku 5.5 take the field only with `adaptive`; under `enabled` the request is a 400, so
+/// budgeted sessions on these models cannot ask the API to drop a stale block and must drop it
+/// themselves. See [`drop_past_turn_reasoning`].
+pub(super) fn binding_needs_adaptive(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    (lower.contains("sonnet") || lower.contains("haiku"))
+        && parse_model_version(&lower) == Some((5, 5))
+}
+
+/// Removes the reasoning blocks of every assistant turn before the current one, for the models in
+/// [`binding_needs_adaptive`] under budgeted thinking. A replayed block signed under a prefix that
+/// has since moved fails the whole request, and with no binding field the API cannot drop it.
+/// The current turn starts at the last user message that carries no tool result, so its tool loop
+/// keeps the reasoning the API requires it to replay. Older turns lose only their reasoning.
+pub(super) fn drop_past_turn_reasoning(claude_messages: &mut [serde_json::Value]) {
+    let is_user_turn = |message: &serde_json::Value| {
+        let has_tool_result = message
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"));
+        message["role"] == "user" && !has_tool_result
+    };
+    let current_turn_start = claude_messages.iter().rposition(is_user_turn).unwrap_or(0);
+    for message in claude_messages.iter_mut().take(current_turn_start) {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        let Some(blocks) = message["content"].as_array_mut() else {
+            continue;
+        };
+        blocks.retain(|block| {
+            !matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            )
+        });
+        // A turn that was only reasoning would go out with no content, which the API refuses; the
+        // placeholder the converter uses for an empty message stands in.
+        if blocks.is_empty() {
+            blocks.push(serde_json::json!({
+                "type": "text",
+                "text": meka_base::conversation::NO_MESSAGE_CONTENT
+            }));
+        }
+    }
+}
+
 /// The thinking object with Claude Code's `display` added when the backend asks for one.
 fn with_display(mut thinking: serde_json::Value, display: Option<&str>) -> serde_json::Value {
     if let (Some(display), Some(object)) = (display, thinking.as_object_mut()) {
@@ -375,7 +442,7 @@ fn claude_image_block(source: &meka_base::image::ImageSource) -> serde_json::Val
 fn no_message_content() -> serde_json::Value {
     serde_json::json!({
         "type": "text",
-        "text": "[No message content]"
+        "text": meka_base::conversation::NO_MESSAGE_CONTENT
     })
 }
 

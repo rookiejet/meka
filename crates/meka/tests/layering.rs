@@ -1123,7 +1123,7 @@ const LABELS: &[(&str, &str)] = &[
     ("[Meka warn]", "crates/meka-acp/src/messages.rs"),
     (
         "[No message content]",
-        "crates/meka-provider/src/anthropic/shared.rs",
+        "crates/meka-base/src/conversation.rs",
     ),
 ];
 

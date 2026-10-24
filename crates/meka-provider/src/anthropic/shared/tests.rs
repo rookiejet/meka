@@ -2673,3 +2673,82 @@ fn build_body_within_budget_no_notice_when_within_budget() {
     assert_eq!(body, "{}");
     assert!(notice.is_none());
 }
+/// Only Sonnet 5.5 and Haiku 5.5 refuse the binding field under budgeted thinking; the other
+/// models, and the older 5.x and 4.x lines of the same families, are left as they were.
+#[test]
+fn budgeted_binding_is_refused_on_sonnet_and_haiku_5_5_only() {
+    for model in [
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5-20261001",
+    ] {
+        assert!(super::binding_needs_adaptive(model), "{model}");
+    }
+    for model in [
+        "claude-opus-5-5",
+        "claude-sonnet-5",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5-20251001",
+        "claude-3-5-sonnet-20241022",
+    ] {
+        assert!(!super::binding_needs_adaptive(model), "{model}");
+    }
+}
+
+/// Past turns lose their reasoning; the current turn, including the tool loop it runs, keeps
+/// all of it, because the API requires the last assistant turn's reasoning to be replayed.
+#[test]
+fn past_turn_reasoning_is_dropped_and_the_current_tool_loop_keeps_its_own() {
+    let mut messages = vec![
+        serde_json::json!({"role": "user", "content": [{"type": "text", "text": "first"}]}),
+        serde_json::json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "old", "signature": "s1"},
+            {"type": "text", "text": "answer"},
+        ]}),
+        serde_json::json!({"role": "user", "content": [{"type": "text", "text": "second"}]}),
+        serde_json::json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "loop", "signature": "s2"},
+            {"type": "tool_use", "id": "t1", "name": "read", "input": {}},
+        ]}),
+        serde_json::json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+        ]}),
+        serde_json::json!({"role": "assistant", "content": [
+            {"type": "redacted_thinking", "data": "r"},
+            {"type": "text", "text": "done"},
+        ]}),
+    ];
+    let current_loop = messages[3].clone();
+    let current_end = messages[5].clone();
+
+    super::drop_past_turn_reasoning(&mut messages);
+
+    assert_eq!(
+        messages[1],
+        serde_json::json!({"role": "assistant", "content": [
+            {"type": "text", "text": "answer"},
+        ]})
+    );
+    assert_eq!(messages[3], current_loop);
+    assert_eq!(messages[5], current_end);
+}
+
+/// A past turn that was only reasoning gets the converter's placeholder rather than an empty
+/// content array, which the API refuses.
+#[test]
+fn a_past_turn_of_only_reasoning_keeps_a_non_empty_content() {
+    let mut messages = vec![
+        serde_json::json!({"role": "user", "content": [{"type": "text", "text": "first"}]}),
+        serde_json::json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "alone", "signature": "s"},
+        ]}),
+        serde_json::json!({"role": "user", "content": [{"type": "text", "text": "second"}]}),
+    ];
+
+    super::drop_past_turn_reasoning(&mut messages);
+
+    assert_eq!(
+        messages[1]["content"],
+        serde_json::json!([{"type": "text", "text": "[No message content]"}])
+    );
+}
