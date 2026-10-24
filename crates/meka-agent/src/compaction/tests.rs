@@ -2150,9 +2150,10 @@ async fn a_summary_of_whitespace_alone_is_asked_for_once_more() {
     );
 }
 
-/// The summary goes out with the conversation's thinking, and only a rejection of a thinking
-/// block's signature, which Claude answers wherever it enforces its check since the summary
-/// has its own system prompt and no tools, sends it again without.
+/// The summary goes out with no reasoning to be rejected over: the summarizer strips it before
+/// the request, since that request has its own system prompt and no tools. A rejection that still
+/// names a thinking block's signature is answered with one more request, and that one carries no
+/// reasoning either.
 #[tokio::test]
 async fn a_summary_rejected_over_a_thinking_signature_is_asked_again_without_the_thinking() {
     let provider = Arc::new(MockProvider::from_rounds(vec![
@@ -2204,14 +2205,54 @@ async fn a_summary_rejected_over_a_thinking_signature_is_asked_again_without_the
     assert!(the_summary_message(&messages).contains("the summary"));
 
     let sent = provider.completions();
-    let carries_signed = |messages: &[Message]| {
-        messages
-            .iter()
-            .any(|message| message.without_claude_thinking().is_some())
+    let carries_reasoning = |messages: &[Message]| {
+        messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                )
+            })
+        })
     };
     assert_eq!(sent.len(), 2, "the rejected summary and the one after it");
-    assert!(carries_signed(&sent[0]), "sent with the thinking first");
-    assert!(!carries_signed(&sent[1]), "and again without it");
+    assert!(
+        !carries_reasoning(&sent[0]),
+        "the summarizer is sent no reasoning to be rejected over"
+    );
+    assert!(
+        !carries_reasoning(&sent[1]),
+        "and the retry carries none either"
+    );
+}
+
+/// A signed thinking block replayed into a request whose tools array differs is rejected by
+/// Anthropic ("Invalid `signature` in `thinking` block"), so compaction must not send one.
+/// Everything else in the reply stays, in its order.
+#[test]
+fn a_compaction_request_carries_no_reasoning_blocks() {
+    let mut content = vec![
+        ContentBlock::Thinking {
+            parts: vec![meka_base::conversation::ReasoningPart::reasoning("private")],
+            opaque: Some(meka_base::conversation::OpaqueReasoning::Signed {
+                signature: "sig".to_string(),
+            }),
+            provider_fields: None,
+        },
+        ContentBlock::RedactedThinking {
+            data: "opaque".to_string(),
+            provider_fields: None,
+        },
+        ContentBlock::Text {
+            text: "answer".to_string(),
+            provider_fields: None,
+        },
+    ];
+    strip_reasoning(&mut content);
+    assert_eq!(content, vec![ContentBlock::Text {
+        text: "answer".to_string(),
+        provider_fields: None,
+    }]);
 }
 
 /// A checkpoint rejected over a thinking block's signature carries on without the thinking

@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Esc does.
 
 - Builds on FreeBSD.
+- Compaction requests send no reasoning blocks, so the summarizer no longer fails when it sends
+  no tools.
 
 ## [0.97.2] - 2026-12-08
 
