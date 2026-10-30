@@ -2255,6 +2255,124 @@ fn a_compaction_request_carries_no_reasoning_blocks() {
     }]);
 }
 
+/// A kept tail crosses a compaction carrying reasoning signed over the prefix the summary
+/// replaces, so the blocks can never validate again and must not reach the wire: the API
+/// rejects the request ("Invalid `signature` in `thinking` block... bound to a different
+/// conversation"), and its suggested `block_binding` remedy does not survive every gateway.
+/// Rounds keep their tool calls; a message that was only reasoning gets the converter's
+/// placeholder; user messages pass through untouched.
+#[test]
+fn a_kept_tail_message_loses_its_dead_reasoning() {
+    use meka_base::conversation::{
+        NO_MESSAGE_CONTENT, OpaqueReasoning, ReasoningPart, ToolResultContent,
+    };
+
+    let mut assistant = Message {
+        role: Role::Assistant,
+        provider_fields: None,
+        content: vec![
+            ContentBlock::Thinking {
+                parts: vec![ReasoningPart::reasoning("private")],
+                opaque: Some(OpaqueReasoning::Signed {
+                    signature: "sig".to_string(),
+                }),
+                provider_fields: None,
+            },
+            ContentBlock::RedactedThinking {
+                data: "opaque".to_string(),
+                provider_fields: None,
+            },
+            ContentBlock::ToolUse {
+                id: "toolu_1".to_string(),
+                name: "shell_execute".to_string(),
+                input: serde_json::json!({"command": "true"}),
+                unparsed: None,
+                provider_fields: None,
+            },
+        ],
+    };
+    strip_kept_reasoning(&mut assistant);
+    assert_eq!(assistant.content, vec![ContentBlock::ToolUse {
+        id: "toolu_1".to_string(),
+        name: "shell_execute".to_string(),
+        input: serde_json::json!({"command": "true"}),
+        unparsed: None,
+        provider_fields: None,
+    }]);
+
+    let mut reasoning_only = Message {
+        role: Role::Assistant,
+        provider_fields: None,
+        content: vec![ContentBlock::Thinking {
+            parts: vec![ReasoningPart::reasoning("private")],
+            opaque: Some(OpaqueReasoning::Signed {
+                signature: "sig".to_string(),
+            }),
+            provider_fields: None,
+        }],
+    };
+    strip_kept_reasoning(&mut reasoning_only);
+    assert_eq!(reasoning_only.content, vec![ContentBlock::Text {
+        text: NO_MESSAGE_CONTENT.to_string(),
+        provider_fields: None,
+    }]);
+
+    let mut user = Message {
+        role: Role::User,
+        provider_fields: None,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "toolu_1".to_string(),
+            content: vec![ToolResultContent::Text {
+                text: "done".to_string(),
+            }],
+            is_error: false,
+            display: None,
+        }],
+    };
+    let before = user.content.clone();
+    strip_kept_reasoning(&mut user);
+    assert_eq!(user.content, before);
+}
+
+/// Reasoning that still has a job on its wire crosses the boundary untouched: `Sealed` is the
+/// Responses API's resume state, and `Verbatim` is the `reasoning_content` DeepSeek's thinking
+/// mode rejects a tool request without. Only Anthropic's invalidated signatures are dropped.
+#[test]
+fn a_kept_tail_message_keeps_its_replayable_reasoning() {
+    use meka_base::conversation::{OpaqueReasoning, ReasoningPart};
+
+    let mut message = Message {
+        role: Role::Assistant,
+        provider_fields: None,
+        content: vec![
+            ContentBlock::Thinking {
+                parts: vec![ReasoningPart::reasoning("resumable")],
+                opaque: Some(OpaqueReasoning::Sealed {
+                    encrypted_content: "blob".to_string(),
+                    id: Some("rs_1".to_string()),
+                    origin: None,
+                }),
+                provider_fields: None,
+            },
+            ContentBlock::Thinking {
+                parts: vec![ReasoningPart::reasoning("wants replay")],
+                opaque: Some(OpaqueReasoning::Verbatim),
+                provider_fields: None,
+            },
+            ContentBlock::ToolUse {
+                id: "toolu_1".to_string(),
+                name: "shell_execute".to_string(),
+                input: serde_json::json!({"command": "true"}),
+                unparsed: None,
+                provider_fields: None,
+            },
+        ],
+    };
+    let before = message.content.clone();
+    strip_kept_reasoning(&mut message);
+    assert_eq!(message.content, before);
+}
+
 /// A checkpoint rejected over a thinking block's signature carries on without the thinking
 /// rather than falling back to the summarizer, which writes no memory: its copy is its own, so
 /// the conversation is untouched.

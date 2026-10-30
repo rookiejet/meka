@@ -184,6 +184,49 @@ pub(super) fn strip_reasoning(content: &mut Vec<ContentBlock>) {
     });
 }
 
+/// Drop the reasoning a kept tail carries across a compaction boundary **that no wire can use
+/// again**, and nothing else.
+///
+/// Anthropic binds each replayed thinking block to the prefix it was produced under: the system
+/// prompt, the tools array and the messages before it. A compaction replaces that prefix with a
+/// summary, so the tail's signed blocks can never validate again — the failure is "Invalid
+/// `signature` in `thinking` block... bound to a different conversation", and the API's own remedy
+/// for it is "Remove the block". Asking the API to drop them instead (`thinking.block_binding`) is
+/// not enough: a gateway that strips the setting before it reaches Anthropic leaves the request
+/// exactly as broken as one that never sent it (measured against api.commandcode.ai, 2026-10-29),
+/// and an endpoint that honors it drops the block server-side anyway. Either way that reasoning is
+/// lost the moment the head is replaced, so `Signed` blocks and Claude's `RedactedThinking` —
+/// whose sealed chain is bound the same way, and which no other wire replays — are left behind.
+///
+/// The other two `OpaqueReasoning` shapes stay, because they are not dead on their wires: `Sealed`
+/// is the Responses API's resume state, and `Verbatim` is the Chat Completions `reasoning_content`
+/// that DeepSeek's thinking mode *rejects* a tool request without (`OpaqueReasoning`'s own doc).
+/// The Claude wire is unaffected either way: its converter sends only signed blocks to begin with.
+/// Rounds keep their `tool_use`/`tool_result` pairs and an assistant turn whose reasoning is
+/// absent is accepted even mid tool loop (same measurement as above). An assistant message left
+/// with no content goes out under the same placeholder the converter uses for an empty message.
+pub(super) fn strip_kept_reasoning(message: &mut Message) {
+    if message.role != Role::Assistant {
+        return;
+    }
+    message.content.retain(|block| {
+        !matches!(
+            block,
+            ContentBlock::RedactedThinking { .. }
+                | ContentBlock::Thinking {
+                    opaque: Some(meka_base::conversation::OpaqueReasoning::Signed { .. }),
+                    ..
+                }
+        )
+    });
+    if message.content.is_empty() {
+        message.content.push(ContentBlock::Text {
+            text: meka_base::conversation::NO_MESSAGE_CONTENT.to_string(),
+            provider_fields: None,
+        });
+    }
+}
+
 /// Take the thinking Claude checks out of a compaction's own copy of the conversation, for a
 /// request Claude rejected over a thinking block's signature. Returns whether there was any.
 fn remove_claude_thinking(messages: &mut [Message]) -> bool {
@@ -851,13 +894,21 @@ impl Agent {
         // budget (~10% of the window, capped), snapped back to a clean user boundary so
         // tool_use/tool_result pairs are never orphaned. Taken here, before the summarizer
         // consumes the head.
-        let (to_summarize, to_keep, retained) = split_and_retain(
+        let (to_summarize, mut to_keep, retained) = split_and_retain(
             messages.as_slice(),
             kept,
             request.trigger != CompactionTrigger::Retention,
             request.request_in_flight.as_deref(),
             self.context_window(),
         );
+        // The kept tail is about to be re-appended under a summary that replaces its prefix, which
+        // is exactly the move that strands its signed reasoning; see `strip_kept_reasoning`. Done
+        // here rather than at the converter because the store is the one place that knows when the
+        // prefix moved, so every later request — the running turn's continuation included —
+        // replays rounds without dead blocks instead of gambling on the endpoint dropping them.
+        for message in &mut to_keep {
+            strip_kept_reasoning(message);
+        }
         // The list the boundary carries: as it stood before the kept tail. The replay that
         // recovers the list starts from the boundary and applies the tail's calls after it, so a
         // boundary holding the live list, which those calls already built, would have them
