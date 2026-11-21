@@ -178,6 +178,7 @@ fn every_stated_key_names_a_profile_add_flag() {
         encrypted_reasoning: Some(true),
         reasoning_summary: Some(true),
         cyber_access_program: Some("standard".to_string()),
+        headers: vec![("x-trace".to_string(), "1".to_string())],
         parameters: vec![("seed".to_string(), toml_edit::Value::from(1))],
     };
     let keys = every.stated_keys();
@@ -410,7 +411,12 @@ fn each_profile_key_parses_the_way_its_add_flag_does() {
             "thinking" => "adaptive",
             "deferred_tools" => "native",
             "fallbacks" => "backup",
-            // Set a field at a time, and removed whole.
+            // Set one name or field at a time, and removed whole.
+            "headers" => {
+                assert!(parse_profile_change("headers.x-trace", Some("1")).is_ok());
+                assert!(parse_profile_change(key, None).is_ok());
+                continue;
+            }
             "parameters" => {
                 assert!(parse_profile_change("parameters.seed", Some("1")).is_ok());
                 assert!(parse_profile_change(key, None).is_ok());
@@ -437,16 +443,16 @@ fn a_parameter_is_set_one_field_at_a_time() {
     };
     assert!(matches!(
         change("parameters.temperature", Some("0.6")),
-        Ok(ParametersChange::Field(field, Some(value)))
+        Ok(SubtableChange::Field(field, Some(value)))
             if field == "temperature" && value.as_float() == Some(0.6)
     ));
     assert!(matches!(
         change("parameters.temperature", None),
-        Ok(ParametersChange::Field(field, None)) if field == "temperature"
+        Ok(SubtableChange::Field(field, None)) if field == "temperature"
     ));
     assert!(matches!(
         change("parameters", None),
-        Ok(ParametersChange::Remove)
+        Ok(SubtableChange::Remove)
     ));
     ensure_settable_key("parameters.temperature").expect("settable");
     ensure_settable_key("parameters").expect("removable");
@@ -477,6 +483,53 @@ fn a_parameter_is_set_one_field_at_a_time() {
             message.contains("`--parameter` takes FIELD=VALUE"),
             "{message}"
         );
+    }
+}
+
+/// `headers.<name>` sets or removes one entry, its value a header value as typed, an empty one
+/// included; the table goes whole with `--unset headers`, and a name left out, a value for the
+/// whole table and a malformed `--header` are refused with the spelling that works.
+#[test]
+fn a_header_is_set_one_name_at_a_time() {
+    let change = |key: &str, value: Option<&str>| {
+        parse_profile_change(key, value)
+            .map(|changes| changes.headers)
+            .map_err(|error| error.to_string())
+    };
+    assert!(matches!(
+        change("headers.x-trace", Some("1")),
+        Ok(SubtableChange::Field(name, Some(value)))
+            if name == "x-trace" && value.as_str() == Some("1")
+    ));
+    assert!(matches!(
+        change("headers.x-trace", None),
+        Ok(SubtableChange::Field(name, None)) if name == "x-trace"
+    ));
+    assert!(matches!(
+        change("headers", None),
+        Ok(SubtableChange::Remove)
+    ));
+    ensure_settable_key("headers.x-trace").expect("settable");
+    ensure_settable_key("headers").expect("removable");
+
+    let refused = |key: &str, value: Option<&str>| change(key, value).expect_err("refused");
+    assert!(refused("headers.", Some("1")).contains("needs a header name"));
+    assert!(refused("headers", Some("1")).contains("set one name at a time"));
+
+    let flags = header_flags(&["x-trace=1".to_string(), "x-empty=".to_string()]).expect("flags");
+    assert_eq!(
+        flags,
+        [
+            ("x-trace".to_string(), "1".to_string()),
+            ("x-empty".to_string(), String::new()),
+        ],
+        "an empty value is sent empty rather than dropped"
+    );
+    for flag in ["x-trace", "=1"] {
+        let message = header_flags(&[flag.to_string()])
+            .expect_err("no name and value")
+            .to_string();
+        assert!(message.contains("`--header` takes NAME=VALUE"), "{message}");
     }
 }
 

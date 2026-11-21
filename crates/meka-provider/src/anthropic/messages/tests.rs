@@ -811,3 +811,49 @@ async fn a_generic_messages_request_carries_no_session_header() {
         "a generic backend must keep its wire identity; head:\n{head}"
     );
 }
+/// The headers this builder writes are exactly the names a profile's or account's `headers`
+/// may not take, minus the two the transport writes, on the direct wire and on the gateway;
+/// the account's and the profile's ride beside them.
+#[tokio::test]
+async fn the_reserved_headers_are_what_the_builder_writes() {
+    for (backend, gateway) in [
+        (meka_base::config::Backend::AnthropicMessages, false),
+        (meka_base::config::Backend::OpenCodeGoMessages, true),
+    ] {
+        let (local, head_receiver) = crate::opencode::mock_endpoint_capturing_the_head().await;
+        let mut builder = crate::ProviderBuilder::new(
+            backend,
+            meka_store::AuthCredential::ApiKey("test-key".to_string()),
+            "claude-opus-5-5".to_string(),
+        )
+        .base_url(Some(format!("http://{local}")))
+        .thinking(ThinkingMode::Budgeted, 10_000)
+        .effort(Some("high".to_string()))
+        .max_output_tokens(Some(64_000))
+        .headers(crate::headers_for_test());
+        if gateway {
+            builder = builder.opencode();
+        }
+        let provider = AnthropicMessagesProvider::from_settings("test-key".to_string(), builder)
+            .expect("build test provider");
+        let (sender, _receiver) = mpsc::channel(8);
+        if provider
+            .stream(
+                CompletionRequest::new("", &[Message::user("hello")], &[]).attributed(
+                    crate::Attribution {
+                        session_id: Some(uuid::Uuid::new_v4()),
+                        ..Default::default()
+                    },
+                ),
+                sender,
+                CancellationToken::new(),
+            )
+            .await
+            .is_ok()
+        {
+            panic!("a 400 from the endpoint must not read as a completed stream");
+        }
+        let head = head_receiver.await.expect("the mock saw the request");
+        crate::assert_writes_its_reserved_headers(backend, &head);
+    }
+}

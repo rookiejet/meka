@@ -385,6 +385,74 @@ fn web_headers_keep_their_order_and_refuse_what_a_request_cannot_carry() {
     }
 }
 
+/// `headers` shares the web header parser: names and values are checked the same way, order is
+/// kept, an empty value is a value, and a name given twice in any case is refused. A non-string
+/// value is refused by the same deserializer that reads `[web].headers`.
+#[test]
+fn request_headers_keep_their_order_and_refuse_what_a_request_cannot_carry() {
+    let parsed = RequestHeaders::from_pairs([
+        ("x-trace".to_string(), "1".to_string()),
+        ("x-empty".to_string(), String::new()),
+    ])
+    .expect("header pairs");
+    assert_eq!(parsed.names(), ["x-trace", "x-empty"]);
+
+    for (name, value, word) in [
+        ("Bad Name", "1", "Bad Name"),
+        ("x-bad", "line\nbreak", "x-bad"),
+    ] {
+        let message = RequestHeaders::from_pairs([(name.to_string(), value.to_string())])
+            .expect_err("refused");
+        assert!(message.contains(word), "{name}: {message}");
+    }
+    let duplicate = RequestHeaders::from_pairs([
+        ("X-A".to_string(), "1".to_string()),
+        ("x-a".to_string(), "2".to_string()),
+    ])
+    .expect_err("a name in any case is one name");
+    assert!(duplicate.contains("`x-a` is given twice"), "{duplicate}");
+
+    let error = toml::from_str::<ConfigFile>(
+        "[accounts.work]\nbackend = \"anthropic-messages\"\n\n\
+         [accounts.work.headers]\nx-count = 1\n",
+    )
+    .expect_err("an integer is not a header value");
+    assert!(error.to_string().contains("integer"), "{error}");
+}
+
+/// `headers` is read by the six API-key backends alone; their reserved header lists name the
+/// headers every builder writes, while the subscriptions read none.
+#[test]
+fn headers_are_read_by_api_key_backends_alone() {
+    for backend in Backend::ALL {
+        let subscription = matches!(
+            backend,
+            Backend::ClaudeSubscription | Backend::ChatGptSubscription
+        );
+        assert_eq!(
+            backend.reads_profile_key("headers"),
+            !subscription,
+            "{backend}"
+        );
+        assert_eq!(
+            backend.reads_account_key("headers"),
+            !subscription,
+            "{backend}"
+        );
+        if subscription {
+            assert!(
+                backend.reserved_request_headers().is_empty(),
+                "{backend} reads no headers"
+            );
+        } else {
+            assert!(
+                backend.reserved_request_headers().contains(&"content-type"),
+                "{backend} reserves the headers its builder writes"
+            );
+        }
+    }
+}
+
 #[test]
 fn min_tls_version_parse_accepts_all_valid() {
     assert_eq!(MinTlsVersion::parse("1.0"), Some(MinTlsVersion::V1_0));

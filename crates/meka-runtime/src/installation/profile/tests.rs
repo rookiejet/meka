@@ -1,5 +1,14 @@
 use super::*;
 
+/// Edit `[profiles.<name>.parameters]` through the shared sub-table editor.
+fn set_profile_parameters(
+    document: &mut toml_edit::DocumentMut,
+    name: &str,
+    change: &SubtableChange,
+) {
+    set_profile_subtable(document, name, "parameters", change);
+}
+
 /// The door reads a change the same way whichever surface sent it: a blank string on a string
 /// key is a removal, a blank `model` is the model no provider has, a `fallbacks` naming nothing
 /// is refused, and the keys come out in the order the file carries them.
@@ -929,7 +938,7 @@ model = "o"
     .parse::<toml_edit::DocumentMut>()
     .expect("parse");
     let field = |name: &str, value: Option<toml_edit::Value>| {
-        ParametersChange::Field(name.to_string(), value)
+        SubtableChange::Field(name.to_string(), value)
     };
     set_profile_parameters(
         &mut document,
@@ -973,19 +982,19 @@ model = "o"
     set_profile_parameters(
         &mut document,
         "work",
-        &ParametersChange::Replace(vec![("seed".to_string(), toml_edit::Value::from(7))]),
+        &SubtableChange::Replace(vec![("seed".to_string(), toml_edit::Value::from(7))]),
     );
     set_profile_parameters(
         &mut document,
         "work",
-        &ParametersChange::Replace(vec![("top_k".to_string(), toml_edit::Value::from(20))]),
+        &SubtableChange::Replace(vec![("top_k".to_string(), toml_edit::Value::from(20))]),
     );
     let rendered = document.to_string();
     assert!(
         rendered.contains("[profiles.work.parameters]\ntop_k = 20\n") && !rendered.contains("seed"),
         "a replacement leaves only what it names: {rendered}"
     );
-    set_profile_parameters(&mut document, "work", &ParametersChange::Remove);
+    set_profile_parameters(&mut document, "work", &SubtableChange::Remove);
     assert!(!document.to_string().contains("parameters"), "{document}");
 
     let mut inline = "profiles.work = { account = \"work\", model = \"m\" }\n"
@@ -1082,8 +1091,24 @@ fn a_door_asks_the_load_check_before_it_prompts() {
         refuse_unsendable_parameters(config::Backend::ClaudeSubscription, &fields("when", date))
             .is_err()
     );
+    let header_message = refuse_unsendable_headers(config::Backend::AnthropicMessages, &[(
+        "content-type".to_string(),
+        "1".to_string(),
+    )])
+    .expect_err("a name Meka writes")
+    .to_string();
+    assert!(
+        header_message
+            .contains("`headers.content-type` is written by Meka on 'anthropic-messages'"),
+        "{header_message}"
+    );
+    refuse_unsendable_headers(config::Backend::AnthropicMessages, &[(
+        "x-trace".to_string(),
+        "1".to_string(),
+    )])
+    .expect("a name Meka leaves alone");
     assert_eq!(
-        ParametersChange::Replace(Vec::new()).state(),
+        SubtableChange::Replace(Vec::new()).state(),
         PatchState::Remove
     );
 }
@@ -1270,6 +1295,59 @@ fn upsert_profile_document_writes_fallbacks_after_model() {
     );
     let config: config::ConfigFile = toml::from_str(&rendered).expect("re-parse config");
     assert_eq!(config.profiles["main"].fallbacks, vec!["backup", "last"]);
+}
+
+/// The headers table is written in the canonical place, before `parameters`, an empty value as a
+/// value, and reads back as the names it was given.
+#[test]
+fn upsert_profile_document_writes_the_headers_table_in_order() {
+    let mut document = toml_edit::DocumentMut::new();
+    upsert_profile_document(&mut document, "main", "a", "m", &ProfileTuning {
+        headers: vec![
+            ("x-trace".to_string(), "1".to_string()),
+            ("x-empty".to_string(), String::new()),
+        ],
+        parameters: vec![("top_p".to_string(), toml_edit::Value::from(0.9))],
+        ..Default::default()
+    })
+    .expect("upsert");
+    let rendered = document.to_string();
+    let headers_at = rendered.find("headers").expect("headers");
+    let parameters_at = rendered.find("parameters").expect("parameters");
+    assert!(headers_at < parameters_at, "{rendered}");
+    assert!(rendered.contains("x-trace = \"1\""), "{rendered}");
+    assert!(rendered.contains("x-empty = \"\""), "{rendered}");
+    let config: config::ConfigFile = toml::from_str(&rendered).expect("re-parse config");
+    assert_eq!(
+        config.profiles["main"]
+            .headers
+            .as_ref()
+            .expect("headers")
+            .names(),
+        ["x-trace", "x-empty"]
+    );
+}
+
+/// A header's value is a string wherever a door collects it, and one that is not is refused
+/// naming the entry.
+#[test]
+fn a_header_must_be_a_string_where_a_door_collects_it() {
+    let from_json =
+        |json: serde_json::Value| headers_from_json(json.as_object().expect("an object"));
+    assert_eq!(
+        from_json(serde_json::json!({"x-trace": "1", "x-empty": ""})).expect("pairs"),
+        vec![
+            ("x-trace".to_string(), "1".to_string()),
+            ("x-empty".to_string(), String::new()),
+        ]
+    );
+    let message = from_json(serde_json::json!({"x-count": 2}))
+        .expect_err("not a string")
+        .to_string();
+    assert!(
+        message.contains("`headers.x-count` must be a string, got 2"),
+        "{message}"
+    );
 }
 
 /// The write doors apply the startup rule to the file they are about to write: a list may not

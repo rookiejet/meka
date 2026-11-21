@@ -528,6 +528,13 @@ fn upsert_account_document(
     for (key, value) in account.endpoint.stated() {
         table.insert(key, toml_edit::Item::Value(value));
     }
+    if !account.headers.is_empty() {
+        let mut headers = toml_edit::Table::new();
+        for (name, value) in &account.headers {
+            headers.insert(name, toml_edit::value(value));
+        }
+        table.insert("headers", toml_edit::Item::Table(headers));
+    }
     // The one line that makes "every writer leaves the canonical order" true of this writer
     // whatever order the inserts above run in.
     let mut table = toml_edit::Item::Table(table);
@@ -552,6 +559,8 @@ pub struct NewAccount<'a> {
     pub base_url: Option<&'a str>,
     pub settings: &'a OAuthSettings,
     pub endpoint: EndpointSettings,
+    /// The `headers` entries, in the order given; written as `[accounts.<name>.headers]`.
+    pub headers: Vec<(String, String)>,
 }
 
 /// What an account states its endpoint takes, beside the settings a login is made against: each
@@ -605,7 +614,9 @@ pub fn refuse_inert_account_keys(account: &NewAccount<'_>) -> meka_base::error::
             .stated()
             .into_iter()
             .map(|(key, _)| (key, true)),
-    ) {
+    )
+    .chain([("headers", !account.headers.is_empty())])
+    {
         if given && !account.backend.reads_account_key(key) {
             return Err(super::refusal(format!(
                 "an account on '{backend}' never reads `{key}`; drop it",
@@ -613,6 +624,9 @@ pub fn refuse_inert_account_keys(account: &NewAccount<'_>) -> meka_base::error::
             )));
         }
     }
+    // A name Meka writes on the request itself is refused the same way here as at load, ahead of
+    // the write rather than at the first run that would send it.
+    super::profile::refuse_unsendable_headers(account.backend, &account.headers)?;
     Ok(())
 }
 

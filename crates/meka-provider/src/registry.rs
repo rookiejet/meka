@@ -39,6 +39,9 @@ pub(crate) struct ProviderBuilder {
     pub(super) cyber_access_program: Option<String>,
     /// See `ProfileConfig::parameters`, as the body carries them; read by the API-key backends.
     pub(super) parameters: serde_json::Map<String, serde_json::Value>,
+    /// See `ProfileConfig::headers` and `AccountConfig::headers`, as the request carries them;
+    /// read by the API-key backends.
+    pub(super) headers: reqwest::header::HeaderMap,
     /// See `AccountConfig::prompt_cache_key`; read by the two Responses API-key backends.
     pub(super) prompt_cache_key: bool,
     /// See `AccountConfig::stream_usage`; read by the two Chat Completions API-key backends.
@@ -78,6 +81,7 @@ impl ProviderBuilder {
             reasoning_summary: true,
             cyber_access_program: None,
             parameters: serde_json::Map::new(),
+            headers: reqwest::header::HeaderMap::new(),
             prompt_cache_key: true,
             stream_usage: true,
             max_tool_name_bytes: None,
@@ -144,6 +148,12 @@ impl ProviderBuilder {
     /// The fields a request carries as written; the API-key backends alone.
     pub(crate) fn parameters(mut self, value: serde_json::Map<String, serde_json::Value>) -> Self {
         self.parameters = value;
+        self
+    }
+
+    /// The headers a request carries as written; the API-key backends alone.
+    pub(crate) fn headers(mut self, value: reqwest::header::HeaderMap) -> Self {
+        self.headers = value;
         self
     }
 
@@ -476,6 +486,9 @@ pub struct ProviderRegistry {
     pub(super) device_ids: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// The installation whose `config.toml` a seeded device id is written into.
     pub(super) directories: meka_base::paths::Directories,
+    /// The process environment's variables, for `${VAR}` references in request headers. Captured
+    /// once by `main` and carried as a value, so no layer below the hosts reads the process.
+    pub(super) variables: meka_base::config::EnvironmentVariables,
     pub(super) token_store: Arc<TokenStore>,
     pub(super) built: std::sync::Mutex<std::collections::HashMap<ProviderKey, CachedProvider>>,
     /// Profiles whose upstream failed a turn over to a fallback, and until when each is skipped
@@ -503,6 +516,7 @@ impl ProviderRegistry {
             requested_profile: config.request.requested_profile.clone(),
             device_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
             directories: config.directories.clone(),
+            variables: config.environment.variables.clone(),
             token_store: Arc::new(token_store),
             built: std::sync::Mutex::new(std::collections::HashMap::new()),
             unavailable: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -750,6 +764,15 @@ impl ProviderRegistry {
     ) -> Result<Option<(Arc<dyn Provider>, meka_base::config::ProfileSettings)>> {
         let settings = self.settings_in(catalog, profile)?;
 
+        // The headers' `${VAR}` references are resolved here, where the request goes out, rather
+        // than where the file is read: whether the environment supplies a name is a fact about
+        // this run, and one left unresolved must never reach the wire as the placeholder it is.
+        // Fails closed before a provider can be reused or built.
+        let headers = meka_base::config::expand_request_headers(&settings.headers, |name| {
+            self.variables.get(name).map(str::to_owned)
+        })
+        .map_err(MekaError::Config)?;
+
         #[cfg(any(test, feature = "testing"))]
         if let Some(scripted) = meka_base::sync::lock(&self.scripted_by_profile).get(profile) {
             return Ok(Some((Arc::clone(scripted), settings)));
@@ -821,6 +844,7 @@ impl ProviderRegistry {
             .reasoning_summary(settings.reasoning_summary)
             .cyber_access_program(settings.cyber_access_program.clone())
             .parameters(settings.parameters.clone())
+            .headers(headers)
             .prompt_cache_key(settings.prompt_cache_key)
             .stream_usage(settings.stream_usage)
             .max_tool_name_bytes(settings.max_tool_name_bytes)
@@ -969,6 +993,7 @@ impl ProviderRegistry {
             requested_profile: None,
             device_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
             directories: meka_base::paths::Directories::new(None, None),
+            variables: meka_base::config::EnvironmentVariables::default(),
             token_store: Arc::new(token_store),
             built: std::sync::Mutex::new(std::collections::HashMap::new()),
             unavailable: std::sync::Mutex::new(std::collections::HashMap::new()),

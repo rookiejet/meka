@@ -27,16 +27,24 @@ impl Gateway {
     };
 }
 
-/// Stamp the gateway's request facts onto `request`.
+/// Stamp the configured request headers and the gateway's own facts onto `request`.
 ///
 /// Nothing is removed: a generic backend passes `None`, and a request without an
 /// `attribution.session_id` carries no session value, so a request that reaches these lines sends
-/// exactly what it sent before the gateway existed.
+/// exactly what it sent before the gateway existed. Configured headers are added here rather than
+/// at each builder, so every wire the gateway rides takes the same path to the request. Each one
+/// is appended rather than merged, so a name the builder also writes goes out beside its value
+/// instead of replacing it; a configured name may never be one the builder writes, which the
+/// config door refuses before a request is built.
 pub(crate) fn apply_request_headers(
     mut request: reqwest::RequestBuilder,
     attribution: &Attribution,
     gateway: Option<Gateway>,
+    headers: &reqwest::header::HeaderMap,
 ) -> reqwest::RequestBuilder {
+    for (name, value) in headers {
+        request = request.header(name.clone(), value.clone());
+    }
     let Some(gateway) = gateway else {
         return request;
     };

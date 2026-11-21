@@ -44,6 +44,9 @@ pub(crate) struct OpenAiChatCompletionsProvider {
     stream_usage: bool,
     /// See [`meka_base::config::ProfileConfig::parameters`].
     parameters: serde_json::Map<String, serde_json::Value>,
+    /// See [`meka_base::config::ProfileConfig::headers`] and
+    /// [`meka_base::config::AccountConfig::headers`], as the request carries them.
+    headers: reqwest::header::HeaderMap,
     /// The OpenCode Go gateway facts, when this provider is one of the `opencode-*` backends;
     /// `None` (the generic case) adds nothing to the wire.
     opencode: Option<crate::opencode::Gateway>,
@@ -60,6 +63,7 @@ impl OpenAiChatCompletionsProvider {
             max_request_bytes,
             stream_usage,
             parameters,
+            headers,
             opencode,
             ..
         } = settings;
@@ -78,6 +82,7 @@ impl OpenAiChatCompletionsProvider {
             max_request_bytes,
             stream_usage,
             parameters,
+            headers,
             opencode,
         })
     }
@@ -541,6 +546,7 @@ impl Provider for OpenAiChatCompletionsProvider {
                         .header(reqwest::header::CONTENT_TYPE, "application/json"),
                     &attribution,
                     self.opencode,
+                    &self.headers,
                 )
                 .body(body_json.clone()))
             },
@@ -618,6 +624,7 @@ impl Provider for OpenAiChatCompletionsProvider {
                         .header("accept-encoding", "identity"),
                     &attribution,
                     self.opencode,
+                    &self.headers,
                 )
                 .body(body_json.clone()))
             },

@@ -70,6 +70,49 @@ fn a_profile_patch_tells_keep_remove_and_set_apart() {
     assert!(rename.into_changes().expect("changes").is_empty());
 }
 
+/// `headers` is one whole value on an add or a patch: a string for every name, `null` removes
+/// the table, and a non-string is refused before anything reaches the edit door.
+#[test]
+fn profile_headers_are_replaced_whole_and_need_strings() {
+    let create: CreateProfileRequest = serde_json::from_str(
+        r#"{"name":"p","account":"work","model":"m","headers":{"x-trace":"1","x-empty":""}}"#,
+    )
+    .expect("parse");
+    assert_eq!(create.tuning().expect("tuning").headers, vec![
+        ("x-trace".to_string(), "1".to_string()),
+        ("x-empty".to_string(), String::new()),
+    ]);
+
+    let patch: PatchProfileRequest =
+        serde_json::from_str(r#"{"headers":{"x-route":"eu"}}"#).expect("parse");
+    let changes = patch.into_changes().expect("changes");
+    assert!(matches!(
+        &changes.headers,
+        meka_runtime::installation::profile::SubtableChange::Replace(entries)
+            if entries.len() == 1
+                && entries[0].0 == "x-route"
+                && entries[0].1.as_str() == Some("eu")
+    ));
+    assert_eq!(changes.keys(), ["headers"]);
+
+    let removed: PatchProfileRequest = serde_json::from_str(r#"{"headers":null}"#).expect("parse");
+    assert!(matches!(
+        removed.into_changes().expect("changes").headers,
+        meka_runtime::installation::profile::SubtableChange::Remove
+    ));
+
+    let refused: PatchProfileRequest =
+        serde_json::from_str(r#"{"headers":{"x-count":2}}"#).expect("parse");
+    let message = refused
+        .into_changes()
+        .expect_err("a header value that is not a string")
+        .to_string();
+    assert!(
+        message.contains("`headers.x-count` must be a string, got 2"),
+        "{message}"
+    );
+}
+
 /// A blank `name` on a profile patch is a rename, which the door refuses as it refuses an
 /// account's, never a rename left out that answers as a change of nothing.
 #[test]

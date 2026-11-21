@@ -44,6 +44,8 @@ pub struct ProfileTuning {
     pub encrypted_reasoning: Option<bool>,
     pub reasoning_summary: Option<bool>,
     pub cyber_access_program: Option<String>,
+    /// The `headers` entries, in the order given; written as `[profiles.<name>.headers]`.
+    pub headers: Vec<(String, String)>,
     /// The `parameters` fields, in the order given; written as `[profiles.<name>.parameters]`.
     pub parameters: Vec<(String, toml_edit::Value)>,
 }
@@ -72,6 +74,7 @@ impl ProfileTuning {
                 "cyber_access_program",
                 config::stated_text(self.cyber_access_program.as_deref()).is_some(),
             ),
+            ("headers", !self.headers.is_empty()),
             ("parameters", !self.parameters.is_empty()),
         ]
         .into_iter()
@@ -324,14 +327,16 @@ fn set_profile_field(
     true
 }
 
-/// Apply `change` to `[profiles.<name>.parameters]`, a field-level edit like [`set_profile_field`]
-/// so every other field keeps its place and its comments. A new table is the header table after
-/// the profile's own, or an inline one inside an inline profile; one left empty is removed, since
-/// it says nothing.
-fn set_profile_parameters(
+/// Apply `change` to `[profiles.<name>.<table>]`, a field-level edit like [`set_profile_field`] so
+/// every other entry keeps its place and its comments. A new table is the header table after the
+/// profile's own, or an inline one inside an inline profile; one left empty is removed, since it
+/// says nothing. `table` is `parameters` or `headers`, the profile's two sub-tables, which edit
+/// alike and so share this one editor.
+fn set_profile_subtable(
     document: &mut toml_edit::DocumentMut,
     name: &str,
-    change: &ParametersChange,
+    table: &str,
+    change: &SubtableChange,
 ) {
     let Some(item) = document
         .get_mut("profiles")
@@ -344,64 +349,65 @@ fn set_profile_parameters(
     let Some(profile) = item.as_table_like_mut() else {
         return;
     };
-    fn fields(
-        profile: &mut dyn toml_edit::TableLike,
+    fn fields<'a>(
+        profile: &'a mut dyn toml_edit::TableLike,
+        table: &str,
         inline: bool,
-    ) -> Option<&mut dyn toml_edit::TableLike> {
-        if profile.get("parameters").is_none() {
-            let table = if inline {
+    ) -> Option<&'a mut dyn toml_edit::TableLike> {
+        if profile.get(table).is_none() {
+            let new = if inline {
                 toml_edit::Item::Value(toml_edit::Value::InlineTable(toml_edit::InlineTable::new()))
             } else {
                 toml_edit::Item::Table(toml_edit::Table::new())
             };
-            profile.insert("parameters", table);
+            profile.insert(table, new);
         }
         profile
-            .get_mut("parameters")
+            .get_mut(table)
             .and_then(|item| item.as_table_like_mut())
     }
     match change {
-        ParametersChange::Keep => return,
-        ParametersChange::Remove => {
-            profile.remove("parameters");
+        SubtableChange::Keep => return,
+        SubtableChange::Remove => {
+            profile.remove(table);
         }
-        ParametersChange::Replace(replacement) => {
-            if let Some(table) = fields(profile, inline) {
-                table.clear();
-                for (field, value) in replacement {
-                    table.insert(field, toml_edit::Item::Value(value.clone()));
+        SubtableChange::Replace(replacement) => {
+            if let Some(entries) = fields(profile, table, inline) {
+                entries.clear();
+                for (entry, value) in replacement {
+                    entries.insert(entry, toml_edit::Item::Value(value.clone()));
                 }
             }
         }
-        ParametersChange::Field(field, Some(value)) => {
-            if let Some(table) = fields(profile, inline) {
+        SubtableChange::Field(entry, Some(value)) => {
+            if let Some(entries) = fields(profile, table, inline) {
                 let mut value = value.clone();
                 // Kept for the reason `set_profile_field` keeps them: `insert` clears both.
-                if let Some(existing) = table.get(field).and_then(|item| item.as_value()) {
+                if let Some(existing) = entries.get(entry).and_then(|item| item.as_value()) {
                     *value.decor_mut() = existing.decor().clone();
                 }
-                let key_decor = table.key(field).map(|key| key.leaf_decor().clone());
-                table.insert(field, toml_edit::Item::Value(value));
-                if let (Some(decor), Some(mut written)) = (key_decor, table.key_mut(field)) {
+                let key_decor = entries.key(entry).map(|key| key.leaf_decor().clone());
+                entries.insert(entry, toml_edit::Item::Value(value));
+                if let (Some(decor), Some(mut written)) = (key_decor, entries.key_mut(entry)) {
                     *written.leaf_decor_mut() = decor;
                 }
             }
         }
-        ParametersChange::Field(field, None) => {
-            if let Some(table) = profile
-                .get_mut("parameters")
+        SubtableChange::Field(entry, None) => {
+            if let Some(entries) = profile
+                .get_mut(table)
                 .and_then(|item| item.as_table_like_mut())
             {
-                table.remove(field);
+                entries.remove(entry);
             }
         }
     }
     if profile
-        .get("parameters")
+        .get(table)
         .and_then(|item| item.as_table_like())
-        .is_some_and(|table| table.is_empty())
+        .is_some_and(|entries| entries.is_empty())
     {
-        profile.remove("parameters");
+        profile.remove(table);
     }
 }
 
@@ -475,25 +481,27 @@ pub struct ProfileChanges {
     pub encrypted_reasoning: Patch<bool>,
     pub reasoning_summary: Patch<bool>,
     pub cyber_access_program: Patch<String>,
-    pub parameters: ParametersChange,
+    pub headers: SubtableChange,
+    pub parameters: SubtableChange,
 }
 
-/// What an edit does to `[profiles.<name>.parameters]`: the table replaced or removed whole, as a
-/// request's JSON says it, or one field set or removed, as `profile set parameters.<field>` does.
+/// What an edit does to one sub-table of `[profiles.<name>]`, `parameters` or `headers`: the table
+/// replaced or removed whole, as a request's JSON says it, or one entry set or removed, as
+/// `profile set parameters.<field>` and `profile set headers.<name>` do.
 #[derive(Debug, Default)]
-pub enum ParametersChange {
+pub enum SubtableChange {
     #[default]
     Keep,
     Remove,
     Replace(Vec<(String, toml_edit::Value)>),
-    /// One field, set to the value or removed with `None`; the table goes with its last field.
+    /// One entry, set to the value or removed with `None`; the table goes with its last entry.
     Field(String, Option<toml_edit::Value>),
 }
 
-impl ParametersChange {
+impl SubtableChange {
     /// Which of the three [`Patch`] states this is, for a caller that names keys. An empty
     /// replacement writes nothing and leaves no table, so it is a removal, which a backend that
-    /// never sends `parameters` takes as the remedy rather than the offense.
+    /// never sends the key takes as the remedy rather than the offense.
     fn state(&self) -> PatchState {
         match self {
             Self::Keep => PatchState::Keep,
@@ -506,7 +514,7 @@ impl ParametersChange {
 
 impl ProfileChanges {
     /// Every key with what happens to it, in the order the file carries the keys.
-    fn states(&self) -> [(&'static str, PatchState); 16] {
+    fn states(&self) -> [(&'static str, PatchState); 17] {
         [
             ("model", self.model.state()),
             ("fallbacks", self.fallbacks.state()),
@@ -523,6 +531,7 @@ impl ProfileChanges {
             ("encrypted_reasoning", self.encrypted_reasoning.state()),
             ("reasoning_summary", self.reasoning_summary.state()),
             ("cyber_access_program", self.cyber_access_program.state()),
+            ("headers", self.headers.state()),
             ("parameters", self.parameters.state()),
         ]
     }
@@ -649,6 +658,7 @@ pub fn edit_profile(
     make_default: bool,
     directories: &Directories,
 ) -> meka_base::error::Result<()> {
+    let headers = &changes.headers;
     let parameters = &changes.parameters;
     let changes = changes.to_document(name)?;
     // `_lock` is held to the end of the function, so the read, the validation and the write are one
@@ -675,7 +685,11 @@ pub fn edit_profile(
             refuse_an_inert_key(&document, name, key)?;
         }
     }
-    set_profile_parameters(&mut document, name, parameters);
+    set_profile_subtable(&mut document, name, "headers", headers);
+    if headers.state() == PatchState::Set {
+        refuse_an_inert_key(&document, name, "headers")?;
+    }
+    set_profile_subtable(&mut document, name, "parameters", parameters);
     if parameters.state() == PatchState::Set {
         refuse_an_inert_key(&document, name, "parameters")?;
     }
@@ -815,6 +829,38 @@ pub fn parameters_from_json(
         .collect()
 }
 
+/// Refuse `headers` as load would refuse them on a `backend` profile, for a door that asks before
+/// it prompts: read back in the file's own terms, so the answer is the check's and nothing else's.
+pub fn refuse_unsendable_headers(
+    backend: config::Backend,
+    headers: &[(String, String)],
+) -> meka_base::error::Result<()> {
+    if headers.is_empty() {
+        return Ok(());
+    }
+    let table =
+        config::RequestHeaders::from_pairs(headers.iter().cloned()).map_err(super::refusal)?;
+    config::request_headers(backend, Some(&table), None)
+        .map(|_| ())
+        .map_err(super::refusal)
+}
+
+/// A request's `headers` object as the entries the table holds, or the first value a header cannot
+/// carry: anything but a string, since a header value is a string.
+pub fn headers_from_json(
+    headers: &serde_json::Map<String, serde_json::Value>,
+) -> meka_base::error::Result<Vec<(String, String)>> {
+    headers
+        .iter()
+        .map(|(name, value)| match value {
+            serde_json::Value::String(text) => Ok((name.clone(), text.clone())),
+            _ => Err(super::refusal(format!(
+                "`headers.{name}` must be a string, got {value}"
+            ))),
+        })
+        .collect()
+}
+
 /// Insert `[profiles.<name>]` into `document`. Pure mutation so it can be unit-tested without
 /// touching the filesystem.
 fn upsert_profile_document(
@@ -888,6 +934,13 @@ fn upsert_profile_document(
     }
     if let Some(program) = config::stated_text(tuning.cyber_access_program.as_deref()) {
         profile.insert("cyber_access_program", toml_edit::value(program));
+    }
+    if !tuning.headers.is_empty() {
+        let mut headers = toml_edit::Table::new();
+        for (name, value) in &tuning.headers {
+            headers.insert(name, toml_edit::value(value));
+        }
+        profile.insert("headers", toml_edit::Item::Table(headers));
     }
     if !tuning.parameters.is_empty() {
         let mut parameters = toml_edit::Table::new();

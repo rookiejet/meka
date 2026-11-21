@@ -44,6 +44,9 @@ pub(crate) struct AnthropicMessagesProvider {
     max_request_bytes: Option<usize>,
     /// See [`meka_base::config::ProfileConfig::parameters`].
     parameters: serde_json::Map<String, serde_json::Value>,
+    /// See [`meka_base::config::ProfileConfig::headers`] and
+    /// [`meka_base::config::AccountConfig::headers`], as the request carries them.
+    headers: reqwest::header::HeaderMap,
     /// The OpenCode Go gateway facts, when this provider is one of the `opencode-*` backends;
     /// `None` (the generic case) adds nothing to the wire.
     opencode: Option<crate::opencode::Gateway>,
@@ -64,6 +67,7 @@ impl AnthropicMessagesProvider {
             max_output_tokens,
             max_request_bytes,
             parameters,
+            headers,
             opencode,
             ..
         } = settings;
@@ -86,6 +90,7 @@ impl AnthropicMessagesProvider {
             max_output_tokens,
             max_request_bytes,
             parameters,
+            headers,
             opencode,
         })
     }
@@ -256,6 +261,7 @@ impl shared::ClaudeBackend for AnthropicMessagesProvider {
             self.apply_headers(request, declares_deferred),
             attribution,
             self.opencode,
+            &self.headers,
         ))
     }
 }

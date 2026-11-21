@@ -12,6 +12,7 @@ fn session_header_rides_the_attribution_and_user_agent_always_rides() {
             ..Default::default()
         },
         Some(Gateway::GO),
+        &reqwest::header::HeaderMap::new(),
     )
     .build()
     .expect("the request should build");
@@ -37,6 +38,7 @@ fn a_turn_without_a_session_sends_the_user_agent_but_no_session_header() {
         reqwest::Client::new().post("http://localhost/chat/completions"),
         &Attribution::default(),
         Some(Gateway::GO),
+        &reqwest::header::HeaderMap::new(),
     )
     .build()
     .expect("the request should build");
@@ -50,6 +52,7 @@ fn a_generic_backend_adds_nothing() {
         reqwest::Client::new().post("http://localhost/chat/completions"),
         &Attribution::default(),
         None,
+        &reqwest::header::HeaderMap::new(),
     )
     .build()
     .expect("the request should build");
