@@ -295,7 +295,7 @@ impl SubagentSpec {
     /// by the one rule the call itself is judged by ([`WorkerScope::from_fields`]): a spec that
     /// lost its working directory beside a list is refused rather than read as bare, since a lost
     /// field must cost authority rather than grant it.
-    pub(crate) fn stated_scope(&self) -> std::result::Result<Option<WorkerScope>, String> {
+    pub fn stated_scope(&self) -> std::result::Result<Option<WorkerScope>, String> {
         WorkerScope::from_fields(
             self.working_directory.clone(),
             self.additional_workspace_directories.clone(),

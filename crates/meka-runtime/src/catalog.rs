@@ -699,6 +699,7 @@ impl Catalog {
     /// The copy [`Self::fork`] makes, told nothing, under the claim that holds it.
     fn copy_session(&self, id: Uuid, fork: Fork) -> Pending<ForkedCopy> {
         let sent = fork.clone();
+        let config = Arc::clone(&self.assembly().config);
         self.edit(
             id,
             move |handle| handle.fork(sent.clone()),
@@ -708,6 +709,7 @@ impl Catalog {
                 claim.hold(lock_dormant(store, id).await?);
                 let forked = edits::fork(
                     store,
+                    config.as_ref(),
                     id,
                     fork,
                     meka_store::SourceLock::HeldByCaller,
@@ -941,6 +943,7 @@ impl Catalog {
                     permission: level,
                     approvals: config.approvals,
                     accept_directory: meka_base::workspace::judge_directory,
+                    accept_session_directory: meka_base::workspace::judge_session_directory,
                 })?;
             // Parents first, as the store writes them, and the root ahead of them all: a session
             // whose parent the archive lacks may be listed ahead of it.
@@ -1015,6 +1018,7 @@ impl Catalog {
                     idle: true,
                     enabled: config.enabled_permissions,
                     profiles: &profiles,
+                    config: config.as_ref(),
                     store,
                     session: Some(id),
                 })

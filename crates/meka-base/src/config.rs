@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     fs::*,
-    paths::{Directories, expand_user_path},
+    paths::{Directories, WslDirectory, expand_user_path},
     permission::{EnabledPermissions, Permission},
 };
 
@@ -1317,6 +1317,56 @@ pub(crate) struct ShellConfig {
     /// the socket is named, so this is Meka being told where it is;
     /// [`DEFAULT_JAILBROKER_SOCKET`] is used when it is unset.
     pub(crate) jailbroker_socket: Option<PathBuf>,
+    /// Windows: the trusted guest installation used for WSL directory grants.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "a shared config parses on every platform")
+    )]
+    pub(crate) wsl: Option<WslTargetConfig>,
+    /// Named SSH targets. Each target pins its server's host key and runs only at
+    /// `unrestricted`.
+    pub(crate) ssh: Option<std::collections::BTreeMap<String, SshTargetConfig>>,
+}
+
+/// A managed WSL distro and its optional override for the installed runner path.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WslTargetConfig {
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "a shared config parses on every platform")
+    )]
+    pub(crate) distribution: String,
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "a shared config parses on every platform")
+    )]
+    pub(crate) runner: Option<String>,
+}
+
+/// A named SSH target. The target address is itself the scope, and the transport runs at
+/// `unrestricted` only. The server's identity is pinned by `host_key`; `certificate` supplies a
+/// client certificate for the key, not proof of the server.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(
+    dead_code,
+    reason = "config parsing is complete; execution paths use these fields"
+)]
+pub struct SshTargetConfig {
+    /// Host name or IP address.
+    pub(crate) host: String,
+    /// SSH port. Default: 22.
+    pub(crate) port: Option<u16>,
+    /// Remote user name.
+    pub(crate) user: String,
+    /// Path to the SSH private key file.
+    pub(crate) key: String,
+    /// Pinned host key in OpenSSH format: `<type> <base64>`, e.g.
+    /// `ssh-ed25519 AAAAC3Nza...`. Required: it is the only proof of the server's identity.
+    pub(crate) host_key: String,
+    /// Path to a client certificate for `key`. Optional, and not a substitute for `host_key`.
+    pub(crate) certificate: Option<String>,
 }
 
 /// Where `jailbrokerd` listens unless `[shell].jailbroker_socket` names another path.
@@ -2529,6 +2579,9 @@ pub struct RunRequest {
     /// are, so a bare spawn inherits them and a shaped one does not. The per-run form of
     /// `[shell].additional_readable_directories`, and CLI-only for the reason above.
     pub additional_readable_directories: Vec<std::path::PathBuf>,
+    /// WSL directories are per-run grants, never native filesystem roots.
+    #[cfg(windows)]
+    pub wsl_directories: WslRunDirectories,
     /// CLI-flag override for `[serve].bind` (`meka serve --bind ...`). Wins over the config file
     /// when set.
     pub serve_bind_override: Option<String>,
@@ -2542,6 +2595,22 @@ pub struct RunRequest {
     /// it has a profile at all. A `--profile` on the command line is still held to naming one at
     /// startup, since a typo there is the operator's to fix and nothing over the API can.
     pub profile_named_per_session: bool,
+}
+
+/// Target-qualified directory grants from the Windows CLI, in their original access classes.
+#[cfg(windows)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WslRunDirectories {
+    pub workspace: Vec<WslDirectory>,
+    pub readable: Vec<WslDirectory>,
+}
+
+#[cfg(windows)]
+impl WslRunDirectories {
+    /// Whether this invocation named any directories that require a WSL execution target.
+    pub fn is_empty(&self) -> bool {
+        self.workspace.is_empty() && self.readable.is_empty()
+    }
 }
 
 /// One configured profile as a listing shows it: its name, the account it bills, that account's
@@ -2637,6 +2706,11 @@ pub struct ResolvedConfig {
     /// the same reason it probes a backend, because whether anything is listening is a fact
     /// about the machine.
     pub jailbroker_socket: PathBuf,
+    /// `[shell.wsl]`, the managed WSL execution target on Windows.
+    #[cfg(windows)]
+    pub wsl_target: Option<WslTargetConfig>,
+    /// Named SSH targets from `[shell.ssh]`.
+    pub ssh_targets: Option<std::collections::BTreeMap<String, SshTargetConfig>>,
     /// Resolved `[session].retention`. `None`, the default, disables the session sweep.
     pub retention: Option<std::time::Duration>,
     /// Resolved `[session].turn_retention`. `None`, the default, keeps every turn for the life of
@@ -3530,6 +3604,41 @@ fn eager_load_overrides(
     overrides
 }
 
+/// Keep missing native directories for live resolution, but never use the native filesystem to
+/// resolve a guest grant. Even an invalid guest spelling must not fall back to a native root.
+fn resolve_run_directories(
+    flag: &str,
+    directories: Vec<PathBuf>,
+    config_error: &mut Option<String>,
+) -> (Vec<PathBuf>, Vec<WslDirectory>) {
+    let mut native = Vec::new();
+    let mut wsl = Vec::new();
+    for directory in directories {
+        match WslDirectory::from_run_directory(&directory) {
+            Ok(Some(guest)) => {
+                if !wsl.contains(&guest) {
+                    wsl.push(guest);
+                }
+            }
+            Ok(None) => {
+                if let Err(error) = std::fs::canonicalize(&directory) {
+                    tracing::warn!(
+                        "{flag} {directory} does not resolve ({error}); it grants nothing until \
+                         it exists",
+                        directory = directory.display()
+                    );
+                }
+                native.push(directory);
+            }
+            Err(reason) => {
+                config_error
+                    .get_or_insert_with(|| format!("{flag} '{}': {reason}", directory.display()));
+            }
+        }
+    }
+    (native, wsl)
+}
+
 impl ResolvedConfig {
     /// The MCP servers as they run: each entry with what it leaves unsaid filled in under the
     /// `[mcp]` defaults, for a listing. [`Self::mcp_servers`] stays the file's word.
@@ -3758,30 +3867,20 @@ impl ResolvedConfig {
             .unwrap_or_else(|| PathBuf::from(DEFAULT_JAILBROKER_SOCKET));
 
         // A directory that does not resolve contributes nothing to either boundary, because
-        // `usable_roots` drops what it cannot canonicalize. Silently, until an access is refused
-        // with a boundary the user believed included this path. The path is kept regardless of the
+        // `usable_roots` drops what it cannot canonicalize. The path is kept regardless of the
         // warning: a build directory that does not exist yet is a legitimate directory, and joins
-        // the boundary once a directory is made at the path it was pinned to.
-        for (flag, directories) in [
-            (
-                "--additional-workspace-directory",
-                &overrides.additional_workspace_directories,
-            ),
-            (
-                "--additional-readable-directory",
-                &overrides.additional_readable_directories,
-            ),
-        ] {
-            for directory in directories {
-                if let Err(error) = std::fs::canonicalize(directory) {
-                    tracing::warn!(
-                        "{flag} {directory} does not resolve ({error}); it grants nothing until \
-                         it exists",
-                        directory = directory.display()
-                    );
-                }
-            }
-        }
+        // the boundary once a directory is made at the path it was pinned to. A WSL spelling is a
+        // guest grant instead, and never reaches native canonicalization.
+        let (additional_workspace_directories, _wsl_workspace) = resolve_run_directories(
+            "--additional-workspace-directory",
+            overrides.additional_workspace_directories,
+            &mut config_error,
+        );
+        let (additional_readable_directories, _wsl_readable) = resolve_run_directories(
+            "--additional-readable-directory",
+            overrides.additional_readable_directories,
+            &mut config_error,
+        );
 
         Self {
             default_profile,
@@ -3821,6 +3920,9 @@ impl ResolvedConfig {
                 .unwrap_or_default(),
             sandbox_backend,
             jailbroker_socket,
+            #[cfg(windows)]
+            wsl_target: file_shell.wsl,
+            ssh_targets: file_shell.ssh,
             retention: file_session.retention,
             turn_retention: file_session.turn_retention,
             auto_compact: file_session.auto_compact.unwrap_or(true),
@@ -3869,8 +3971,13 @@ impl ResolvedConfig {
             acp,
             serve: config_file.serve,
             request: RunRequest {
-                additional_workspace_directories: overrides.additional_workspace_directories,
-                additional_readable_directories: overrides.additional_readable_directories,
+                additional_workspace_directories,
+                additional_readable_directories,
+                #[cfg(windows)]
+                wsl_directories: WslRunDirectories {
+                    workspace: _wsl_workspace,
+                    readable: _wsl_readable,
+                },
                 requested_permission,
                 requested_profile: overrides.profile,
                 requested_project: overrides.project,
@@ -3922,6 +4029,359 @@ impl ResolvedConfig {
         warn_about_inert_profile_keys(&self.accounts, &self.profiles);
     }
 
+    /// The run's working directory as a derived Windows grant, when it can be one at all.
+    ///
+    /// A derived grant is convenience, never a reason to refuse a run: a working directory that
+    /// is not a drive-absolute Windows directory, that is at or under Meka's own (which no grant
+    /// may reach), that would overlap an explicit grant, or that would exceed the root budget is
+    /// dropped with a warning and the run continues without it. What passes here is exactly what
+    /// `Target::from_grants` admits, so the derived grant can never fail the run later.
+    #[cfg(windows)]
+    fn derived_cwd_grant(&self, working_directory: Option<&std::path::Path>) -> Option<String> {
+        use crate::subshell::{windows_beneath, windows_components};
+
+        let cwd = working_directory?;
+        let text = cwd.to_str()?;
+        let (_, components) = windows_components(text)?;
+        if components.is_empty() {
+            tracing::warn!("the working directory {text:?} is a drive root; it grants nothing");
+            return None;
+        }
+        let canonical = match std::fs::canonicalize(cwd) {
+            Ok(canonical) => crate::fs::strip_verbatim(canonical),
+            Err(error) => {
+                tracing::warn!(
+                    "the working directory {text:?} cannot be resolved ({error}); it grants \
+                     nothing"
+                );
+                return None;
+            }
+        };
+        if !canonical.is_dir() {
+            tracing::warn!("the working directory {text:?} is not a directory; it grants nothing");
+            return None;
+        }
+        let spelled = canonical.to_string_lossy();
+        for directory in crate::fs::private_directories(&self.directories) {
+            let private = directory.to_string_lossy();
+            if windows_beneath(&spelled, &private) {
+                tracing::warn!(
+                    "the working directory {text:?} is inside Meka's private directory {}; it \
+                     grants nothing",
+                    directory.display()
+                );
+                return None;
+            }
+        }
+        let explicit = || {
+            self.request
+                .additional_workspace_directories
+                .iter()
+                .filter_map(|path| path.to_str())
+                .filter(|path| windows_components(path).is_some())
+        };
+        let overlaps_explicit = explicit().any(|grant| {
+            // The same directory is spelled many ways — 8.3 components, case, separators — so the
+            // overlap runs on the canonical spelling of both sides.
+            let grant = std::fs::canonicalize(grant)
+                .map(crate::fs::strip_verbatim)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| grant.to_owned());
+            windows_beneath(&spelled, &grant) || windows_beneath(&grant, &spelled)
+        });
+        if overlaps_explicit {
+            tracing::warn!(
+                "the working directory {text:?} overlaps an explicit workspace grant; it grants \
+                 nothing"
+            );
+            return None;
+        }
+        let mut roots = self.request.wsl_directories.workspace.len()
+            + self.request.wsl_directories.readable.len()
+            + explicit().count();
+        roots += 1;
+        if roots > crate::subshell::MAX_ROOTS {
+            tracing::warn!("too many WSL directory grants; the working directory grants nothing");
+            return None;
+        }
+        Some(spelled.into_owned())
+    }
+
+    /// Resolve the optional managed target from this run's directory grants: the explicit Linux
+    /// ones, the working directory, and any native workspace directory the runner can resolve as
+    /// a Windows-backed guest view.
+    ///
+    /// A WSL working directory resolves to one Linux-native grant — the exact POSIX path the
+    /// runner admits — never to a Windows-backed one. Stored history is not authority: a spelling
+    /// the effective configuration does not admit ([`Self::check_wsl_working_directory`]) grants
+    /// nothing and warns.
+    #[cfg(windows)]
+    pub fn managed_wsl(
+        &self,
+        working_directory: Option<&std::path::Path>,
+    ) -> crate::error::Result<Option<crate::subshell::Target>> {
+        use crate::error::MekaError;
+
+        let grants = &self.request.wsl_directories;
+        let mut wsl_cwd: Option<WslDirectory> = None;
+        if let Some(cwd) = working_directory {
+            match WslDirectory::from_run_directory(cwd) {
+                Ok(Some(directory)) => match self.check_wsl_working_directory(&directory) {
+                    Ok(()) => wsl_cwd = Some(directory),
+                    Err(reason) => tracing::warn!(
+                        "the working directory {cwd:?} is not admitted ({reason}); it grants \
+                         nothing"
+                    ),
+                },
+                Err(reason) => tracing::warn!(
+                    "the working directory {cwd:?} is not a valid WSL spelling ({reason}); it \
+                     grants nothing"
+                ),
+                Ok(None) => {}
+            }
+        }
+        let mut windows: Vec<String> = self
+            .request
+            .additional_workspace_directories
+            .iter()
+            .filter_map(|path| path.to_str())
+            .filter(|path| crate::subshell::windows_components(path).is_some())
+            .map(str::to_owned)
+            .collect();
+        if let Some(cwd) = self.derived_cwd_grant(working_directory) {
+            windows.push(cwd);
+        }
+        if grants.is_empty() {
+            // A derived native grant is convenience, never a reason to refuse a run.
+            let held = !self.request.profile_named_per_session
+                || self.serve_command_targets()?.contains(&CommandTarget::Wsl);
+            if wsl_cwd.is_none() && (windows.is_empty() || !self.sandbox || !held) {
+                return Ok(None);
+            }
+            let Some(target) = self.wsl_target.as_ref() else {
+                return Ok(None);
+            };
+            let cwd_grant: Vec<WslDirectory> = wsl_cwd.iter().cloned().collect();
+            return crate::subshell::Target::from_grants(
+                &target.distribution,
+                target
+                    .runner
+                    .as_deref()
+                    .unwrap_or(crate::subshell::DEFAULT_RUNNER),
+                &cwd_grant,
+                &[],
+                &windows,
+                &self.directories,
+            )
+            .map(Some)
+            .map_err(|error| MekaError::Config(error.to_string()));
+        }
+        if self.request.profile_named_per_session {
+            return Err(MekaError::Config(
+                "WSL directory flags are not available for `meka serve`".to_string(),
+            ));
+        }
+        if !self.sandbox {
+            return Err(MekaError::Config(
+                "WSL directory flags require `[shell].sandbox = true`".to_string(),
+            ));
+        }
+        let target = self.wsl_target.as_ref().ok_or_else(|| {
+            MekaError::Config("WSL directory flags require a managed WSL execution target in `[shell.wsl]`; they are not native Windows workspace roots".to_string())
+        })?;
+        let mut workspace = grants.workspace.clone();
+        workspace.extend(wsl_cwd);
+        crate::subshell::Target::from_grants(
+            &target.distribution,
+            target
+                .runner
+                .as_deref()
+                .unwrap_or(crate::subshell::DEFAULT_RUNNER),
+            &workspace,
+            &grants.readable,
+            &windows,
+            &self.directories,
+        )
+        .map(Some)
+        .map_err(|error| MekaError::Config(error.to_string()))
+    }
+
+    /// Whether the effective configuration admits `directory` as a session's working directory,
+    /// and why not when it does not: the managed target must be enabled (`[shell.wsl]` naming the
+    /// distribution, the sandbox on, and a served process holding `wsl` in
+    /// `[serve].command_targets`), the directory must be in the configured distribution, and it
+    /// must construct the one Linux-native grant this build resolves.
+    #[cfg(windows)]
+    pub fn check_wsl_working_directory(&self, directory: &WslDirectory) -> Result<(), String> {
+        let Some(target) = self.wsl_target.as_ref() else {
+            return Err(
+                "this server has no managed WSL execution target (`[shell.wsl]`) to run it in"
+                    .to_string(),
+            );
+        };
+        if !self.sandbox {
+            return Err("managed WSL execution requires `[shell].sandbox = true`".to_string());
+        }
+        let held = !self.request.profile_named_per_session
+            || self
+                .serve_command_targets()
+                .map_err(|error| error.to_string())?
+                .contains(&CommandTarget::Wsl);
+        if !held {
+            return Err(
+                "this server's `[serve].command_targets` does not name `wsl`, so no session may \
+                 be opened in a WSL directory"
+                    .to_string(),
+            );
+        }
+        if directory.distribution() != target.distribution {
+            return Err(format!(
+                "is not in the configured WSL distribution {:?}",
+                target.distribution
+            ));
+        }
+        let mut workspace = self.request.wsl_directories.workspace.clone();
+        workspace.push(directory.clone());
+        crate::subshell::Target::from_grants(
+            &target.distribution,
+            target
+                .runner
+                .as_deref()
+                .unwrap_or(crate::subshell::DEFAULT_RUNNER),
+            &workspace,
+            &self.request.wsl_directories.readable,
+            &[],
+            &self.directories,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// The distribution a working directory must be in to be admitted as a managed WSL one, or
+    /// `None` when this configuration would admit none.
+    pub fn admitted_wsl_distribution(&self) -> Option<&str> {
+        #[cfg(windows)]
+        {
+            let target = self.wsl_target.as_ref()?;
+            if !self.sandbox {
+                return None;
+            }
+            let held = !self.request.profile_named_per_session
+                || self
+                    .serve_command_targets()
+                    .map(|targets| targets.contains(&CommandTarget::Wsl))
+                    .unwrap_or(false);
+            if !held {
+                return None;
+            }
+            Some(target.distribution.as_str())
+        }
+        #[cfg(not(windows))]
+        {
+            // Managed WSL execution runs through `wsl.exe` on the Windows side; anywhere else
+            // there is no target to admit a directory through, however the file is configured.
+            let _ = self;
+            None
+        }
+    }
+
+    /// Resolve the named SSH targets from `[shell.ssh]`. Each target pins its host key.
+    pub fn managed_ssh(
+        &self,
+    ) -> crate::error::Result<std::collections::BTreeMap<String, crate::subshell::SshTarget>> {
+        use crate::error::MekaError;
+        let mut result = std::collections::BTreeMap::new();
+        let Some(targets) = self.ssh_targets.as_ref() else {
+            return Ok(result);
+        };
+        for (name, config) in targets {
+            let target = crate::subshell::SshTarget::new(
+                name,
+                &config.host,
+                config.port.unwrap_or(22),
+                &config.user,
+                &config.key,
+                config.host_key.clone(),
+                config.certificate.clone(),
+            )
+            .map_err(|error| MekaError::Config(error.to_string()))?;
+            result.insert(name.to_owned(), target);
+        }
+        Ok(result)
+    }
+
+    /// The `[serve].command_targets` entries, parsed: the one definition of the spelling. What a
+    /// served session reaches and what [`Self::validate`] accepts both read through here.
+    pub fn serve_command_targets(&self) -> crate::error::Result<Vec<CommandTarget>> {
+        let Some(serve) = self.serve.as_ref() else {
+            return Ok(Vec::new());
+        };
+        serve
+            .command_targets
+            .iter()
+            .flatten()
+            .map(|entry| entry.parse().map_err(crate::error::MekaError::Config))
+            .collect()
+    }
+
+    /// The SSH targets a session may actually reach. A served session holds only the targets
+    /// `[serve].command_targets` names.
+    pub fn session_ssh(
+        &self,
+    ) -> crate::error::Result<std::collections::BTreeMap<String, crate::subshell::SshTarget>> {
+        let targets = self.managed_ssh()?;
+        if !self.request.profile_named_per_session {
+            return Ok(targets);
+        }
+        let named = self.serve_command_targets()?;
+        Ok(targets
+            .into_iter()
+            .filter(|(name, _)| named.contains(&CommandTarget::Ssh(name.clone())))
+            .collect())
+    }
+
+    /// Every `[serve].command_targets` entry names a target this installation can build. The
+    /// reach methods answer what a session holds; this refuses a file naming nothing behind that
+    /// answer, at startup rather than at the first session.
+    pub fn validate_command_targets(&self) -> crate::error::Result<()> {
+        let ssh = self.managed_ssh()?;
+        for target in self.serve_command_targets()? {
+            match &target {
+                CommandTarget::Wsl => {
+                    #[cfg(not(windows))]
+                    {
+                        return Err(crate::error::MekaError::Config(format!(
+                            "command target '{target}' names no managed WSL execution target: it \
+                             exists only on Windows"
+                        )));
+                    }
+                    #[cfg(windows)]
+                    {
+                        if self.wsl_target.is_none() {
+                            return Err(crate::error::MekaError::Config(format!(
+                                "command target '{target}' names no managed WSL execution target: \
+                                 add `[shell.wsl]`"
+                            )));
+                        }
+                        if !self.sandbox {
+                            return Err(crate::error::MekaError::Config(format!(
+                                "command target '{target}' needs `[shell].sandbox = true`"
+                            )));
+                        }
+                    }
+                }
+                CommandTarget::Ssh(name) => {
+                    if !ssh.contains_key(name) {
+                        return Err(crate::error::MekaError::Config(format!(
+                            "command target '{target}' names no configured SSH target"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> crate::error::Result<()> {
         // Profile-selection failure (none / ambiguous / unknown name) is reported first with its
         // specific guidance. Ahead of the provider check: with an unparsed config there are no
@@ -3930,6 +4390,13 @@ impl ResolvedConfig {
         if let Some(error) = &self.config_error {
             return Err(crate::error::MekaError::Config(error.clone()));
         }
+        #[cfg(windows)]
+        {
+            let cwd = std::env::current_dir().ok();
+            self.managed_wsl(cwd.as_deref())?;
+        }
+        self.managed_ssh()?;
+        self.validate_command_targets()?;
         self.validate_default_profile()?;
         validate_fallback_chains(&self.accounts, &self.profiles, self.session_context_window)
             .map_err(crate::error::MekaError::Config)?;
@@ -4133,6 +4600,12 @@ impl BuiltinToolFilter {
     }
 
     pub fn admits(&self, name: &str) -> bool {
+        // Selecting a guest execution target must not bypass the shell tool policy.
+        (!crate::subshell::is_tool(name) || self.admits_tool("shell_execute"))
+            && self.admits_tool(name)
+    }
+
+    fn admits_tool(&self, name: &str) -> bool {
         if self.denies(name) {
             return false;
         }

@@ -16,6 +16,7 @@ serve = ["dep:utoipa"]
 testing = ["dep:tracing-subscriber"]
 
 [dependencies]
+anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }

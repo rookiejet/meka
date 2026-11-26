@@ -453,8 +453,16 @@ impl RunTable {
     }
 
     /// Abort every run still running: a run that has not ended within its grace after its stop.
-    pub(crate) fn give_up(&mut self) {
+    /// Answer with the ids whose outcome the abort owns, since no work will report one.
+    pub(crate) fn give_up(&mut self) -> Vec<String> {
+        let ids: Vec<String> = self
+            .calls
+            .iter()
+            .filter(|(_, call)| call.detached)
+            .map(|(id, _)| id.clone())
+            .collect();
         self.running.abort_all();
+        ids
     }
 }
 
@@ -498,7 +506,7 @@ pub(crate) async fn record_stopped(
     }
     match store
         .background_store()
-        .stop_background_tasks(ids, status)
+        .request_stop_background_tasks(ids)
         .await
     {
         Ok(moved) => moved,
@@ -724,23 +732,22 @@ impl Tasks {
     }
 }
 
-/// Cancel every running task of session `session` by its rows alone: nothing here runs them. Each
-/// record that moved is told on the process stream.
+/// Request a stop of every open task of session `session` by its rows alone: nothing here runs
+/// them, so the request is all this process can record. Each row whose owner can still be
+/// re-signaled is told on the process stream.
 async fn cancel_every_by_the_rows(
     runtime: &Runtime,
     store: &Store,
     session: Uuid,
 ) -> Result<usize> {
     let background = store.background_store();
-    let running = background
+    let open = background
         .list_running_background_tasks(session)
         .await?
         .into_iter()
         .map(|task| task.id)
         .collect();
-    let moved = background
-        .stop_background_tasks(running, TaskStatus::Canceled)
-        .await?;
+    let moved = background.request_stop_background_tasks(open).await?;
     for task in &moved {
         match background.background_task_by_id(task).await {
             Ok(Some(found)) => runtime.announce(ProcessEvent::Task(found)),
@@ -762,13 +769,13 @@ async fn row(store: &Store, task: &str) -> Result<BackgroundTask> {
         })
 }
 
-/// Cancel the task `task` by its row alone: its session is not resident here, so nothing here
-/// runs it. A task of a session another process holds goes on there until that process hears of
-/// it; what it reports then is refused, the row saying canceled.
+/// Request a stop of the task `task` by its row alone: its session is not resident here, so the
+/// row stays open for the process that owns the work to report how it ended. A repeat request
+/// re-signals a row already `stopping`.
 async fn cancel_by_the_row(runtime: &Runtime, store: &Store, task: &str) -> Result<Canceled> {
     let moved = store
         .background_store()
-        .stop_background_tasks(vec![task.to_string()], TaskStatus::Canceled)
+        .request_stop_background_tasks(vec![task.to_string()])
         .await?;
     let found = row(store, task).await?;
     if moved.is_empty() {

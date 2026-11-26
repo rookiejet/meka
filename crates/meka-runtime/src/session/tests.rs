@@ -706,6 +706,7 @@ impl Setup {
         let configured = agent.cells().profile.current();
         let parts = SessionParts {
             agent,
+            core: CoreMaterials::for_test(),
             store: store.clone(),
             conversation,
             settings,

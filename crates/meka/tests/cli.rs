@@ -23,6 +23,14 @@ mod support;
 
 use support::{Install, meka};
 
+#[cfg(windows)]
+#[path = "harness/wsl_routes.rs"]
+mod wsl_routes;
+
+#[cfg(target_os = "linux")]
+#[path = "harness/guest_runner.rs"]
+mod guest_runner;
+
 /// What an MCP endpoint that wants OAuth answers to an unauthenticated request: the shape
 /// `crates/meka-mcp/src/auth.rs` classifies as `AuthRequired`.
 const AUTH_CHALLENGE: &str = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\"\r\nContent-Length: \

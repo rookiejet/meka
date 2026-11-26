@@ -1,6 +1,7 @@
 //! Background tasks: the `background_tasks` table.
 
 use meka_base::task::{BackgroundTask, TaskStatus};
+use rusqlite::OptionalExtension as _;
 
 use super::*;
 
@@ -11,6 +12,150 @@ pub struct SavedOutput {
     pub session_id: Uuid,
     pub name: String,
     pub content: String,
+}
+
+/// Where a task's work ran, which decides what ending it on this machine can prove about it. A
+/// native process tree can be killed and reaped here; a guest command leaves this machine with a
+/// launcher, and a remote one with a client, whose end is not the command's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteEvidence {
+    /// Work native to this machine: what was ended here is the whole of it.
+    Local,
+    /// A command in the managed WSL guest: ending the local launcher does not end the guest's
+    /// namespace.
+    Guest,
+    /// A command on a remote host over SSH: ending the local client does not end the remote
+    /// command.
+    Remote,
+    /// The run recorded no route, so nothing here speaks for what the work started elsewhere.
+    Unrecorded,
+}
+
+/// Who asked for a stop. The note a stopped task's outcome opens with names it, so a stored and
+/// delivered outcome says why the work ended rather than only that it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The agent's own `task_cancel` call.
+    AgentRequest,
+    /// A person or client at a host surface: `/task cancel`, `meka task cancel`,
+    /// `DELETE /v1/tasks/{id}`.
+    UserRequest,
+    /// The host releasing the session or shutting down: nobody asked for this work to stop, so it
+    /// reports `interrupted`, not `canceled`.
+    HostRelease,
+}
+
+impl StopReason {
+    /// The status a task stopped for this reason reports.
+    pub fn status(self) -> TaskStatus {
+        match self {
+            Self::AgentRequest | Self::UserRequest => TaskStatus::Canceled,
+            Self::HostRelease => TaskStatus::Interrupted,
+        }
+    }
+
+    /// The reason a stop recorded as `status` reports.
+    pub fn matching(status: TaskStatus) -> Self {
+        match status {
+            TaskStatus::Interrupted => Self::HostRelease,
+            _ => Self::UserRequest,
+        }
+    }
+}
+
+/// What the run recorded about the end of a stopped task: whether the work had begun at all,
+/// whether the task's own result landed after the stop, where the work ran, and who asked it to
+/// stop. The note [`stop_outcome`] builds is worded from these, so a stored and delivered outcome
+/// carries the evidence instead of a guess about a route the run may never have taken.
+#[derive(Clone, Copy, Debug)]
+pub struct Teardown {
+    pub started: bool,
+    pub confirmed: bool,
+    pub route: RouteEvidence,
+    pub reason: Option<StopReason>,
+}
+
+impl Teardown {
+    /// A caller that observed only its own result: a run that began and ended, with nothing
+    /// recorded about where the work ran or who stopped it.
+    pub const RECORDED: Teardown = Teardown {
+        started: true,
+        confirmed: true,
+        route: RouteEvidence::Unrecorded,
+        reason: None,
+    };
+}
+
+/// The tools whose calls can run off this machine: a shell command routed through WSL or SSH, and
+/// the WSL subshell tools. Only these get the route hedge below when the run recorded no route.
+fn route_capable(tool: &str) -> bool {
+    matches!(
+        tool,
+        "shell_execute"
+            | "subshell_open"
+            | "subshell_execute"
+            | "subshell_export"
+            | "subshell_close"
+    )
+}
+
+/// The route a tool's work always runs on when the run recorded none. A subshell call is guest
+/// work by definition and any other tool is local by definition; a shell command is neither.
+fn default_route(tool: &str) -> RouteEvidence {
+    match tool {
+        "subshell_open" | "subshell_execute" | "subshell_export" | "subshell_close" => {
+            RouteEvidence::Guest
+        }
+        "shell_execute" => RouteEvidence::Unrecorded,
+        _ => RouteEvidence::Local,
+    }
+}
+
+/// The sentence a stopped task's outcome opens with: who asked, what the stop itself established,
+/// and the one thing stopping on this machine cannot establish for work that runs elsewhere.
+pub fn stop_outcome(tool: &str, teardown: Teardown, outcome: Option<String>) -> String {
+    let mut note = match teardown.reason {
+        Some(StopReason::AgentRequest) => "Stopped at the agent's request",
+        Some(StopReason::UserRequest) => "Stopped on request",
+        Some(StopReason::HostRelease) => "Stopped when the host released the session",
+        None => "A stop was requested",
+    }
+    .to_string();
+    if !teardown.started {
+        note.push_str(" before the work began: nothing ran, so there is nothing to tear down.");
+    } else if teardown.confirmed {
+        note.push_str("; the task's own work ended afterwards, so local teardown is confirmed.");
+    } else {
+        note.push_str(", but nothing reported after it: local teardown is unconfirmed.");
+    }
+    if teardown.started {
+        match teardown.route {
+            RouteEvidence::Local => {}
+            RouteEvidence::Guest => note.push_str(
+                "\nThe guest command's state is unknown: stopping the local launcher does not stop \
+                 what it started.",
+            ),
+            RouteEvidence::Remote => note.push_str(
+                "\nThe remote command's state is unknown: stopping the local client does not stop \
+                 what it started.",
+            ),
+            RouteEvidence::Unrecorded => match default_route(tool) {
+                RouteEvidence::Guest => note.push_str(
+                    "\nThe guest command's state is unknown: stopping the local launcher does not \
+                     stop what it started.",
+                ),
+                _ if route_capable(tool) => note.push_str(
+                    "\nThe run recorded no route for this call, so what it started beyond this \
+                     process is unknown.",
+                ),
+                _ => {}
+            },
+        }
+    }
+    match outcome {
+        Some(outcome) if !outcome.trim().is_empty() => format!("{note}\n\n{outcome}"),
+        _ => note,
+    }
 }
 
 /// Background work's slice of the session database, handed out by
@@ -66,9 +211,12 @@ impl BackgroundStore {
 
     /// Record a terminal outcome.
     ///
-    /// Guarded on `status = 'running'` so a task that was canceled, or swept to `interrupted`,
-    /// cannot be overwritten by its own work finishing a moment later. The first terminal write
-    /// wins, which is what keeps a canceled task from reporting success.
+    /// Guarded on the task not having ended yet. A `stopping` row is still open: a stop request
+    /// moved it there without deciding how it ended, and this write is the one that does, which is
+    /// why the first *terminal* write still wins and a canceled task cannot report success.
+    /// This form is the run's own result landing, with nothing recorded about where the work ran
+    /// or who stopped it; a caller holding that evidence takes
+    /// [`Self::finish_background_task_observed`].
     pub async fn finish_background_task(
         &self,
         id: &str,
@@ -76,15 +224,56 @@ impl BackgroundStore {
         outcome: Option<String>,
         scratchpad_entry: Option<String>,
     ) -> meka_base::error::Result<()> {
+        self.finish_background_task_observed(
+            id,
+            status,
+            outcome,
+            scratchpad_entry,
+            Teardown::RECORDED,
+        )
+        .await
+    }
+
+    /// [`Self::finish_background_task`] with what the run saw of its own stop. A caller that
+    /// watched a cancellation request cannot assume confirmation: only an observation can say
+    /// the work's processes ended. The evidence rides into the stored outcome, so what is
+    /// delivered says who asked for the stop and what ending it here could and could not prove.
+    pub async fn finish_background_task_observed(
+        &self,
+        id: &str,
+        status: TaskStatus,
+        outcome: Option<String>,
+        scratchpad_entry: Option<String>,
+        teardown: Teardown,
+    ) -> meka_base::error::Result<()> {
         let id = id.to_string();
+        let stopped = matches!(status, TaskStatus::Canceled | TaskStatus::Interrupted);
         let status = status.name().to_string();
         let finished_at = self.clock.now().to_rfc3339();
         self.connection
             .call(move |connection| -> rusqlite::Result<_> {
+                // Read first only to word a stop: what the row ends as is decided by the one
+                // guarded write below, so a row that moves between the two reads changes nothing.
+                // A run reporting its own end on a row a stop was recorded against keeps the ask
+                // in the outcome too.
+                let open = connection
+                    .query_row(
+                        "SELECT tool, status FROM background_tasks \
+                         WHERE id = ?1 AND status IN ('running', 'stopping')",
+                        [id.as_str()],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                let outcome = match open {
+                    Some((tool, recorded)) if stopped || recorded == "stopping" => {
+                        Some(stop_outcome(&tool, teardown, outcome))
+                    }
+                    _ => outcome,
+                };
                 connection.execute(
                     "UPDATE background_tasks \
                      SET status = ?2, outcome = ?3, scratchpad_entry = ?4, finished_at = ?5 \
-                     WHERE id = ?1 AND status = 'running'",
+                     WHERE id = ?1 AND status IN ('running', 'stopping')",
                     rusqlite::params![id, status, outcome, scratchpad_entry, finished_at],
                 )?;
                 Ok(())
@@ -92,6 +281,76 @@ impl BackgroundStore {
             .await
             .map_err(|error| {
                 MekaError::Database(format!("failed to finish background task: {error}"))
+            })
+    }
+
+    /// Record that `ids` were asked to stop, without deciding how they ended: each row becomes
+    /// `stopping`, stays out of every delivery pool, and the work's own result ends it.
+    ///
+    /// This is the durable acceptance of a stop, recorded after the live claim has signaled the
+    /// owner: a request whose future dies before this write has still stopped its task, and a row
+    /// left `stopping` here is what a retry re-signals against. A task whose outcome landed first
+    /// is left alone, and answers the ids whose row moved: those are the requests this write
+    /// accepted.
+    pub async fn request_stop_background_tasks(
+        &self,
+        ids: Vec<String>,
+    ) -> meka_base::error::Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        let stopping = TaskStatus::Stopping.name().to_string();
+        self.connection
+            .call(move |connection| -> rusqlite::Result<_> {
+                let transaction = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let mut requested = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let moved = transaction.execute(
+                        "UPDATE background_tasks SET status = ?2 \
+                         WHERE id = ?1 AND status = 'running'",
+                        rusqlite::params![id, &stopping],
+                    )?;
+                    let open = transaction
+                        .query_row(
+                            "SELECT status FROM background_tasks WHERE id = ?1",
+                            [id.as_str()],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    // A row already `stopping` carries a prior request's acceptance: signal it
+                    // again, since its owner may never have heard the first one.
+                    if moved > 0 || open.as_deref() == Some(stopping.as_str()) {
+                        requested.push(id);
+                    }
+                }
+                transaction.commit()?;
+                Ok(requested)
+            })
+            .await
+            .map_err(|error| {
+                MekaError::Database(format!("failed to request a background task stop: {error}"))
+            })
+    }
+
+    /// Claim the start of `id` against a recorded stop. The guarded write is the serialization
+    /// point against [`Self::request_stop_background_tasks`]: both observe a `running` row, so a
+    /// stop that recorded first owns the task and the work must not start.
+    pub async fn claim_task_start(&self, id: &str) -> meka_base::error::Result<bool> {
+        let id = id.to_string();
+        let running = TaskStatus::Running.name().to_string();
+        self.connection
+            .call(move |connection| -> rusqlite::Result<_> {
+                let moved = connection.execute(
+                    "UPDATE background_tasks SET status = ?2 \
+                     WHERE id = ?1 AND status = ?2",
+                    rusqlite::params![id, running],
+                )?;
+                Ok(moved > 0)
+            })
+            .await
+            .map_err(|error| {
+                MekaError::Database(format!("failed to claim a background task start: {error}"))
             })
     }
 
@@ -144,17 +403,56 @@ impl BackgroundStore {
         scratchpad_entry: Option<String>,
         entries: Vec<SavedOutput>,
     ) -> meka_base::error::Result<()> {
+        self.finish_background_task_with_entries_observed(
+            id,
+            status,
+            outcome,
+            scratchpad_entry,
+            entries,
+            Teardown::RECORDED,
+        )
+        .await
+    }
+
+    /// [`Self::finish_background_task_with_entries`] with what the run saw of its own stop.
+    pub async fn finish_background_task_with_entries_observed(
+        &self,
+        id: &str,
+        status: TaskStatus,
+        outcome: String,
+        scratchpad_entry: Option<String>,
+        entries: Vec<SavedOutput>,
+        teardown: Teardown,
+    ) -> meka_base::error::Result<()> {
         let id = id.to_string();
+        let stopped = matches!(status, TaskStatus::Canceled | TaskStatus::Interrupted);
         let status = status.name().to_string();
         let finished_at = self.clock.now().to_rfc3339();
         self.connection
             .call(move |connection| -> rusqlite::Result<_> {
                 let transaction = connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let open = transaction
+                    .query_row(
+                        "SELECT tool, status FROM background_tasks \
+                         WHERE id = ?1 AND status IN ('running', 'stopping')",
+                        [id.as_str()],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                let Some((tool, recorded)) = open else {
+                    transaction.commit()?;
+                    return Ok(());
+                };
+                let outcome = if stopped || recorded == "stopping" {
+                    stop_outcome(&tool, teardown, Some(outcome))
+                } else {
+                    outcome
+                };
                 let finished = transaction.execute(
                     "UPDATE background_tasks \
                      SET status = ?2, outcome = ?3, scratchpad_entry = ?4, finished_at = ?5 \
-                     WHERE id = ?1 AND status = 'running'",
+                     WHERE id = ?1 AND status IN ('running', 'stopping')",
                     rusqlite::params![id, status, outcome, scratchpad_entry, finished_at],
                 )?;
                 if finished > 0 {
@@ -202,7 +500,7 @@ impl BackgroundStore {
         self.query_background_tasks(
             "SELECT id, session_id, tool, label, status, outcome, scratchpad_entry, \
              started_at, finished_at, announced_at, delivered_at, subagent_id FROM background_tasks \
-             WHERE session_id = ?1 AND status = 'running' ORDER BY started_at ASC",
+             WHERE session_id = ?1 AND status IN ('running', 'stopping') ORDER BY started_at ASC",
             vec![session_id.to_string()],
         )
         .await
@@ -224,7 +522,7 @@ impl BackgroundStore {
         self.query_background_tasks(
             "SELECT id, session_id, tool, label, status, outcome, scratchpad_entry, \
              started_at, finished_at, announced_at, delivered_at, subagent_id FROM background_tasks \
-             WHERE session_id = ?1 AND status != 'running' AND delivered_at IS NULL \
+             WHERE session_id = ?1 AND status NOT IN ('running', 'stopping') AND delivered_at IS NULL \
              ORDER BY finished_at ASC",
             vec![session_id.to_string()],
         )
@@ -282,7 +580,7 @@ impl BackgroundStore {
         self.query_background_tasks(
             "SELECT id, session_id, tool, label, status, outcome, scratchpad_entry, \
              started_at, finished_at, announced_at, delivered_at, subagent_id FROM background_tasks \
-             WHERE session_id = ?1 AND status != 'running' AND announced_at IS NULL \
+             WHERE session_id = ?1 AND status NOT IN ('running', 'stopping') AND announced_at IS NULL \
              AND delivered_at IS NULL ORDER BY finished_at ASC",
             vec![session_id.to_string()],
         )
@@ -324,34 +622,83 @@ impl BackgroundStore {
             })
     }
 
-    /// Retire every `running` task in this session as [`TaskStatus::Interrupted`], returning how
-    /// many were swept.
+    /// Retire every open task in this session as [`TaskStatus::Interrupted`], returning how many
+    /// were swept.
     ///
     /// Called when a process takes ownership of a session. The session lock
     /// ([`crate::Store::lock_session`]) is the lease: holding it means no other
     /// process can still be running this session's tasks, so any row that still says `running`
-    /// belongs to a process that is gone. Without this a task in flight at shutdown would leave the
-    /// agent waiting on a report that can never arrive, having very likely already promised one.
-    pub async fn sweep_interrupted_background_tasks(
+    /// belongs to a process that is gone. A `stopping` row is a request whose owner never answered,
+    /// so its outcome says the teardown is unconfirmed rather than standing in for the work's end.
+    pub(crate) async fn sweep_interrupted_background_tasks_except(
         &self,
         session_id: Uuid,
+        still_live: &[String],
     ) -> meka_base::error::Result<usize> {
         let session_id = session_id.to_string();
+        let still_live = still_live.to_vec();
         let status = TaskStatus::Interrupted.name().to_string();
+        let stopping = TaskStatus::Stopping.name().to_string();
         let finished_at = self.clock.now().to_rfc3339();
         self.connection
             .call(move |connection| -> rusqlite::Result<_> {
-                let swept = connection.execute(
-                    "UPDATE background_tasks SET status = ?2, finished_at = ?3 \
-                     WHERE session_id = ?1 AND status = 'running'",
-                    rusqlite::params![session_id, status, finished_at],
-                )?;
+                let transaction = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let open: Vec<(String, String, String)> = {
+                    let mut statement = transaction.prepare(
+                        "SELECT id, tool, status FROM background_tasks \
+                         WHERE session_id = ?1 AND status IN ('running', 'stopping')",
+                    )?;
+                    statement
+                        .query_map([session_id.as_str()], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                let mut swept = 0;
+                for (id, tool, was) in open {
+                    if still_live.contains(&id) {
+                        continue;
+                    }
+                    let outcome = (was == stopping).then(|| {
+                        stop_outcome(
+                            &tool,
+                            Teardown {
+                                started: true,
+                                confirmed: false,
+                                route: RouteEvidence::Unrecorded,
+                                reason: None,
+                            },
+                            None,
+                        )
+                    });
+                    swept += transaction.execute(
+                        "UPDATE background_tasks SET status = ?2, outcome = ?3, finished_at = ?4 \
+                         WHERE id = ?1 AND status IN ('running', 'stopping')",
+                        rusqlite::params![id, status, outcome, finished_at],
+                    )?;
+                }
+                transaction.commit()?;
                 Ok(swept)
             })
             .await
             .map_err(|error| {
                 MekaError::Database(format!("failed to sweep background tasks: {error}"))
             })
+    }
+
+    /// [`Self::sweep_interrupted_background_tasks_except`] sparing nothing, for a process taking
+    /// ownership of a session that holds no live background work of its own.
+    pub async fn sweep_interrupted_background_tasks(
+        &self,
+        session_id: Uuid,
+    ) -> meka_base::error::Result<usize> {
+        self.sweep_interrupted_background_tasks_except(session_id, &[])
+            .await
     }
 
     /// One task by its full id, whatever session it is in, or `None` when no task has it.

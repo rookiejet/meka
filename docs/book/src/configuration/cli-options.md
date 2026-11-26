@@ -430,6 +430,12 @@ The path is pinned at startup, and one that does not resolve is reported as a wa
 as the workspace flag's is. The
 flag reaches the same hosts the workspace flag does, and is likewise never recorded on the session.
 
+**Windows:** Both additional directory flags accept `\\wsl.localhost\<distro>\...` and
+`\\wsl$\<distro>\...` as WSL guest directory grants. These paths are never native Windows roots:
+they are classified before any native resolution and require a matching
+[`[shell.wsl]`](./config-file.md#shellwsl) target. An invalid WSL spelling is a startup error,
+not a native path. To work with native Linux paths instead, run Meka inside WSL.
+
 ### `--sandbox-backend <BACKEND>`
 
 Pick the sandbox backend for this run: `landlock`, `bubblewrap` or `bubblewrap-landlock` on Linux,

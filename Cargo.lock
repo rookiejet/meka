@@ -2530,6 +2530,7 @@ dependencies = [
 name = "meka-base"
 version = "0.97.2"
 dependencies = [
+ "anyhow",
  "async-trait",
  "base64 0.23.1",
  "chrono",
@@ -2745,6 +2746,7 @@ dependencies = [
 name = "meka-tools"
 version = "0.97.2"
 dependencies = [
+ "anyhow",
  "async-trait",
  "base64 0.23.1",
  "chrono",
@@ -2767,6 +2769,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "strsim",
  "tempfile",
  "tokio",

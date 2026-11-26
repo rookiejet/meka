@@ -721,6 +721,13 @@ const MIGRATIONS: &[Migration] = &[
         name: "tool_gates_name_their_arguments",
         step: Step::Rust(tool_gates_name_their_arguments),
     },
+    // A memory records where its fact applies: a Windows host, one WSL distribution, one
+    // configured SSH target, or portable on every target. Empty means portable, which is what
+    // every memory written before this migration reads as.
+    Migration {
+        name: "memories_carry_scope",
+        step: Step::Rust(memories_carry_scope),
+    },
 ];
 
 /// What a session's recorded answers say of a flag they lack: the value the 0.96 reader gave it,
@@ -3165,7 +3172,7 @@ const HEAD_TABLES: &[&str] = &[
 
 /// The shape of the schema at head, as [`schema_fingerprint`] computes it. Pinned by
 /// `the_head_schema_fingerprint_is_pinned`, so a new migration updates this alongside the ledger.
-const HEAD_SCHEMA_FINGERPRINT: u64 = 7_471_482_584_958_421_530;
+const HEAD_SCHEMA_FINGERPRINT: u64 = 8_007_475_826_351_669_054;
 
 /// A digest of every table's columns, independent of how the table came to have them.
 ///
@@ -5583,6 +5590,17 @@ fn memories_carry_load_references_source_verification_and_expiry(
     }
     if !table_has_column(transaction, "memories", "expires_at")? {
         transaction.execute_batch("ALTER TABLE memories ADD COLUMN expires_at TEXT")?;
+    }
+    Ok(())
+}
+
+/// Where a memory's fact applies: a Windows host, a particular WSL distro, a configured SSH
+/// target, or portable. The column is empty for portable, which is every memory written before
+/// this migration and the default for new ones.
+fn memories_carry_scope(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    if !table_has_column(transaction, "memories", "scope")? {
+        transaction
+            .execute_batch("ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT ''")?;
     }
     Ok(())
 }

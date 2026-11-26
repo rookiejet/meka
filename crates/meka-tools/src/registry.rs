@@ -258,6 +258,11 @@ impl ToolScope {
     /// admits. The server arm is what makes `deny_servers` and `allow_servers` cover tools
     /// registered through paths that never see a server name, so the lists cannot disagree.
     pub fn admits_tool(&self, name: &str) -> bool {
+        // The managed subshell family drives guest shell work, so it rides the shell tool's
+        // policy: a scope that does not admit `shell_execute` does not admit these either.
+        if meka_base::subshell::is_tool(name) && !self.admits_tool("shell_execute") {
+            return false;
+        }
         if self.denied_tools.contains(name) {
             return false;
         }
@@ -485,6 +490,10 @@ pub(crate) const BUILTIN_TOOL_NAMES: &[&str] = &[
     "skill_read",
     "skill_search",
     "skill_write",
+    "subshell_close",
+    "subshell_execute",
+    "subshell_export",
+    "subshell_open",
     "task_cancel",
     "task_list",
     "tool_load",
@@ -642,6 +651,14 @@ pub struct ToolRegistry {
     /// most one per server: applied by [`Self::take_staged`] where one reader owns the registry,
     /// so a round's request, its fallback and its calls read one list.
     pub(super) staged: Arc<std::sync::Mutex<Vec<StagedListing>>>,
+    /// The open subshell handles of this session's current managed scope: the generation a scope
+    /// change retires and replaces. The subshell family's tools share the same handle set; a
+    /// catalog built with no managed scope holds `None`.
+    #[cfg(windows)]
+    pub(super) subshell_handles: Arc<std::sync::RwLock<Option<Arc<meka_base::subshell::Handles>>>>,
+    /// The command routes the built-in `shell_execute` offers, from the same targets the tool is
+    /// built with: what a live catalog may show a call can route through.
+    pub(super) command_routes: Arc<std::sync::RwLock<Vec<crate::CommandRoute>>>,
 }
 /// One server's listing, staged for a registry to take: its tools, adapted, and the names of
 /// those that are deferred.
@@ -803,6 +820,9 @@ impl ToolRegistry {
             inherited_scratchpad_names: Arc::new(std::sync::RwLock::new(Vec::new())),
             checkpoint: context::CheckpointSlot::default(),
             staged: Arc::new(std::sync::Mutex::new(Vec::new())),
+            #[cfg(windows)]
+            subshell_handles: Arc::new(std::sync::RwLock::new(None)),
+            command_routes: Arc::new(std::sync::RwLock::new(Vec::new())),
         };
         // Compaction's plumbing, in every catalog from construction, so the checkpoint's request
         // carries the turn's own tool list and shares its cached prefix. Past `register_builtin`
@@ -1347,6 +1367,38 @@ impl ToolRegistry {
         entries
     }
 
+    /// The command routes a `shell_execute` built from these targets offers, from the same
+    /// values the tool is built with: one per managed WSL target and one per configured SSH
+    /// target, each with what a call through it requires. Configuration facts alone — no
+    /// credentials, no addresses, and nothing about whether a target answers.
+    fn derived_command_routes(
+        #[cfg(windows)] wsl_target: Option<&Arc<meka_base::subshell::Target>>,
+        ssh_targets: &std::collections::BTreeMap<String, Arc<meka_base::subshell::SshTarget>>,
+    ) -> Vec<crate::CommandRoute> {
+        let mut routes = Vec::new();
+        #[cfg(windows)]
+        if let Some(target) = wsl_target {
+            // The route confines itself: the managed WSL route runs wherever the tool does.
+            routes.push(crate::CommandRoute {
+                route: "wsl",
+                alias: target.distribution().to_string(),
+                required_permission: Permission::Read,
+                required_network: None,
+            });
+        }
+        for name in ssh_targets.keys() {
+            // The SSH transport is not a boundary this process can enforce: it runs at
+            // `unrestricted`, over the network its address needs.
+            routes.push(crate::CommandRoute {
+                route: "ssh",
+                alias: name.clone(),
+                required_permission: Permission::Unrestricted,
+                required_network: Some(meka_base::config::Network::Host),
+            });
+        }
+        routes
+    }
+
     /// Register the core tools shared by the main agent and sub-agents: file I/O, search, web, and
     /// shell execution. Takes a [`crate::session::ToolSite`] rather than the whole
     /// [`SessionCells`], because a gate probe has no session to take one from.
@@ -1354,7 +1406,14 @@ impl ToolRegistry {
         &self,
         core: &CoreMaterials,
         site: crate::session::ToolSite,
+        #[cfg(windows)] wsl_target: Option<Arc<meka_base::subshell::Target>>,
+        ssh_targets: std::collections::BTreeMap<String, Arc<meka_base::subshell::SshTarget>>,
     ) -> Result<()> {
+        *meka_base::sync::write(&self.command_routes) = Self::derived_command_routes(
+            #[cfg(windows)]
+            wsl_target.as_ref(),
+            &ssh_targets,
+        );
         let web_client_config = &core.web_client;
         let sandbox_enabled = core.sandbox_enabled;
         let sandbox_capability = core.sandbox_capability.clone();
@@ -1394,6 +1453,9 @@ impl ToolRegistry {
             }));
         }
         self.register_builtin(Arc::new(shell::ExecuteCommandTool {
+            #[cfg(windows)]
+            wsl_target,
+            ssh_targets,
             scope: write_scope,
             #[cfg(windows)]
             windows_grants: Arc::clone(meka_base::sandbox::windows::process_grants()),
@@ -1416,6 +1478,57 @@ impl ToolRegistry {
         #[allow(
             clippy::expect_used,
             reason = "two builtins sharing a name is a bug the first build must surface"
+        )]
+        self.register(tool).expect("builtin tool name collision");
+    }
+
+    /// Take `name` out of the catalog, if the `[tools]` filter had let it in: the removal half of
+    /// [`Self::replace_builtin`], and how a scope republish retires a tool family a move takes
+    /// away.
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "reached only through the managed WSL scope republish, which is windows-only"
+        )
+    )]
+    fn remove_builtin(&self, name: &str) {
+        meka_base::sync::write(&self.tools).retain(|definition| definition.name != name);
+    }
+
+    /// The open subshell handles of the current managed scope, for a host that must say whether
+    /// work still holds a scope before retiring it. `None` when no managed scope is published.
+    #[cfg(windows)]
+    pub fn subshell_handles(&self) -> Option<Arc<meka_base::subshell::Handles>> {
+        meka_base::sync::read(&self.subshell_handles).clone()
+    }
+
+    /// The command routes the built-in `shell_execute` offers, for a catalog that shows what a
+    /// call may route through.
+    pub fn command_routes(&self) -> Vec<crate::CommandRoute> {
+        meka_base::sync::read(&self.command_routes).clone()
+    }
+
+    /// Install `tool` in place of any same-named registration: the scope republish's mode, where
+    /// a rebuilt `shell_execute` or a new handle generation of the subshell family replaces what
+    /// the move retires. A tool the `[tools]` filter refuses is removed rather than skipped, so
+    /// the catalog never shows a name the filter hides.
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "reached only through the managed WSL scope republish, which is windows-only"
+        )
+    )]
+    fn replace_builtin(&self, tool: Arc<dyn Tool>) {
+        let name = tool.definition().name;
+        self.remove_builtin(&name);
+        if !self.admits(&name) {
+            return;
+        }
+        #[allow(
+            clippy::expect_used,
+            reason = "the same-named registration was just removed"
         )]
         self.register(tool).expect("builtin tool name collision");
     }
@@ -1702,6 +1815,121 @@ impl ToolRegistry {
         self.checkpoint.arm()
     }
 
+    /// The managed subshell family around one target and one handle generation: the four tools
+    /// share the handles, and the generation is what a scope change retires through
+    /// [`Self::republish_managed_scope`]. `replacing` says an existing registration steps aside
+    /// first — the republish's mode; the builders install into an empty catalog and keep their
+    /// collision panic.
+    #[cfg(windows)]
+    fn install_subshell_family(
+        &self,
+        core: &CoreMaterials,
+        target: Arc<meka_base::subshell::Target>,
+        site: crate::session::ToolSite,
+        permission: meka_base::permission::SharedPermission,
+        handles: Arc<meka_base::subshell::Handles>,
+        replacing: bool,
+    ) {
+        let install = |tool: Arc<dyn Tool>| {
+            if replacing {
+                self.replace_builtin(tool);
+            } else {
+                self.register_builtin(tool);
+            }
+        };
+        *meka_base::sync::write(&self.subshell_handles) = Some(Arc::clone(&handles));
+        install(Arc::new(shell::SubshellOpenTool {
+            handles: Arc::clone(&handles),
+            target: Arc::clone(&target),
+            permission: permission.clone(),
+            required: crate::effective_permission(
+                &self.permission_overrides,
+                "subshell_open",
+                Permission::Read,
+            ),
+            site: site.clone(),
+            directories: core.directories.clone(),
+        }));
+        install(Arc::new(shell::SubshellExecuteTool {
+            handles: Arc::clone(&handles),
+            target: Arc::clone(&target),
+            permission: permission.clone(),
+            required: crate::effective_permission(
+                &self.permission_overrides,
+                "subshell_execute",
+                Permission::Read,
+            ),
+        }));
+        install(Arc::new(shell::SubshellExportTool {
+            handles: Arc::clone(&handles),
+            target,
+            permission: permission.clone(),
+            required: crate::effective_permission(
+                &self.permission_overrides,
+                "subshell_export",
+                Permission::Read,
+            ),
+            scope: self.write_scope_or_deny_all(&core.directories),
+            site,
+        }));
+        install(Arc::new(shell::SubshellCloseTool {
+            handles,
+            permission,
+            required: crate::effective_permission(
+                &self.permission_overrides,
+                "subshell_close",
+                Permission::Read,
+            ),
+        }));
+    }
+
+    /// Publish a replacement managed scope after a working-directory move committed: the target
+    /// every guest route derives from is swapped for the new one, `shell_execute` is rebuilt
+    /// around it, and the subshell family is installed or retired with a fresh handle generation,
+    /// the old one invalidated first. The registry is the live one dispatch and the tool catalog
+    /// read, so both observe the swap at once — a move that adds or removes WSL tools included.
+    #[cfg(windows)]
+    pub fn republish_managed_scope(
+        &self,
+        core: &CoreMaterials,
+        site: crate::session::ToolSite,
+        wsl_target: Option<Arc<meka_base::subshell::Target>>,
+        ssh_targets: std::collections::BTreeMap<String, Arc<meka_base::subshell::SshTarget>>,
+    ) {
+        *meka_base::sync::write(&self.command_routes) =
+            Self::derived_command_routes(wsl_target.as_ref(), &ssh_targets);
+        if let Some(handles) = meka_base::sync::write(&self.subshell_handles).take() {
+            handles.invalidate_all();
+        }
+        self.replace_builtin(Arc::new(shell::ExecuteCommandTool {
+            wsl_target: wsl_target.clone(),
+            ssh_targets,
+            scope: self.write_scope_or_deny_all(&core.directories),
+            windows_grants: Arc::clone(meka_base::sandbox::windows::process_grants()),
+            sandbox_capability: core.sandbox_capability.clone(),
+            sandbox_backend: core.sandbox_backend,
+            backend_probe: core.backend_probe.clone(),
+            sandbox_enabled: core.sandbox_enabled,
+            site: site.clone(),
+        }));
+        let permission = site.permission.clone();
+        match wsl_target {
+            Some(target) => self.install_subshell_family(
+                core,
+                target,
+                site,
+                permission,
+                Arc::new(meka_base::subshell::Handles::default()),
+                true,
+            ),
+            None => {
+                for name in meka_base::subshell::TOOL_NAMES {
+                    self.remove_builtin(name);
+                }
+            }
+        }
+    }
+
     /// The root agent's registry: the core tools and the session-scoped set, with the
     /// `background` parameter offered when `[background]` is on, its tools reaching what sits
     /// above them through `ports`.
@@ -1723,7 +1951,24 @@ impl ToolRegistry {
         if materials.background.enabled {
             registry.enable_background();
         }
-        registry.register_core_tools(&materials.core, cells.site())?;
+        registry.register_core_tools(
+            &materials.core,
+            cells.site(),
+            #[cfg(windows)]
+            cells.wsl.get(),
+            cells.ssh_targets.clone(),
+        )?;
+        #[cfg(windows)]
+        if let Some(target) = cells.wsl.get() {
+            registry.install_subshell_family(
+                &materials.core,
+                target,
+                cells.site(),
+                cells.permission.clone(),
+                Arc::new(meka_base::subshell::Handles::default()),
+                false,
+            );
+        }
         registry.register_session_scoped_tools(materials, cells, SessionScope {
             skills_managed: materials.skills_agent_managed,
             memory_access: meka_base::config::MemoryAccess::Write,
@@ -1803,7 +2048,13 @@ impl ToolRegistry {
     /// than trusting the level.
     pub(crate) fn for_gate(core: &CoreMaterials, site: crate::session::ToolSite) -> Result<Self> {
         let registry = Self::new_with_filter(core.builtin_filter.clone());
-        registry.register_core_tools(core, site)?;
+        registry.register_core_tools(
+            core,
+            site,
+            #[cfg(windows)]
+            None,
+            std::collections::BTreeMap::new(),
+        )?;
         Ok(registry)
     }
 
@@ -1830,7 +2081,24 @@ impl ToolRegistry {
             scope.tool_scope,
         );
         registry.publish_profile(&cells.profile);
-        registry.register_core_tools(&materials.core, cells.site())?;
+        registry.register_core_tools(
+            &materials.core,
+            cells.site(),
+            #[cfg(windows)]
+            cells.wsl.get(),
+            cells.ssh_targets.clone(),
+        )?;
+        #[cfg(windows)]
+        if let Some(target) = cells.wsl.get() {
+            registry.install_subshell_family(
+                &materials.core,
+                target,
+                cells.site(),
+                cells.permission.clone(),
+                Arc::new(meka_base::subshell::Handles::default()),
+                false,
+            );
+        }
         registry.register_session_scoped_tools(materials, cells, SessionScope {
             // Never, whatever the installation's `agent_managed` says. See the registration site.
             skills_managed: false,

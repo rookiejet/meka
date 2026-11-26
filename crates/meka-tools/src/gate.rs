@@ -203,6 +203,7 @@ impl meka_base::schedule::GateTools for GateToolset {
             files: std::sync::Arc::new(meka_base::ports::Unattended),
             cancellation: cancellation.clone(),
             task_id: None,
+            teardown: None,
         };
         let output = match tokio::time::timeout(timeout, tool.execute(arguments, context)).await {
             Ok(Ok(output)) => output,

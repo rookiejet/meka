@@ -569,7 +569,9 @@ async fn a_swept_outcome_is_pending_for_a_process_that_started_nothing() {
 }
 
 /// A canceled task whose work happens to finish a moment later must not overwrite the
-/// cancellation and report success.
+/// cancellation and report success. The cancellation's own word says what was and was not
+/// established: the work ended, so its teardown is behind it, and a routed command's remote
+/// side is not something stopping here can speak for.
 #[tokio::test]
 async fn the_first_terminal_write_wins() {
     let store = Store::for_test().await;
@@ -601,7 +603,12 @@ async fn the_first_terminal_write_wins() {
         .await
         .expect("list undelivered");
     assert_eq!(undelivered[0].status, meka_base::task::TaskStatus::Canceled);
-    assert!(undelivered[0].outcome.is_none());
+    let outcome = undelivered[0].outcome.as_deref().unwrap_or_default();
+    assert!(outcome.contains("local teardown is confirmed"), "{outcome}");
+    assert!(
+        !outcome.contains("finished anyway"),
+        "the late result must not be carried into the cancellation: {outcome}"
+    );
 }
 
 #[tokio::test]
@@ -740,5 +747,345 @@ async fn deleting_a_session_cascades_to_its_background_tasks() {
             .await
             .expect("list")
             .is_empty()
+    );
+}
+
+/// A stop request is a state of its own, not an outcome: the row leaves the delivery pools but
+/// stays open, so the work's own result is what the agent is told.
+#[tokio::test]
+async fn a_stop_request_is_not_an_outcome() {
+    let store = Store::for_test().await;
+    let session_id = store
+        .create_session(None, "test-profile".to_string())
+        .await
+        .expect("create session");
+    let task = task_fixture(&store, session_id, "sleep 600").await;
+    let background = store.background_store();
+
+    assert_eq!(
+        background
+            .request_stop_background_tasks(vec![task.id.clone()])
+            .await
+            .expect("request"),
+        vec![task.id.clone()]
+    );
+    let row = background
+        .background_task_by_id(&task.id)
+        .await
+        .expect("load")
+        .expect("row");
+    assert_eq!(row.status, TaskStatus::Stopping);
+    assert!(row.finished_at.is_none(), "nothing has ended it");
+    assert!(
+        background
+            .list_undelivered_background_tasks(session_id)
+            .await
+            .expect("list undelivered")
+            .is_empty(),
+        "a request must never be delivered as the outcome"
+    );
+    assert!(
+        background
+            .list_unannounced_background_tasks(session_id)
+            .await
+            .expect("list unannounced")
+            .is_empty(),
+        "and never announced as one either"
+    );
+    assert_eq!(
+        background
+            .list_running_background_tasks(session_id)
+            .await
+            .expect("list running")
+            .iter()
+            .map(|task| task.status)
+            .collect::<Vec<_>>(),
+        vec![TaskStatus::Stopping],
+        "it is still running, and says it is stopping"
+    );
+
+    // A second request re-signals an owner that may never have heard the first one.
+    assert_eq!(
+        background
+            .request_stop_background_tasks(vec![task.id.clone()])
+            .await
+            .expect("request again"),
+        vec![task.id.clone()]
+    );
+    background
+        .finish_background_task(
+            &task.id,
+            TaskStatus::Canceled,
+            Some("Tool execution interrupted.".to_string()),
+            None,
+        )
+        .await
+        .expect("finish");
+    let delivered = background
+        .list_undelivered_background_tasks(session_id)
+        .await
+        .expect("list undelivered");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].status, TaskStatus::Canceled);
+    let outcome = delivered[0].outcome.as_deref().unwrap_or_default();
+    assert!(outcome.contains("local teardown is confirmed"), "{outcome}");
+    assert!(
+        outcome.contains("Tool execution interrupted."),
+        "the work's own report is kept: {outcome}"
+    );
+}
+
+/// An outcome nothing confirmed says which side could not be confirmed: a routed command's remote
+/// state, a WSL command's guest state, or what an unrecorded run started beyond this process.
+#[tokio::test]
+async fn an_unconfirmed_stop_carries_the_evidence_for_its_route() {
+    async fn unconfirmed_outcome(
+        store: &Store,
+        session_id: Uuid,
+        tool: &'static str,
+        route: RouteEvidence,
+    ) -> String {
+        let task = BackgroundTask {
+            id: Uuid::new_v4().to_string(),
+            session_id,
+            tool: tool.to_string(),
+            label: "make".to_string(),
+            status: TaskStatus::Running,
+            outcome: None,
+            scratchpad_entry: None,
+            started_at: chrono::Utc::now(),
+            finished_at: None,
+            announced_at: None,
+            delivered_at: None,
+            subagent_id: None,
+        };
+        let background = store.background_store();
+        background
+            .start_background_task(&task)
+            .await
+            .expect("record");
+        background
+            .finish_background_task_observed(&task.id, TaskStatus::Canceled, None, None, Teardown {
+                started: true,
+                confirmed: false,
+                route,
+                reason: Some(StopReason::UserRequest),
+            })
+            .await
+            .expect("finish");
+        background
+            .list_undelivered_background_tasks(session_id)
+            .await
+            .expect("list undelivered")
+            .into_iter()
+            .find(|row| row.id == task.id)
+            .expect("delivered")
+            .outcome
+            .unwrap_or_default()
+    }
+
+    let store = Store::for_test().await;
+    let session_id = store
+        .create_session(None, "test-profile".to_string())
+        .await
+        .expect("create session");
+    let remote =
+        unconfirmed_outcome(&store, session_id, "shell_execute", RouteEvidence::Remote).await;
+    assert!(
+        remote.contains("remote command's state is unknown"),
+        "{remote}"
+    );
+    assert!(!remote.contains("local teardown is confirmed"), "{remote}");
+
+    let guest =
+        unconfirmed_outcome(&store, session_id, "shell_execute", RouteEvidence::Guest).await;
+    assert!(
+        guest.contains("guest command's state is unknown"),
+        "{guest}"
+    );
+    assert!(!guest.contains("remote command"), "{guest}");
+
+    let unrecorded = unconfirmed_outcome(
+        &store,
+        session_id,
+        "shell_execute",
+        RouteEvidence::Unrecorded,
+    )
+    .await;
+    assert!(
+        unrecorded.contains("The run recorded no route for this call"),
+        "{unrecorded}"
+    );
+    assert!(!unrecorded.contains("the remote command"), "{unrecorded}");
+    assert!(!unrecorded.contains("the guest command"), "{unrecorded}");
+
+    let local =
+        unconfirmed_outcome(&store, session_id, "agent_spawn", RouteEvidence::Unrecorded).await;
+    assert!(local.contains("local teardown is unconfirmed"), "{local}");
+    assert!(!local.contains("recorded no route"), "{local}");
+    assert!(!local.contains("remote command"), "{local}");
+}
+
+/// A process that died between recording a stop and hearing the result leaves the row `stopping`.
+/// The sweep ends it as the stop it was, with an unconfirmed teardown.
+#[tokio::test]
+async fn a_stop_left_by_a_dead_process_is_swept_as_an_unconfirmed_stop() {
+    let store = Store::for_test().await;
+    let session_id = store
+        .create_session(None, "test-profile".to_string())
+        .await
+        .expect("create session");
+    let task = task_fixture(&store, session_id, "sleep 600").await;
+    let background = store.background_store();
+    background
+        .request_stop_background_tasks(vec![task.id.clone()])
+        .await
+        .expect("request");
+
+    assert_eq!(
+        background
+            .sweep_interrupted_background_tasks_except(session_id, &[])
+            .await
+            .expect("sweep"),
+        1
+    );
+    let delivered = background
+        .list_undelivered_background_tasks(session_id)
+        .await
+        .expect("list undelivered");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].status, TaskStatus::Interrupted);
+    let outcome = delivered[0].outcome.as_deref().unwrap_or_default();
+    assert!(
+        outcome.contains("local teardown is unconfirmed"),
+        "the stop was never answered by the work: {outcome}"
+    );
+    assert!(
+        outcome.contains("The run recorded no route for this call"),
+        "what a routed command started beyond this process is the unknown part: {outcome}"
+    );
+}
+
+/// The sweep ends rows whose owners are gone and spares rows whose owners are live in this process.
+#[tokio::test]
+async fn the_sweep_spares_tasks_whose_owners_are_still_live() {
+    let store = Store::for_test().await;
+    let session_id = store
+        .create_session(None, "test-profile".to_string())
+        .await
+        .expect("create session");
+    let owned = task_fixture(&store, session_id, "sleep 600").await;
+    let orphaned = task_fixture(&store, session_id, "sleep 601").await;
+    let background = store.background_store();
+
+    assert_eq!(
+        background
+            .sweep_interrupted_background_tasks_except(session_id, std::slice::from_ref(&owned.id))
+            .await
+            .expect("sweep"),
+        1,
+        "only the row whose owner is gone is retired"
+    );
+    assert!(
+        background
+            .background_task_by_id(&owned.id)
+            .await
+            .expect("load")
+            .expect("row")
+            .finished_at
+            .is_none(),
+        "the live owner's row is untouched, and it still reports in its own time"
+    );
+    assert_eq!(
+        background
+            .background_task_by_id(&orphaned.id)
+            .await
+            .expect("load")
+            .expect("row")
+            .status,
+        TaskStatus::Interrupted
+    );
+    assert_eq!(
+        background
+            .sweep_interrupted_background_tasks_except(session_id, &[])
+            .await
+            .expect("second sweep"),
+        1
+    );
+}
+
+/// A start claim only wins against a row nothing has stopped: a stop that recorded its intent first
+/// owns the row, and a row that already ended keeps the end it has.
+#[tokio::test]
+async fn a_start_claim_yields_to_a_stop_that_recorded_first() {
+    let store = Store::for_test().await;
+    let session_id = store
+        .create_session(None, "test-profile".to_string())
+        .await
+        .expect("create session");
+    let task = task_fixture(&store, session_id, "sleep 600").await;
+    let background = store.background_store();
+
+    assert!(
+        background
+            .claim_task_start(&task.id)
+            .await
+            .expect("first claim"),
+        "an open row is the start's to claim"
+    );
+    background
+        .request_stop_background_tasks(vec![task.id.clone()])
+        .await
+        .expect("request");
+    assert!(
+        !background
+            .claim_task_start(&task.id)
+            .await
+            .expect("claim after the stop"),
+        "a recorded stop intent owns the row: the work must not start"
+    );
+    background
+        .finish_background_task(&task.id, TaskStatus::Canceled, None, None)
+        .await
+        .expect("finish");
+    assert!(
+        !background
+            .claim_task_start(&task.id)
+            .await
+            .expect("claim after the end"),
+        "a terminal write that already won stays"
+    );
+}
+
+/// A repeat stop on a row left `stopping` answers as a request to signal its owner again, rather
+/// than reporting the first request's success from a durable record alone.
+#[tokio::test]
+async fn a_repeat_stop_re_signals_an_open_stopping_task() {
+    let store = Store::for_test().await;
+    let session_id = store
+        .create_session(None, "test-profile".to_string())
+        .await
+        .expect("create session");
+    let task = task_fixture(&store, session_id, "sleep 600").await;
+    let background = store.background_store();
+
+    for attempt in 1..=2 {
+        assert_eq!(
+            background
+                .request_stop_background_tasks(vec![task.id.clone()])
+                .await
+                .expect("request"),
+            vec![task.id.clone()],
+            "attempt {attempt} keeps the stop open for its owner"
+        );
+    }
+    assert_eq!(
+        background
+            .background_task_by_id(&task.id)
+            .await
+            .expect("load")
+            .expect("row")
+            .status,
+        TaskStatus::Stopping
     );
 }

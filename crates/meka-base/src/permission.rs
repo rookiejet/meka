@@ -1,6 +1,6 @@
 //! Permission state machine governing what tools the agent may invoke. Levels: `none` (read-only,
 //! no env info), `read` (filesystem reads), `workspace` (writes confined to the workspace roots),
-//! `unrestricted` (no boundary at all). The level is held in an [`AtomicU8`] so the screen can
+//! `unrestricted` (no boundary at all). The level is held in an atomic cell so the screen can
 //! mutate it concurrently with the agent loop.
 //!
 //! Beside the level sits one switch, **approvals**: whether a call needing more than the level is
@@ -352,13 +352,121 @@ impl EnabledPermissions {
     }
 }
 
-/// Lock-free shared handle to the current [`Permission`] level and the approvals switch. Cloned
-/// freely across agent, screen, and tool-dispatch tasks. The screen mutates it when the user cycles
-/// permission via `Shift+Tab` or `/permission`, or toggles `/approvals`; the dispatch loop reads it
-/// once at the enforcement site so mid-turn changes can't leave a tool acting on a stale snapshot.
+/// The live level and the revocation signal for a snapshot of it. Ordinary reads are lock-free;
+/// a downgrade takes the setter lock so a launch admitted at the old level cannot slip past it.
+struct SharedLevel {
+    value: AtomicU8,
+    lease: std::sync::Mutex<tokio_util::sync::CancellationToken>,
+}
+
+impl SharedLevel {
+    fn new(level: Permission) -> Self {
+        Self {
+            value: AtomicU8::new(level as u8),
+            lease: std::sync::Mutex::new(tokio_util::sync::CancellationToken::new()),
+        }
+    }
+
+    fn get(&self) -> Permission {
+        SharedPermission::decode(self.value.load(Ordering::Relaxed))
+    }
+
+    fn set(&self, level: Permission) {
+        let mut lease = crate::sync::lock(&self.lease);
+        let previous = SharedPermission::decode(self.value.swap(level as u8, Ordering::Relaxed));
+        // A subsequent raise must not revive work admitted before a downgrade.
+        if level < previous {
+            std::mem::replace(&mut *lease, tokio_util::sync::CancellationToken::new()).cancel();
+        }
+    }
+
+    fn lease(&self) -> (Permission, tokio_util::sync::CancellationToken) {
+        let lease = crate::sync::lock(&self.lease);
+        (self.get(), lease.clone())
+    }
+}
+
+/// The level of a managed operation and the revocation signal for that snapshot.
+#[derive(Clone)]
+pub struct PermissionLease {
+    /// Authority held when the lease was taken.
+    pub level: Permission,
+    /// The cell this snapshot was taken from. Held so a launch can take the same setter lock as a
+    /// later downgrade, which is what makes "the level was still high when the process started"
+    /// one step rather than two observations with a window between them.
+    own: Arc<SharedLevel>,
+    own_token: tokio_util::sync::CancellationToken,
+    /// The parent's cell for a sub-agent, when this lease is bounded by one.
+    ceiling: Option<Arc<SharedLevel>>,
+    ceiling_token: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl PermissionLease {
+    /// Wait for any level that contributed to this snapshot to be lowered.
+    pub async fn revoked(&self) {
+        match &self.ceiling_token {
+            Some(ceiling) => tokio::select! {
+                () = self.own_token.cancelled() => {},
+                () = ceiling.cancelled() => {},
+            },
+            None => self.own_token.cancelled().await,
+        }
+    }
+
+    /// Whether the lease has already ended, for a caller checking between synchronous steps
+    /// rather than awaiting the revocation.
+    pub fn is_revoked(&self) -> bool {
+        self.own_token.is_cancelled()
+            || self
+                .ceiling_token
+                .as_ref()
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    }
+
+    /// Run `launch` only if this lease's authority still holds, holding the same setter locks a
+    /// downgrade takes so the check and the launch cannot interleave with one.
+    ///
+    /// `launch` runs synchronously and must not await: it is for acquiring an owned process, not
+    /// for doing its work. The lock order is ceiling before own, the only order in which two cells
+    /// are ever held together. The snapshot token, not the current level alone, decides: a
+    /// downgrade followed by a raise replaces the cell's token, so a lease taken before that pair
+    /// stays dead even though the level reads high again.
+    pub fn with_current_authority<T>(
+        &self,
+        required: Permission,
+        launch: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let ceiling_guard = self
+            .ceiling
+            .as_ref()
+            .map(|ceiling| crate::sync::lock(&ceiling.lease));
+        let own_guard = crate::sync::lock(&self.own.lease);
+        if self.is_revoked() {
+            return None;
+        }
+        let own = SharedPermission::decode(self.own.value.load(Ordering::Relaxed));
+        let level = match &self.ceiling {
+            Some(ceiling) => own.greatest_within_both(SharedPermission::decode(
+                ceiling.value.load(Ordering::Relaxed),
+            )),
+            None => own,
+        };
+        if !required.is_within(level) {
+            return None;
+        }
+        let launched = launch();
+        drop(own_guard);
+        drop(ceiling_guard);
+        Some(launched)
+    }
+}
+
+/// Shared handle to the current [`Permission`] level and the approvals switch. Ordinary reads are
+/// lock-free. The screen mutates it when the user cycles permission via `Shift+Tab` or
+/// `/permission`, or toggles `/approvals`; the dispatch loop reads it at the enforcement site.
 #[derive(Clone)]
 pub struct SharedPermission {
-    inner: Arc<AtomicU8>,
+    inner: Arc<SharedLevel>,
     enabled: EnabledPermissions,
     /// A parent's live level, for a sub-agent's handle. [`Self::get`] returns the greatest level
     /// within *both* this and `inner`, so a parent downgrade takes effect on the sub-agent's very
@@ -369,7 +477,7 @@ pub struct SharedPermission {
     /// sub-agent sees the prompt indicator change and the parent's next call denied, while the
     /// sub-agent keeps writing files and running unsandboxed commands to completion, and
     /// `permissions.md` presents cycling the parent as the way to restrict sub-agents.
-    ceiling: Option<Arc<AtomicU8>>,
+    ceiling: Option<Arc<SharedLevel>>,
     /// Whether a call needing more than the level is submitted for approval rather than refused.
     ///
     /// One cell shared down the tree: a sub-agent built by [`Self::with_ceiling`] holds its
@@ -383,7 +491,7 @@ impl SharedPermission {
     /// A root handle at `initial`, with approvals off.
     pub fn new(initial: Permission, enabled: EnabledPermissions) -> Self {
         Self {
-            inner: Arc::new(AtomicU8::new(initial as u8)),
+            inner: Arc::new(SharedLevel::new(initial)),
             enabled,
             ceiling: None,
             approvals: Arc::new(AtomicBool::new(false)),
@@ -410,7 +518,7 @@ impl SharedPermission {
         parent: &SharedPermission,
     ) -> Self {
         Self {
-            inner: Arc::new(AtomicU8::new(initial as u8)),
+            inner: Arc::new(SharedLevel::new(initial)),
             enabled,
             // Share the parent's *own* cell rather than its effective value, and flatten a chain:
             // a grandchild whose parent is itself bounded takes the root's cell, and its own
@@ -439,10 +547,32 @@ impl SharedPermission {
 
     /// The level in force right now, bounded by the parent's for a sub-agent.
     pub fn get(&self) -> Permission {
-        let own = Self::decode(self.inner.load(Ordering::Relaxed));
+        let own = self.inner.get();
         match &self.ceiling {
-            Some(parent) => own.greatest_within_both(Self::decode(parent.load(Ordering::Relaxed))),
+            Some(parent) => own.greatest_within_both(parent.get()),
             None => own,
+        }
+    }
+
+    /// The chosen level and a lease that ends on a downgrade, even if it is immediately undone.
+    pub fn lease(&self) -> PermissionLease {
+        let (level, own_token) = self.inner.lease();
+        let (level, ceiling, ceiling_token) = if let Some(parent) = &self.ceiling {
+            let (parent_level, parent_lease) = parent.lease();
+            (
+                level.greatest_within_both(parent_level),
+                Some(Arc::clone(parent)),
+                Some(parent_lease),
+            )
+        } else {
+            (level, None, None)
+        };
+        PermissionLease {
+            level,
+            own: Arc::clone(&self.inner),
+            own_token,
+            ceiling,
+            ceiling_token,
         }
     }
 
@@ -472,7 +602,7 @@ impl SharedPermission {
     /// Low-level setter that bypasses the enabled-set check. Used by `cycle`, by the runtime once
     /// it has checked a session's change of level, and by tests.
     pub fn set_unchecked(&self, permission: Permission) {
-        self.inner.store(permission as u8, Ordering::Relaxed);
+        self.inner.set(permission);
     }
 
     /// Advance to the next enabled level in `none → read → workspace → unrestricted → ...` order,

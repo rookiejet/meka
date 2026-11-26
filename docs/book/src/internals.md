@@ -81,6 +81,7 @@ implements, as `agent_spawn` and `agent_followup` call `meka_tools::subagent::Ch
 ```text
 crate          rank  module          holds
 meka            0    main            argument parsing; picks a host or a cli handler
+                0    bin             the WSL deployment loader, a second binary of its own
                 1    oneshot         the host it holds: the one-shot run
                 1    cli             clap definitions and one handler file per subcommand group
 meka-http       1    http            meka serve: one runtime for the process, the router over it, the feeds and the webhooks
@@ -115,10 +116,11 @@ meka-base      13    ports           the engine's three ports, their events and 
                16    conversation    the event-log conversation and its title
                16    config          config.toml, ResolvedConfig; profile.rs holds accounts and profiles
                16    memory          the memory entry
+               17    subshell        target-qualified grants and the host/guest command request
                17    stats           per-session counters
                17    entry           what skills and memories share: an indexed entry
-               17    permission      levels, the enabled set, the shared cell, the approvals switch
                17    checklist       the checklist: items, states, the open rule
+               18    permission      levels, the enabled set, the shared cell, the approvals switch
                18    image           format detection and transcoding
                18    fs              private directories, atomic replace, file locks
                18    process         the one door for every process Meka starts: behind Meka for memory
@@ -265,7 +267,7 @@ restating the rule. What "Who owns what" decides is not repeated here.
 | What a call's end is announced with | the settled result, so a surface is told what the conversation records: `Agent::announce_completions` for a round, once `save_explicit_scratchpad_results` and `persist_oversized_results` have run; the checkpoint's own `CheckpointCallCompleted`, once its save and `bound_checkpoint_result` have | a round (`run_tool_round`), a checkpoint's call (`run_checkpoint_turn`) |
 | Where a call's output goes when the call names a `scratchpad` entry | `tools::scratchpad::redirect`: saved under the name with the reference left in the result, or refused for a name a parent lent | a round's calls and a checkpoint's, through `save_to_named_entry`; a background call's report, in `background_outcome`, whose entries, its images' and a spill's among them, `record_background_outcome` writes in the task's end, only while its row is running; never a result whose `ToolOutput::is_output` is unset, which `Agent::tool_result` leaves unset for a tool whose `Tool::keeps_result_inline` is true (the scratchpad's tools, the checklist's and `context_replace`) |
 | What a blank or wrong-typed argument means | `crates/meka-tools/src/util.rs`: `require_str`, `optional_str`, their `_allowing_empty` forms and `string_or_list` (blank is "not given", a wrong type is refused by name, a blank list entry is dropped), with `text::deserialize_blank_as_none` for a serde-parsed tool; `crates/meka/tests/layering.rs` fails on a raw read outside its `RAW_ARGUMENT_READERS` ledger | every built-in's string and list arguments |
-| Where a process is started, and what it is handed for memory | `process::spawn_tree` and `process::spawn_with_pre_exec` (and `process::prepare` with `process::adopt` where rmcp makes the spawn): the highest `oom_score_adj` on Linux, a job capped at the machine's memory on Windows; `crates/meka/tests/layering.rs` lists every spawn site in its `PROCESS_STARTERS` ledger | the shell tool, the screen's `!command`, schedule gates, stdio MCP servers and an HTTP server's `headers_helper`, the Bubblewrap smoke test, the confined Windows command |
+| Where a process is started, and what it is handed for memory | `process::spawn_tree` and `process::spawn_with_pre_exec` (and `process::prepare` with `process::adopt` where rmcp makes the spawn): the highest `oom_score_adj` on Linux, a job capped at the machine's memory on Windows; `crates/meka/tests/layering.rs` lists every spawn site in its `PROCESS_STARTERS` ledger | the shell tool, the screen's `!command`, schedule gates, stdio MCP servers and an HTTP server's `headers_helper`, the Bubblewrap smoke test, the confined Windows command, the WSL controller's launcher and the guest runner's Bubblewrap monitor |
 | How a command is run, bounded and stopped | `process::run` over a `process::Tree` (a session of its own on Unix, the job on Windows; dropping it kills the tree): each stream drained under a `process::Keep` rule (a shared `OutputBudget` whose crossing ends the command, a head read to the pipe's end, or a tail with a count of what was let go), the tree killed on a stop, a timeout or a spent budget, and the drains collected within a drain timeout that keeps what they read, or at once on a stop | `shell_execute` (whose confined Windows command shares the drains), the screen's `!command`, a schedule gate's shell probe, an HTTP server's `headers_helper` |
 | How a host that serves the installation writes it, and what it serves | `SharedDeps::write_installation`, the one sequence: under `installation_doors`, the file is parsed once and refused when it fails to parse, holds an MCP server entry the manager refuses, or holds anything else startup refuses (`SharedDeps::servable`, asked of every read in full, since what `[serve]` and `[web]` refuse turns on files `config.toml` only names); the edit decides on that parse and runs its door, which undoes what it wrote (its file write, and the secrets an MCP edit stored) when a later step fails, the file being served anyway when it moved; `serve_installation` then reads the file whole, holds it to everything startup holds a file to every time (`SharedDeps::servable`: `ResolvedConfig::validate`, the `[web]` client, and on `meka serve` the `[serve]` resolution, so an edit from outside landing between the door's write and this read is never served unchecked), replaces the catalog with the `[thinking]` budget and `[session].context_window` its profiles complete with, under the provider cache's lock so no build from the old catalog is cached after it (`ProviderRegistry::resolve`), resolves device ids, brings the manager to the file's entries (restarted when the connection differs, `installation::mcp::same_connection`, or when the store's count of the server's credential writes moved, `TokenStore::mcp_credential_generations`; reconfigured in place when the tool policy alone differs, `McpClientManager::reconfigure_server`), records the read for `config_changed` (at the file's time after a device id's write only when the file states nothing more than the read and the ids, `modified_through_device_ids`), and reads the instructions again, keeping the last text when they cannot be. A credential write counts only when it changes a row. A browser login obtains its credential outside it, the MCP flow against an in-memory store, and commits through it, refused when the account or the connection it began on changed (`account::commit_login`, `mcp::commit_login`); once its commit has begun, nothing that ends logins settles it. Every MCP credential row records the endpoint it was stored for, and a connect uses it for that endpoint alone (`mcp::auth::presentable`: OAuth tokens at their canonical resource URL, a bearer or a client secret on its origin; a client secret is then sent to the token endpoint the server's metadata names, or `/token` on its origin when it publishes none); a credential is never bound to a `url` the environment leaves unresolved (`installation::mcp::endpoint_of`); a revocation is read before a clear and before any secret the same edit stores, carries the client secret stored for the grant's own origin alone, and is sent once the clear commits, whatever a later step answers: a door's is kept as the door returns, ahead of the serving (`through_the_file`'s `Done`), and sent by `run_queued` whether or not the file is then served, and `purge_server` sends its own when the config write after its clear fails (`mcp::auth::Revocation`, `#[must_use]`). A profile rename repoints the live cells of every resident session and running sub-agent (`PublishedProfile::rename_profile`, `RunningSubagents::rename_profile`), refuses only what would run on another profile (`Store::sessions_run_on_profile_name`: a root on the name, a sub-agent pinned to it), and undoes exactly what it moved (`Store::undo_profile_move`). The typed refusals' HTTP wording lives in `ProblemDetail::for_error` alone. `PUT /v1/instructions` takes the same lock through `write_instructions` | every edit on a host that serves the file, through `Runtime::apply`; `POST /v1/config/reload`, the write with no edit |
 | What a model returned, and what a provider said about it | recorded as returned, part for part: each object to the element that stands for it (the response to the `ReplyRecord`, a Chat Completions message to its `Message`, a part to its block), keeping what nothing else holds as `provider_fields` (`provider::fields_beyond`), a stream folded as its protocol's reference client folds it (`provider::accumulate_delta`, Claude's `message_delta` and `citations_delta`, a Claude block and a Responses item in the place their `index` and `output_index` name through `StreamEvent::Place`, an item's parts in their index order (`responses_wire::Parts`), the Responses terminal `response`), without what restates the request (`responses_wire::response_fields`), and what has no element as `Unrecognized`; `Thinking.parts`, `Refusal`; how it stopped in `Stop` (`StopReason`, the provider's `word`, its `details`) inside the `ReplyRecord` of the `messages.reply` column, with the model, the profile and the usage, carried by `store::RecordedEvent` through the save doors; a cut reply whole under `ReplyCut` (`turn::cut_reply_rows`) with a `Repair` for its unrun calls; a compaction's rounds as `RecordedMessage`s, a failed one as `Event::CompactionFailed`; a kept copy restored to its row (`link_kept_copies`) with a `Repair` restating the view; what a surface shows is decided where it is drawn (`reasoning_text`, `Message::holds_no_answer`, `Message::shown_content`, `refusal_words`), a live reply's parts one at a time as they arrive (`turn::DrawOrder`) | the turn loop, the nudges, compaction, every wire's decoder, the history, the archive, a fork |
@@ -279,7 +281,9 @@ restating the rule. What "Who owns what" decides is not repeated here.
 | The refusal for a level the set does not admit | `EnabledPermissions::disabled_level`, raising `MekaError::DisabledLevel` | every change of a level, through `check_change` (the screen's `/permission`, ACP `session/set_mode` and its permission option, HTTP `PATCH`); a new session and an opening (`refuse_a_disabled_level`, `crates/meka-runtime/src/process.rs`); an import (`crates/meka-runtime/src/catalog.rs`) |
 | Whether a profile name is configured | `config::require_profile`, raising `MekaError::ProfileNotConfigured` | `--profile` and `default_profile` selection (`select_profile`); the provider registry (`ProviderRegistry::require_profile`), which every admission and change of a profile resolves through; `resolve_profile_switch` and the opening's repin (`crates/meka-runtime/src/process.rs`); an installation edit of a profile (`crates/meka-runtime/src/apply.rs`, over the file the edit parsed); an archive's binding (`crates/meka-store/src/export.rs`) |
 | What a session's row may move to, and what a failed write costs | `Store::update_session` taking a `SessionPatch`; a session's own change is checked (`check_change`), compared with what the session holds and with its labels as the row has them, written in one write before anything moves, refused when the store refuses it, and made when the write lands, its record without a row when the row cannot be read after it, and told again with the row once the row reads (`crates/meka-runtime/src/session.rs`; `Catalog::set_dormant` answers a dormant row's change the same way); the opening of a stored session fails on the profile's write and the project's and warns on the level's and the workspace's, and a session being created is discarded when its roots cannot be written (`crates/meka-runtime/src/process.rs`) | the session's task and the catalog's edit of a dormant row, for every host; the opening's repin; a sub-agent's follow-up (`crates/meka-runtime/src/children.rs`), recording the profile, project and level a worker runs on, where a write that fails fails the call |
-| Whether a working directory is accepted, and how it is spelled | `workspace::accept_cwd`, over `judge_directory`; `cwd_filter` for a listing filter | a change of directory (`check_change`, the screen's `/cd` and HTTP `PATCH`), a new session and an opening's workspace (`crates/meka-runtime/src/process.rs`), a fork's directory (`crates/meka-runtime/src/edits.rs`); the screen's `/cd` argument (`crates/meka-tui/src/input.rs`); ACP `session/new`, `load`, `resume`, `fork`; HTTP create (`accepted_cwd`); the import asks `judge_directory` of each directory an archive names and leaves out one it refuses (`crates/meka-runtime/src/catalog.rs`); the catalog's listing and ACP's `session/list` filter with `cwd_filter` |
+| Whether a working directory is accepted, and how it is spelled | `workspace::judge_session_directory` for the canonical spelling, `assembly::prepare_working_directory` for the effective configuration and bounded runner admission of a managed WSL directory, and `cwd_filter` for a listing filter | a change of directory (`check_change`, the screen's `/cd` and HTTP `PATCH`), a new session and an opening's workspace (`crates/meka-runtime/src/process.rs`), a fork's directory (`crates/meka-runtime/src/edits.rs`); the screen's `/cd` argument (`crates/meka-tui/src/input.rs`); ACP `session/new`, `load`, `resume`, `fork`; HTTP create (`accepted_cwd`); an archive's recorded session directory asks `judge_session_directory` while its roots ask `judge_directory` (`crates/meka-store/src/export.rs`, `crates/meka-runtime/src/catalog.rs`); the catalog's listing and ACP's `session/list` filter with `cwd_filter` |
+| Whether a working-directory move can retire its old scope | `Session::commit_working_directory` bars new tool starts, refuses work still holding the old handles, writes the row, then `assembly::publish_working_directory` republishes the registry and sets the cwd cell; `assembly::re_admit_stored_wsl_directory` asks the runner again at activation | `/cd`, HTTP `PATCH`, dormant changes that open again, HTTP reattach, ACP load/resume/fork and a CLI resume |
+| Whether a CLI directory is native or belongs to WSL | `paths::WslDirectory::from_run_directory`, before `config::resolve_run_directories` consults the filesystem | both additional directory flags; WSL paths never enter the Windows workspace or read scope |
 | Whether a session accepts an image | in the engine, `Agent::admit_turn`, against the serving profile's `vision`: the history's images through `refuse_images_the_profile_cannot_read`, whose sentence counts them and names the switch, and the prompt's through `refuse_the_prompt_s_images`, raising the doors' `MekaError::ProfileReadsNoImages`; ahead of it, each host again through `SessionRecord::refuse_images`, raising `MekaError::ProfileReadsNoImages` only when the record's `profile.reads_images` is `Some(false)`, and leaving a profile that cannot serve (`None`) to the admission's refusal of the profile: HTTP's `turn_images` and its second check after the decode (`crates/meka-http/src/turn.rs`), ACP's `session/prompt` (`crates/meka-acp/src/requests.rs`) off the record its reader holds (`Session::refuse_images`), leaving a session still opening to the engine, the screen's `attach_image` (`crates/meka-tui/src/screen.rs`) | every turn on every host, in the engine; HTTP `POST /turns`, ACP `session/prompt` and the screen's attachment, at the host |
 | A session's title | `Conversation::title_within` (the first user `Append` in the log with a non-blank `Text` block or another block carrying a person's words, whitespace collapsed, `TITLE_CHARS` = 200; `TITLE_ROW_WHERE_SQL` is the same rule in SQL) | `SessionSummary`, the HTTP turn response, ACP's title update (from the session's record at the end of the turn that first gives it one, from the row on a load, resume or fork) |
 | Making a persisted session resident | `Store::open_session_row`: lock first, then read | the runtime's opening of a stored session (`Runtime::session_with`, in `crates/meka-runtime/src/process.rs`), whichever host asks |
@@ -543,6 +547,142 @@ dropped unrun, or one still running when the turn ends, is closed `failed`, unle
 `session/cancel` stopped the turn, which the client marks. A call in the background shows nothing
 live, its call having returned: a command streams no output (`OutputRelay::for_call`) and a
 sub-agent rolls no activity into the card, both because `ToolContext::live_call_id` is `None`.
+
+## Managed WSL guest runner
+
+The Windows controller and the Linux runner share one typed wire, protocol version 1, defined in
+`meka-base/src/subshell.rs`. The controller starts System32 `wsl.exe` with a fixed bootstrap and a
+cleared environment; no command or grant is a Windows argument. The bootstrap checks the installed
+runner and every strict ancestor of its path, then emits an installed marker. When the path is
+absent it stages the bundled deployment loader in a private temporary file, unlinked before its
+open descriptor is executed through procfs, and emits a deployment marker. The loader reads an
+eight-byte little-endian length, 32 SHA-256 bytes and exactly that many payload bytes from the
+launcher pipe, writes them into an executable memory file, seals it against modification, verifies
+the sealed bytes and execs that descriptor. The runner confirms its version on stdout before the
+controller writes the request to the same stdin pipe; the launcher's stdin is the host's lease and
+the framed stdout stream is the guest's only channel back.
+
+A command's start is a permit exchange. The guest proves its sandbox and writes one `ready` frame
+carrying the operation identifier, then waits; the controller answers with one newline-terminated
+permit line naming the one deadline's remaining budget in milliseconds, and only then does the
+guest fork the shell and report `started`. Every control frame echoes its operation identifier, so
+no raw command byte can be read as a teardown acknowledgement. Staging and export travel as
+runner-owned typed transfers behind the same start gate. A directory admission travels as its own
+request shape — one candidate directory, no script, no mounts, no transfer, no scratch — answered
+`Admitted` before a directory is committed. A runner speaking another version is refused at the
+first exchange rather than mixed with shapes it does not know.
+
+A Windows-backed mount carries the full 128-bit file identity of the granted directory and every
+strict ancestor, each read through a handle the controller holds open for the call, so no rename or
+deletion can swap what an entry names. The guest opens the directory without following symlinks or
+mount crossings and verifies the opened descriptor against that chain in its own view before the
+mount is trusted. The grant's canonical spelling, the masked private directories it contains and
+the identity halves travel with the request.
+
+The Linux binary has two hidden entry points, `subshell-runner` and `subshell-exec`. Neither opens
+a session or a store: `main` routes them to `meka_base::sandbox::wsl_guest` before any Tokio
+runtime starts, so the inner verb stays single-threaded until it applies Landlock. The runner and
+loader are embedded in the Windows binary at build time by `meka-base/build.rs`, checked as
+statically linked ELF64 little-endian x86-64 executables and bounded in size; the build script has
+its own standalone fixture harness, since Cargo has no test target for a build script.
+
+A request is one newline-terminated UTF-8 JSON frame on that pipe. Protocol version 1 carries
+`version`, `op` (the operation identifier every later frame echoes), `access`, `working_directory`,
+`workspace`, `readable`, `timeout_ms`, `script`, and optionally `scratch` and `transfer`. A version
+that is not exactly 1 is refused before any grant, command or transfer byte is read. Each mount
+source is either a plain guest path or a `WindowsRoot` with the pinned Windows spelling, the
+128-bit file identity of the directory and its ancestors, and the private directories masked inside
+the root. An export source is typed as a root plus validated relative components; no free-standing
+absolute path is accepted.
+
+A command answer uses the framed stream: `ready` once the sandbox is verified, `started` before the
+shell runs, one `output` frame for each stdout or stderr chunk, `stopped` carrying the reaped
+status, then `done`. No raw command byte is written to the runner's stdout, so a chunk that looks
+like a control frame stays output because only its announced length is read. A launcher killed by a
+stop, timeout or lost lease writes no `stopped` frame; the result says whether the guest reaped the
+namespace, the command never started, or the end is unconfirmed. A transfer answer is a manifest
+of lengths, modification times and SHA-256 digests, one framed byte stream per file, and a `done`
+frame. The controller writes each stream to a private temporary in the destination's own directory
+and publishes only after the done frame and a successful runner exit.
+
+The wire's limits are one table, enforced on both ends of the same values:
+
+| Limit | Value | Checked |
+| --- | --- | --- |
+| Request frame | 128 KiB | guest, before parse |
+| Script | 64 KiB | guest, before parse |
+| Control and output frame | 64 KiB | both ends, per frame |
+| Manifest | 32 MiB | host reader, before parse |
+| Roots | 32 | request validation and manifest |
+| Entries per manifest | 100,000 | manifest and walk |
+| Path depth | 64 components | request and manifest |
+| Path length | 4,096 bytes | request and manifest |
+| File size | 2 GiB | manifest and payload |
+| Aggregate transfer | 8 GiB | manifest total and payload |
+| Command timeout | 1 hour | request and deadline |
+| Scratch quota | request's `quota_bytes` | guest admission, not a runtime write cap |
+
+The runner requires a non-root user, a root-owned Bubblewrap with fd binds, user namespaces,
+Landlock ABI 6 or newer, and seccomp on x86-64 or little-endian ARM64. It opens guest roots without
+following symlinks or mount crossings, refuses overlapping roots and any root at or under Meka's
+private directories, and masks a private directory a granted root contains. The sandbox mounts roots
+at `/workspace`, `/workspaces/N` and `/references/N`; references are always read-only. It binds a
+read-only system runtime, masks WSL's host-backed subtrees under `/usr`, and starts the command in
+private PID and network namespaces with a clean environment and a private 256 MiB `/tmp`.
+`subshell-exec` is that namespace's PID 1: it reaps the shell and kills every other process left in
+the namespace before it exits.
+
+A scratch workspace is a directory under `/var/tmp/meka-scratch` named by the 16 hex characters
+the host generated for the handle. The runner opens the root and workspace relative to `/var/tmp`
+without following a symlink, requires both to be this user's own directory, and refuses a call
+whose quota the allocated blocks have crossed. A guest stage walks the source itself and records
+the length, modification time and SHA-256 digest of every staged file; a Windows source is walked by
+the host under the same refusals and uploaded into the workspace. `create` is set on the one
+prepare call at open; later calls require the directory to still be there, so a reaped workspace
+fails loudly instead of coming back empty. Each run reaps siblings a day past their last use, so a
+host that died without closing loses the workspace rather than leaving it forever.
+
+The boundary trusts the distro's system runtime, the runner selected by the caller, and the guest
+administrator. Confinement does not validate the contents of an admitted writable root. The guest
+PID namespace is torn down when its PID 1 exits, including children that start new process
+sessions.
+
+To exercise the guest integration in a compatible distro, set `TMPDIR` to a writable directory on
+the distro's root ext4 mount, then run the guest tests:
+
+```sh
+cargo test --locked -p meka --test cli guest_ -- --ignored
+```
+
+On Windows, set both `MEKA_WSL_RUNNER` and `MEKA_WSL_LOADER` to the Linux payloads before building,
+or neither; the build refuses a half-set pair. Set `MEKA_TEST_WSL_DISTRO` to a test distro name,
+`MEKA_TEST_WSL_TMPDIR` to a writable directory on its root ext filesystem, and
+`MEKA_TEST_WSL_RUNNER` to the Linux runner binary inside the distro. The tests create and remove
+isolated guest workspaces:
+
+```powershell
+cargo test --locked -p meka --test cli windows_wsl_ -- --ignored
+```
+
+## SSH targets
+
+`[shell.ssh]` names targets for `shell_execute`'s `ssh` route. Validation requires a `host_key` in
+OpenSSH public-key form and refuses a target without one; a `certificate` is a client credential
+for `key`, never proof of the server. `meka serve` sessions hold only the targets
+`[serve].command_targets` names. The route is `unrestricted` only because the remote host is not a
+boundary this process enforces; a session whose network setting is anything other than `host`
+refuses it too, since the client dials the target's own address.
+
+Each call writes the target's one pinned key into a fresh known-hosts file inside a private
+per-call directory, runs an absolute `ssh` binary with `-F none -i <key> -o IdentitiesOnly=yes -o
+BatchMode=yes -o StrictHostKeyChecking=yes` and that file as both known-hosts databases, and
+removes the directory after `ssh` has read it. A key or certificate that is missing or unreadable is
+refused before the client starts, because OpenSSH would otherwise fall back to the account's
+default identities. Forwarding, X11, agent use and local commands are off. The command is one
+argument, sent after `--` and `user@host`; a configured working directory becomes a quoted
+`cd -- <dir> || exit 1` before it. Both output streams are piped through the ordinary capture path,
+and status 255 is reported as a client failure that a remote command exiting 255 cannot be told
+apart from.
 
 ## Building
 

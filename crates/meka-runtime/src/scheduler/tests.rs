@@ -1542,6 +1542,7 @@ fn a_probe_whose_output_passes_the_parse_limit_has_not_succeeded() {
                 stderr: Captured::default(),
                 stopped_early: false,
             },
+            local_exit: None,
         };
         crate::scheduler::shell_probe_outcome(finished, Duration::from_secs(30))
             .expect("a run that ended in time is judged")

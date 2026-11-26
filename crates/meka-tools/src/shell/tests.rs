@@ -111,6 +111,9 @@ pub(super) fn tool_for_test(
     let backend_probe = meka_base::sandbox::BackendProbe::Ok(sandbox_capability.clone());
     ExecuteCommandTool {
         #[cfg(windows)]
+        wsl_target: None,
+        ssh_targets: std::collections::BTreeMap::new(),
+        #[cfg(windows)]
         windows_grants: std::sync::Arc::new(meka_base::sandbox::windows::WindowsGrants::default()),
         scope: meka_base::workspace::WriteScope::unconfined(),
         sandbox_capability,
@@ -425,6 +428,9 @@ async fn execute_command_timeout_kills_grandchild() {
 #[tokio::test]
 async fn a_sandboxed_command_with_no_backend_is_refused_not_run_bare() {
     let tool = ExecuteCommandTool {
+        #[cfg(windows)]
+        wsl_target: None,
+        ssh_targets: std::collections::BTreeMap::new(),
         scope: meka_base::workspace::WriteScope::unconfined(),
         sandbox_capability: meka_base::sandbox::SandboxCapability::Unavailable,
         sandbox_backend: meka_base::config::SandboxBackend::Landlock,
@@ -741,6 +747,9 @@ async fn refuses_at(level: Permission) {
     );
     let tool = ExecuteCommandTool {
         #[cfg(windows)]
+        wsl_target: None,
+        ssh_targets: std::collections::BTreeMap::new(),
+        #[cfg(windows)]
         windows_grants: std::sync::Arc::clone(meka_base::sandbox::windows::process_grants()),
         scope: meka_base::workspace::WriteScope::confined(vec![]),
         sandbox_capability: meka_base::sandbox::SandboxCapability::Unavailable,
@@ -784,6 +793,9 @@ async fn execute_command_hard_errors_when_backend_unavailable() {
         meka_base::permission::EnabledPermissions::ALL,
     );
     let tool = ExecuteCommandTool {
+        #[cfg(windows)]
+        wsl_target: None,
+        ssh_targets: std::collections::BTreeMap::new(),
         #[cfg(windows)]
         windows_grants: std::sync::Arc::new(meka_base::sandbox::windows::WindowsGrants::default()),
         scope: meka_base::workspace::WriteScope::unconfined(),
@@ -851,6 +863,9 @@ async fn execute_command_runs_without_sandbox_when_unrestricted() {
         meka_base::permission::EnabledPermissions::ALL,
     );
     let tool = ExecuteCommandTool {
+        #[cfg(windows)]
+        wsl_target: None,
+        ssh_targets: std::collections::BTreeMap::new(),
         #[cfg(windows)]
         windows_grants: std::sync::Arc::new(meka_base::sandbox::windows::WindowsGrants::default()),
         scope: meka_base::workspace::WriteScope::unconfined(),
@@ -987,6 +1002,9 @@ mod windows_sandbox {
         let sandbox_capability = meka_base::sandbox::SandboxCapability::RestrictedToken;
         let backend_probe = meka_base::sandbox::BackendProbe::Ok(sandbox_capability.clone());
         ExecuteCommandTool {
+            #[cfg(windows)]
+            wsl_target: None,
+            ssh_targets: std::collections::BTreeMap::new(),
             scope: meka_base::workspace::WriteScope::unconfined(),
             windows_grants: std::sync::Arc::new(
                 meka_base::sandbox::windows::WindowsGrants::default(),
@@ -2550,6 +2568,9 @@ mod workspace_shell_boundary {
         command: &str,
     ) -> String {
         let tool = ExecuteCommandTool {
+            #[cfg(windows)]
+            wsl_target: None,
+            ssh_targets: std::collections::BTreeMap::new(),
             scope: site.write_scope(
                 meka_base::workspace::WriteLocks::default(),
                 &meka_base::paths::Directories::new(None, None),
@@ -3225,4 +3246,61 @@ mod workspace_shell_boundary {
         }
         crossed
     }
+}
+
+/// A call that names both command routes is refused rather than silently taking one; a selector
+/// alone names a managed route, and a null selector is no selector at all.
+#[test]
+fn a_command_names_at_most_one_route() {
+    let both = serde_json::json!({"command": "echo ok", "wsl": {}, "ssh": {}});
+    assert!(ExecuteCommandTool::selected_route(&both).is_err());
+    assert!(matches!(
+        ExecuteCommandTool::selected_route(&serde_json::json!({
+            "command": "echo ok", "ssh": {"target": "build"}
+        })),
+        Ok(Some(SubshellRoute::Ssh(_)))
+    ));
+    assert!(
+        ExecuteCommandTool::selected_route(&serde_json::json!({
+            "command": "echo ok", "ssh": null, "wsl": null
+        }))
+        .expect("no refusal")
+        .is_none()
+    );
+}
+
+/// A configured command route confines itself, so the shell asks only for `read` even where no
+/// native sandbox can run.
+#[test]
+fn a_routed_shell_needs_only_read_permission() {
+    let mut tool = tool_for_test(shared_permission_for_test(), false);
+    assert_eq!(tool.required_permission(), Permission::Unrestricted);
+    tool.ssh_targets.insert(
+        "build".to_string(),
+        std::sync::Arc::new(
+            meka_base::subshell::SshTarget::new(
+                "build",
+                "host.example",
+                22,
+                "deploy",
+                "/k",
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
+                None,
+            )
+            .expect("a target"),
+        ),
+    );
+    assert_eq!(tool.required_permission(), Permission::Read);
+    let schema = tool.definition().parameters;
+    assert!(schema["properties"]["ssh"].is_object(), "{schema}");
+}
+
+/// An SSH route that runs only at `unrestricted` and host networking says so ahead of the
+/// approval prompt.
+#[tokio::test]
+async fn an_ssh_route_is_refused_below_its_authority() {
+    let tool = tool_for_test(shared_permission_for_test(), false);
+    let input = serde_json::json!({"ssh": {"target": "unknown"}});
+    let refusal = tool.refusal_at_level(Permission::Read, &input).await;
+    assert!(refusal.is_some(), "an unknown target is refused");
 }

@@ -115,6 +115,7 @@ fn export_round_trips_through_frontmatter() {
         name: "note".to_string(),
         project: String::new(),
         description: "a description: with a colon".to_string(),
+        scope: String::new(),
         priority: 2,
         load: Load::Search,
         references: vec![
@@ -188,6 +189,7 @@ fn export_omits_default_priority_and_empty_tags() {
         name: "note".to_string(),
         project: String::new(),
         description: "plain".to_string(),
+        scope: String::new(),
         priority: DEFAULT_PRIORITY,
         load: Load::default(),
         references: Vec::new(),
@@ -228,6 +230,7 @@ fn plain_memory() -> Memory {
         name: "note".to_string(),
         project: String::new(),
         description: "plain".to_string(),
+        scope: String::new(),
         priority: DEFAULT_PRIORITY,
         load: Load::default(),
         references: Vec::new(),
@@ -369,6 +372,7 @@ fn an_export_in_the_flow_sequence_form_still_imports() {
         name: "deploy-host".to_string(),
         project: "ops".to_string(),
         description: "Where deploys run: the short version".to_string(),
+        scope: String::new(),
         priority: 2,
         load: Load::Inline,
         created_at: stamp("2026-01-02T03:04:05.123456789+00:00"),
@@ -539,6 +543,7 @@ fn the_record_caption_names_a_verification_only_when_there_was_one() {
         name: "note".to_string(),
         project: String::new(),
         description: "plain".to_string(),
+        scope: String::new(),
         priority: DEFAULT_PRIORITY,
         load: Load::default(),
         references: Vec::new(),
@@ -599,6 +604,7 @@ fn an_export_file_reads_back_as_the_memory_it_was_written_from() {
         name: "deploy-host".to_string(),
         project: "ops".to_string(),
         description: "Where deploys run".to_string(),
+        scope: String::new(),
         priority: 2,
         load: Load::Inline,
         references: vec!["runbook".to_string(), "https://example.com/x".to_string()],
@@ -619,6 +625,7 @@ fn an_export_file_reads_back_as_the_memory_it_was_written_from() {
         name: "deploy-host".to_string(),
         project: "ops".to_string(),
         description: "Where deploys run".to_string(),
+        scope: String::new(),
         priority: 2,
         load: Load::Inline,
         created_at: memory.created_at,
@@ -670,4 +677,126 @@ fn an_export_file_reads_back_as_the_memory_it_was_written_from() {
     assert!(split_memory_file("no frontmatter at all").is_err());
     assert_eq!(parse_export_manifest("format_version = 1\n"), Ok(1));
     assert!(parse_export_manifest("format_version = 1\nextra = true\n").is_err());
+}
+
+/// The scope vocabulary: portable is stored empty, so a store holds one spelling of every
+/// fact and a portable export keeps its short header; the three target forms are kept as
+/// written; and anything else is refused with the spellings that would have been accepted.
+#[test]
+fn a_scope_is_validated_and_portable_is_stored_as_empty() {
+    for (raw, kept) in [
+        ("", ""),
+        ("  ", ""),
+        ("portable", ""),
+        (" portable ", ""),
+        ("windows", "windows"),
+        ("wsl:voidlinux-glibc", "wsl:voidlinux-glibc"),
+        ("ssh:build-host", "ssh:build-host"),
+        ("wsl:a.b_c-1", "wsl:a.b_c-1"),
+        // A target name is the configuration's, not an identifier subset of it: a distro may
+        // be registered as `Ubuntu 22.04`, and its notes must be spellable.
+        ("wsl:Ubuntu 22.04", "wsl:Ubuntu 22.04"),
+        ("wsl:Ubuntu  22.04", "wsl:Ubuntu  22.04"),
+    ] {
+        assert_eq!(normalize_scope(raw), Ok(kept.to_string()), "{raw:?}");
+    }
+    assert!(normalize_scope(&format!("wsl:{}", "d".repeat(MAX_SCOPE_NAME_CHARS))).is_ok());
+    for bad in [
+        "wsl:",
+        "ssh:",
+        &format!("wsl:{}", "d".repeat(MAX_SCOPE_NAME_CHARS + 1)),
+        "ssh:host/name",
+        "wsl:has\\slash",
+        "wsl:has\"quote",
+        "wsl:-leading",
+        "wsl: leading",
+        "wsl:na\u{7f}me",
+        "Windows",
+        "portable-windows",
+        "linux",
+        "windows:",
+    ] {
+        assert!(normalize_scope(bad).is_err(), "{bad:?} must be refused");
+    }
+    // The refusal is text the model reads, so it names what would have been accepted.
+    let refusal = normalize_scope("linux").expect_err("unknown");
+    assert!(refusal.contains("unknown scope 'linux'"), "{refusal}");
+    assert!(
+        refusal.contains("'portable'") && refusal.contains("'wsl:<distro>'"),
+        "{refusal}"
+    );
+    let refusal = normalize_scope("wsl:has\\slash").expect_err("a bad name");
+    assert!(
+        refusal.contains("quotes, slashes") && refusal.contains("1 to"),
+        "{refusal}"
+    );
+
+    let active = ["windows".to_string(), "ssh:build".to_string()];
+    assert!(scope_applies("", &active));
+    assert!(scope_applies("windows", &active));
+    assert!(scope_applies("ssh:build", &active));
+    assert!(!scope_applies("wsl:voidlinux-glibc", &active));
+    assert!(!scope_applies("ssh:prod", &active));
+    assert!(!scope_applies("ssh:prod", &[]));
+}
+
+/// Applicability is the raw stored key against the raw route keys: a valid target name with
+/// repeated internal spaces matches exactly, and a stored spelling the write doors would
+/// rewrite or refuse never becomes applicable by being normalized into one that is.
+#[test]
+fn a_scope_applies_only_by_exact_raw_key() {
+    let active = ["wsl:Ubuntu  22.04".to_string(), "ssh:build".to_string()];
+    assert!(scope_applies("wsl:Ubuntu  22.04", &active));
+    assert!(
+        !scope_applies("wsl:Ubuntu 22.04", &active),
+        "the collapsed spelling names a different key"
+    );
+    assert!(!scope_applies("ssh:build ", &active), "an untrimmed key");
+    assert!(!scope_applies(" ssh:build", &active), "an untrimmed key");
+    assert!(!scope_applies("ssh:build\n", &active), "an untrimmed key");
+    assert!(
+        !scope_applies("ssh:BUILD", &active),
+        "keys compare case-sensitively"
+    );
+    assert!(!scope_applies("portable", &active));
+    assert!(!scope_applies("portable", &[]));
+    assert!(!scope_applies("ssh:build\n", &[]));
+}
+
+/// An export carries a target scope and the import reads it back; a portable memory writes no
+/// such key, so the common header did not grow a field; and a scope no session can match is
+/// refused by the import at the same door the write tool refuses it at.
+#[test]
+fn an_export_carries_a_scope_and_the_import_reads_it_back() {
+    let scoped = Memory {
+        scope: "ssh:build-host".to_string(),
+        ..plain_memory()
+    };
+    let file = export_memory(&scoped);
+    let (frontmatter, _) = crate::entry::split_frontmatter(&file).expect("frontmatter");
+    let parsed: yaml_serde::Value = yaml_serde::from_str(frontmatter).expect("yaml");
+    assert_eq!(parsed["scope"].as_str(), Some("ssh:build-host"), "{file}");
+    assert_eq!(reimported(&scoped).scope, "ssh:build-host");
+
+    let portable = plain_memory();
+    let file = export_memory(&portable);
+    assert!(!file.contains("scope:"), "{file}");
+    assert_eq!(reimported(&portable).scope, "");
+
+    // A hand-written file may spell the default out; the import normalizes it away.
+    let spelled = "---\ndescription: plain\nscope: portable\n---\n\n\n";
+    let (frontmatter, body) = split_memory_file(spelled).expect("framed");
+    let frontmatter: yaml_serde::Value = yaml_serde::from_str(frontmatter).expect("yaml");
+    assert_eq!(
+        memory_from_export("note", frontmatter, body)
+            .expect("imports")
+            .scope,
+        ""
+    );
+
+    let refused = "---\ndescription: plain\nscope: linux\n---\n\n\n";
+    let (frontmatter, body) = split_memory_file(refused).expect("framed");
+    let frontmatter: yaml_serde::Value = yaml_serde::from_str(frontmatter).expect("yaml");
+    let refusal = memory_from_export("note", frontmatter, body).expect_err("unknown scope");
+    assert!(refusal.contains("unknown scope 'linux'"), "{refusal}");
 }

@@ -62,10 +62,20 @@ pub(super) fn listing_fallback_cwd() -> PathBuf {
     // relative-path resolution if the client picked one of these to load. That is better than
     // refusing to surface them. One whose path is not valid Unicode cannot be sent, and falls back
     // as one that cannot be read does.
-    std::env::current_dir()
+    meka_base::workspace::process_directory()
         .ok()
         .filter(|directory| meka_base::workspace::is_unicode(directory))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// A recorded WSL spelling is history in one canonical form, never a grant; `session/list`
+/// reports that spelling. An invalid WSL-looking path is left as recorded, with execution refused
+/// at activation.
+fn listed_cwd(cwd: PathBuf) -> PathBuf {
+    match meka_base::paths::WslDirectory::from_run_directory(&cwd) {
+        Ok(Some(directory)) => meka_base::workspace::wsl_spelling(&directory),
+        Ok(None) | Err(_) => cwd,
+    }
 }
 
 /// One row of `session/list`, in `fallback_cwd` when the row records no directory.
@@ -73,7 +83,10 @@ pub(super) fn session_info(
     summary: meka_runtime::catalog::SessionSummary,
     fallback_cwd: &std::path::Path,
 ) -> SessionInfo {
-    let cwd = summary.cwd.unwrap_or_else(|| fallback_cwd.to_path_buf());
+    let cwd = summary
+        .cwd
+        .map(listed_cwd)
+        .unwrap_or_else(|| fallback_cwd.to_path_buf());
     let mut info = SessionInfo::new(summary.id.to_string(), cwd).updated_at(summary.updated_at);
     if !summary.additional_roots.is_empty() {
         info = info.additional_directories(summary.additional_roots);

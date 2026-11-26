@@ -16,7 +16,7 @@ use std::{
 };
 
 use meka_base::{
-    config::{AccountConfig, McpServerConfig, ProfileConfig},
+    config::{AccountConfig, McpServerConfig, Network, ProfileConfig},
     error::MekaError,
     memory::Memory,
     permission::Permission,
@@ -782,6 +782,54 @@ impl MemoryDetail {
     }
 }
 
+/// One command route `shell_execute` offers, as the configuration states it: the selector a call
+/// names and the alias it is configured under, with what a call through it requires. No
+/// credentials, no addresses, and nothing inferred about whether the target answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "serve", derive(utoipa::ToSchema))]
+pub struct CommandRouteView {
+    /// The selector a call names on `shell_execute`: `wsl`, or `ssh` with its `target` value.
+    pub route: String,
+    /// The configured alias: the managed WSL distribution, or the SSH target's name from
+    /// `[shell.ssh]`.
+    pub alias: String,
+    /// The least permission a call through this route takes: `read` for a self-confining route,
+    /// `unrestricted` for the SSH transport.
+    #[cfg_attr(feature = "serve", schema(value_type = String))]
+    pub required_permission: Permission,
+    /// The network setting a call through this route requires; omitted where any setting serves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "serve", schema(value_type = String))]
+    pub required_network: Option<Network>,
+}
+
+impl CommandRouteView {
+    /// The view of one route, as `ToolRegistry::command_routes` reports it.
+    pub fn new(
+        route: &str,
+        alias: String,
+        required_permission: Permission,
+        required_network: Option<Network>,
+    ) -> Self {
+        Self {
+            route: route.to_string(),
+            alias,
+            required_permission,
+            required_network,
+        }
+    }
+
+    /// The view of one registry route.
+    pub fn from_route(route: &meka_tools::CommandRoute) -> Self {
+        Self::new(
+            route.route,
+            route.alias.clone(),
+            route.required_permission,
+            route.required_network,
+        )
+    }
+}
+
 /// One entry of a tool catalog: what `GET /v1/sessions/{id}/tools` answers with, and the core of
 /// what `meka tool list` prints.
 #[derive(Debug, Clone, Serialize)]
@@ -795,6 +843,10 @@ pub struct ToolView {
     /// Whether the tool is deferred: present in the catalog by name but with its schema withheld
     /// until the model calls `tool_load`.
     pub deferred: bool,
+    /// The command routes this tool offers, when it has any. Omitted on every other tool and on a
+    /// `shell_execute` with no configured route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routes: Option<Vec<CommandRouteView>>,
 }
 
 impl ToolView {
@@ -810,7 +862,14 @@ impl ToolView {
             description,
             required_permission,
             deferred,
+            routes: None,
         }
+    }
+
+    /// This entry's command routes, for the one tool that has any.
+    pub fn with_routes(mut self, routes: Vec<CommandRouteView>) -> Self {
+        self.routes = Some(routes);
+        self
     }
 }
 

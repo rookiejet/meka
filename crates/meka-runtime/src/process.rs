@@ -46,9 +46,10 @@ use super::{
     arrivals::{SessionArrivals, read_for_turns_in_flight},
     assembly::{
         Assembly, HostServing, RetentionWindows, SessionSpec, SharedDeps, build_session_agent,
-        claim_session, migration_context, prepare_mcp_client, refuse_a_spawned_session,
-        resolve_profile_switch, resume_working_directory, shutdown_mcp_manager,
-        spawn_expiry_sweeper, spawned_refusal, store_path, sweep_expired,
+        canonical_recorded_working_directory, claim_session, migration_context, prepare_mcp_client,
+        prepare_working_directory, refuse_a_spawned_session, resolve_profile_switch,
+        resume_working_directory, shutdown_mcp_manager, spawn_expiry_sweeper, spawned_refusal,
+        store_path, sweep_expired,
     },
     catalog::profile_fit,
     event::{HighWaterMark, ProfileFit, SessionRecord, SessionSettings},
@@ -1505,8 +1506,13 @@ impl Runtime {
             entering,
         );
         tee.opened();
+        let core = opening
+            .assembly
+            .materials(Arc::new(meka_base::stats::SessionStats::default()))
+            .core;
         SessionParts {
             agent,
+            core,
             store: opening.assembly.store.clone(),
             conversation,
             settings,
@@ -2053,7 +2059,7 @@ impl Opening {
         // Its roots are taken as a new session's are.
         let workspace = match &options.workspace {
             Some(workspace) => Some(Workspace {
-                directory: meka_base::workspace::accept_cwd(&workspace.directory)?,
+                directory: prepare_working_directory(config.as_ref(), &workspace.directory).await?,
                 roots: workspace.roots.clone(),
             }),
             None => None,
@@ -2208,7 +2214,7 @@ impl Opening {
         let store = &self.assembly.store;
         let config = &self.assembly.config;
         refuse_a_disabled_level(config, new.level)?;
-        let directory = meka_base::workspace::accept_cwd(&new.directory)?;
+        let directory = prepare_working_directory(config.as_ref(), &new.directory).await?;
         let profiles = self.profiles_for(None);
         // The catalog's default as the process serves it now, which follows an edit of the
         // installation, not the configuration it started on.
@@ -2410,8 +2416,13 @@ impl Opening {
         } = engine;
         let slots: Arc<dyn TurnSlots> = self.slots;
         let tee = Tee::new(&self.stream, Sharing::Root, Arc::clone(&slots), entering);
+        let core = self
+            .assembly
+            .materials(Arc::new(meka_base::stats::SessionStats::default()))
+            .core;
         SessionParts {
             agent,
+            core,
             store: self.assembly.store.clone(),
             conversation,
             settings,
@@ -2543,8 +2554,10 @@ fn reached(asked: &[PathBuf], run: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// The directory a session opens in: the one its row records, or `fallback` when the row records
-/// none or one that is gone; with no fallback, the recorded one as it is, whether or not it is
-/// still there, and for a row that records none the process's `default`, or a refusal without one.
+/// none or a native directory that is gone; with no fallback, the recorded one as it is, whether
+/// or not it is still there, and for a row that records none the process's `default`, or a refusal
+/// without one. A recorded WSL spelling is canonical history, never a grant: activation re-admits
+/// it against the effective configuration and withholds the managed routes when it is refused.
 fn opening_directory(
     id: Uuid,
     recorded: Option<PathBuf>,
@@ -2553,7 +2566,7 @@ fn opening_directory(
 ) -> Result<PathBuf> {
     match (recorded, fallback, default) {
         (recorded, Some(fallback), _) => Ok(resume_working_directory(recorded, fallback, Some(id))),
-        (Some(recorded), None, _) => Ok(recorded),
+        (Some(recorded), None, _) => Ok(canonical_recorded_working_directory(recorded, Some(id))),
         (None, None, Some(default)) => Ok(default.to_path_buf()),
         (None, None, None) => Err(MekaError::Usage(format!(
             "session {id} records no working directory"

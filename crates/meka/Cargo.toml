@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 description = "A general-purpose AI agent harness"
 repository.workspace = true
+# The `[[bin]]` below makes the loader a second binary, so `cargo run` must be told which it means.
+default-run = "meka"
+
+[[bin]]
+name = "meka-wsl-loader"
+path = "src/bin/meka-wsl-loader.rs"
 
 [features]
 default = ["serve"]
@@ -34,6 +40,7 @@ meka-tui = { path = "../meka-tui" }
 rmcp = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true }

@@ -33,8 +33,9 @@ use std::{
 /// tree: inside one crate an edge must point from a lower number to a strictly greater one. Between
 /// two crates the numbers decide nothing, since the compiler does.
 const RANKS: &[(&str, u32)] = &[
-    // The binary.
+    // The binary. The WSL deployment loader is a second binary of its own, beside the main one.
     ("main", 0),
+    ("bin", 0),
     // The one-shot and the clap handlers, side by side, as every host is beside `cli`: a slash
     // command and its subcommand each run their own handler and draw with the same functions of
     // `render`, so neither names the other.
@@ -91,11 +92,13 @@ const RANKS: &[(&str, u32)] = &[
     ("conversation", 16),
     ("config", 16),
     ("memory", 16),
+    // The wire the Windows host and the Linux guest speak, below config and above the leaves.
+    ("subshell", 17),
     // What a reply spent, which the conversation records beside each reply.
     ("stats", 17),
     ("entry", 17),
-    ("permission", 17),
     ("checklist", 17),
+    ("permission", 18),
     // The redaction a stat counts.
     ("image", 18),
     // Leaves. `process` is the one door for every process Meka starts, below `sandbox`, which
@@ -831,6 +834,14 @@ const TEMP_DIRECTORY_USERS: &[(&str, &str)] = &[
         "crates/meka-store/src/store.rs",
         "an in-memory store, which only tests open, needs a lock directory somewhere",
     ),
+    (
+        "crates/meka-base/src/subshell.rs",
+        "the one-call SSH known-hosts file is born in a directory of its own and removed with the call",
+    ),
+    (
+        "crates/meka-tools/src/shell/ssh.rs",
+        "the pinned OpenSSH client runs with no ambient HOME, so its Unix placeholder is the temp directory",
+    ),
 ];
 
 /// Below `unrestricted`, the Meka process writes to its store and nothing else. Production code
@@ -1004,6 +1015,10 @@ const WALL_CLOCK_READERS: &[(&str, &str)] = &[
     (
         "crates/meka-base/src/memory.rs",
         "record: the `created` an imported memory lacks",
+    ),
+    (
+        "crates/meka-base/src/sandbox/wsl_guest.rs",
+        "record: a transferred file's mtime and a scratch workspace's lease",
     ),
     (
         "crates/meka-agent/src/prompt.rs",
@@ -1318,6 +1333,10 @@ const PROCESS_STARTERS: &[(&str, &str)] = &[
          `process::spawn_tree` on Windows",
     ),
     (
+        "crates/meka-tools/src/shell/ssh.rs",
+        "a named SSH command target's OpenSSH client, through `process::spawn_tree`",
+    ),
+    (
         "crates/meka-tui/src/screen.rs",
         "the screen's `!command`, through `process::spawn_tree`; the browser it opens for a URL a \
          server asks for (`open::that_detached`) is the user's own and stays outside, since a job \
@@ -1340,6 +1359,14 @@ const PROCESS_STARTERS: &[(&str, &str)] = &[
         "crates/meka-base/src/sandbox/windows.rs",
         "a confined Windows command, created suspended and assigned to the job \
          `process::open_job` makes before it runs",
+    ),
+    (
+        "crates/meka-base/src/sandbox/wsl_guest.rs",
+        "the WSL guest runner's Bubblewrap command, through `process::spawn_tree_with_pre_exec`",
+    ),
+    (
+        "crates/meka-base/src/sandbox/wsl_host.rs",
+        "the managed WSL launcher, through `process::spawn_tree_required`; its stdin leases the guest run",
     ),
     (
         "crates/meka-base/src/sandbox/landlock.rs",

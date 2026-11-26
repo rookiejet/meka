@@ -47,6 +47,10 @@ mod landlock;
 pub mod seatbelt;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(target_os = "linux")]
+pub mod wsl_guest;
+#[cfg(windows)]
+pub mod wsl_host;
 
 #[cfg(target_os = "linux")]
 use self::bubblewrap::*;

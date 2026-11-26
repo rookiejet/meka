@@ -104,6 +104,7 @@ impl Run {
         let task_id = task.id;
         let session_id = task.session_id;
         let tool_name = task.tool;
+        let teardown_observation = context.teardown.clone();
         let run = meka_base::ports::scope_call_cancellation(
             context.cancellation.clone(),
             work.run(context),
@@ -123,6 +124,21 @@ impl Run {
         };
 
         let status = status(output.is_error).await;
+        // A cancellation asks for an end; only the run can say whether the work it owned ended.
+        // The observation is shared through the context, so the outcome is worded from what
+        // happened rather than from the request.
+        let teardown = match status {
+            TaskStatus::Canceled | TaskStatus::Interrupted => meka_store::background::Teardown {
+                started: true,
+                confirmed: teardown_observation
+                    .as_ref()
+                    .and_then(|observation| observation.confirmed())
+                    .unwrap_or(false),
+                route: meka_store::background::RouteEvidence::Unrecorded,
+                reason: Some(meka_store::background::StopReason::matching(status)),
+            },
+            _ => meka_store::background::Teardown::RECORDED,
+        };
         let outcome = background_outcome(
             &store,
             session_id,
@@ -133,7 +149,7 @@ impl Run {
             &inherited_names,
         )
         .await;
-        record_background_outcome(&store, &task_id, status, outcome).await;
+        record_background_outcome(&store, &task_id, status, outcome, teardown).await;
     }
 }
 

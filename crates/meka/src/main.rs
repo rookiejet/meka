@@ -54,6 +54,36 @@ fn main() -> anyhow::Result<()> {
         eprintln!("meka confine: failed to run the command inside the sandbox: {error}");
         std::process::exit(126);
     }
+    // The guest protocol opens no session or store. The inner verb must stay single-threaded
+    // until it applies Landlock, just like `confine`.
+    #[cfg(target_os = "linux")]
+    match &cli.command {
+        Some(cli::Command::SubshellRunner) => {
+            std::process::exit(meka_base::sandbox::wsl_guest::run());
+        }
+        Some(cli::Command::SubshellExec {
+            ready_descriptor,
+            start_descriptor,
+            writable,
+            read_only,
+            pin,
+            mask,
+            script,
+        }) => {
+            let error = meka_base::sandbox::wsl_guest::run_command(
+                *ready_descriptor,
+                *start_descriptor,
+                writable,
+                read_only,
+                pin,
+                mask,
+                script,
+            );
+            eprintln!("meka subshell-command: {error:#}");
+            std::process::exit(126);
+        }
+        _ => {}
+    }
     // Before anything else reads the prompt: `-p -` is stdin's, and every later consumer
     // (`overrides()`, the skill prompt, the oneshot check) wants the words rather than the dash.
     cli.read_prompt_from_stdin_if_asked()?;
@@ -394,8 +424,10 @@ fn run_on_runtime(
                     .await
                 }
                 #[cfg(target_os = "linux")]
-                cli::Command::Confine { .. } => {
-                    anyhow::bail!("`confine` is handled before startup")
+                cli::Command::Confine { .. }
+                | cli::Command::SubshellRunner
+                | cli::Command::SubshellExec { .. } => {
+                    anyhow::bail!("the sandbox command is handled before startup")
                 }
                 #[allow(
                     clippy::unreachable,

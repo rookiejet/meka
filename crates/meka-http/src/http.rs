@@ -480,7 +480,7 @@ pub(crate) async fn wait_for_stdin_to_close() {
 /// `[serve]` as this run serves it, `--bind` over the file's address, with what the operator is
 /// warned of in it at startup; or why it cannot be started on.
 pub(crate) fn served_section(config: &mut ResolvedConfig) -> anyhow::Result<ResolvedServeConfig> {
-    let mut serve = resolve_serve(config.serve.take()).map_err(|error| anyhow::anyhow!(error))?;
+    let mut serve = resolve_serve(config.serve.clone()).map_err(|error| anyhow::anyhow!(error))?;
     if let Some(bind_override) = config.request.serve_bind_override.take() {
         serve.bind = bind_override;
     }

@@ -3,7 +3,8 @@
 //!
 //! Memories are rows in the `memories` table of the store (`MEKA_DATA_DIR`), one per note,
 //! carrying a required one-line `description` and an optional body, priority, tag set, load
-//! policy, references, source, verification stamp and expiry. A memory is in one of two tiers:
+//! policy, references, source, target scope, verification stamp and expiry. A memory is in one of
+//! two tiers:
 //! the global tier, which every session sees, or a project's, which the sessions on that project
 //! see beside the global ones. Neither tier is bound to a session or a directory: a project is a
 //! row the operator adds with `meka project add` and a session opens by name, and the motivating
@@ -48,6 +49,11 @@ pub struct Memory {
     /// The project whose tier the memory is in; empty for the global tier.
     pub project: String,
     pub description: String,
+    /// Where the fact applies, separate from where it was observed: a Windows host, a particular
+    /// WSL distro, a configured SSH target, or `portable` across targets. Empty means portable.
+    /// Target-specific notes are searchable by target and do not automatically become inline
+    /// instructions in unrelated sessions.
+    pub scope: String,
     /// How important the note is: where it sorts in the index and how heavily search weighs it.
     /// Not whether it is in context; that is [`Self::load`].
     pub priority: u8,
@@ -381,6 +387,90 @@ pub fn normalize_source(source: &str) -> Result<String, String> {
     Ok(source)
 }
 
+/// The one scope that holds on every target. Stored as the empty string, which is also what an
+/// absent `scope` in an export means and what every memory written before the field reads as.
+pub const SCOPE_PORTABLE: &str = "portable";
+
+/// The scope of a fact that holds on the Windows host.
+pub const SCOPE_WINDOWS: &str = "windows";
+
+/// Longest the name after a `wsl:` or `ssh:` prefix may be, sized for a distribution name or an
+/// entry of `[shell.ssh]`. Past this it is a sentence, not a key.
+pub const MAX_SCOPE_NAME_CHARS: usize = 64;
+
+/// Validate a scope on its way to the store, normalizing the one spelling that is a synonym.
+///
+/// The vocabulary is closed and small: `""` (portable, the fact holds on every target),
+/// `portable`, which normalizes to `""` so a store holds one spelling of every fact, `windows`
+/// for the host, `wsl:<distro>` for one WSL distribution and `ssh:<target>` for one entry of
+/// `[shell.ssh]`. A name is 1 to [`MAX_SCOPE_NAME_CHARS`] characters, trimmed, without control
+/// characters, quotes, slashes or backslashes, and not starting with `-`: the same shape a target
+/// name may take, so every configured target can be spelled rather than only the ones that happen
+/// to look like identifiers. A WSL distribution named `Ubuntu 22.04` is a target like any other.
+///
+/// A scope is compared byte for byte against the target keys a session reports (see
+/// [`scope_applies`]), so a scope naming a target no session can be on would be a note listed but
+/// never inlined: a silent outcome. Refusing it here is what turns that into a message.
+pub fn normalize_scope(raw: &str) -> Result<String, String> {
+    let scope = raw.trim();
+    if scope.is_empty() || scope == SCOPE_PORTABLE {
+        return Ok(String::new());
+    }
+    if scope == SCOPE_WINDOWS {
+        return Ok(scope.to_string());
+    }
+    let name = if let Some(name) = scope.strip_prefix("wsl:") {
+        name
+    } else if let Some(name) = scope.strip_prefix("ssh:") {
+        name
+    } else {
+        return Err(format!(
+            "unknown scope '{}'; use 'portable' (or \"\"), 'windows', 'wsl:<distro>' or \
+             'ssh:<target>'",
+            crate::text::sanitize_text(scope)
+        ));
+    };
+    if name.is_empty()
+        || name != name.trim()
+        || name.starts_with('-')
+        || name.chars().count() > MAX_SCOPE_NAME_CHARS
+        || name
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '"' | '/' | '\\'))
+    {
+        return Err(format!(
+            "scope '{}' needs a name after its prefix of 1 to {MAX_SCOPE_NAME_CHARS} characters, \
+             trimmed, without control characters, quotes, slashes or backslashes, and not starting \
+             with '-'",
+            crate::text::sanitize_text(scope)
+        ));
+    }
+    Ok(scope.to_string())
+}
+
+/// Whether a memory with this scope applies to a session holding `active` target keys.
+///
+/// The empty scope is portable and applies everywhere; a target-specific one applies only where
+/// the session is actually on that target. Deliberately a question about the *session's* targets
+/// rather than about where the fact was observed: a note can be written on Windows about an SSH
+/// host, and it belongs to the host.
+///
+/// The comparison is the raw stored key against the raw route keys a session reports, byte for
+/// byte. A stored spelling [`normalize_scope`] would rewrite or refuse is never applicable:
+/// normalizing it here would turn a key no route can hold into one that does, and an invalid
+/// scope must not become a target or portable by being read.
+pub fn scope_applies(scope: &str, active: &[String]) -> bool {
+    if scope.is_empty() {
+        return true;
+    }
+    // A noncanonical stored spelling (an untrimmed key, the synonym `portable`, anything the
+    // write doors refuse) is left unapplied rather than normalized into one that does.
+    if normalize_scope(scope).ok().as_deref() != Some(scope) {
+        return false;
+    }
+    active.iter().any(|key| key == scope)
+}
+
 /// Parse the instant a memory stops applying: an RFC 3339 timestamp, or a `YYYY-MM-DD` date
 /// meaning the whole of that day in local time.
 ///
@@ -624,6 +714,9 @@ pub(crate) struct MemoryFrontmatter {
     /// The project the memory belongs to, emitted only for a project memory, so a file without the
     /// key is a global memory.
     pub(crate) project: Option<String>,
+    /// Where the fact applies, emitted only when set: a Windows host, a particular WSL distro,
+    /// a configured SSH target. `portable` is the default and is not emitted.
+    pub(crate) scope: Option<String>,
     pub(crate) priority: u8,
     pub(crate) load: Load,
     /// The `created:` value as it will appear in the file, RFC 3339.
@@ -673,6 +766,9 @@ pub(crate) fn render_memory(frontmatter: &MemoryFrontmatter, body: &str) -> Stri
     );
     if let Some(project) = &frontmatter.project {
         front.insert("project".into(), project.as_str().into());
+    }
+    if let Some(scope) = &frontmatter.scope {
+        front.insert("scope".into(), scope.as_str().into());
     }
     if frontmatter.priority != DEFAULT_PRIORITY {
         front.insert("priority".into(), u64::from(frontmatter.priority).into());
@@ -767,6 +863,7 @@ pub fn export_memory(memory: &Memory) -> String {
         &MemoryFrontmatter {
             description: memory.description.clone(),
             project: (!memory.project.is_empty()).then(|| memory.project.clone()),
+            scope: (!memory.scope.is_empty()).then(|| memory.scope.clone()),
             priority: memory.priority,
             load: memory.load,
             created: Some(render_stamp(memory.created_at)),
@@ -817,6 +914,10 @@ pub struct ImportedMemory {
     /// Empty for the global tier.
     pub project: String,
     pub description: String,
+    /// Where the fact applies, normalized as [`normalize_scope`] normalizes it: empty for
+    /// portable, `windows`, `wsl:<distro>` or `ssh:<target>`. Restored as the file states it, so
+    /// an import keeps the target a note belongs to.
+    pub scope: String,
     pub priority: u8,
     pub load: Load,
     pub created_at: SystemTime,
@@ -857,6 +958,7 @@ pub fn memory_from_export(
     struct Frontmatter {
         description: String,
         project: Option<String>,
+        scope: Option<String>,
         priority: Option<u8>,
         load: Option<Load>,
         created: Option<String>,
@@ -881,6 +983,13 @@ pub fn memory_from_export(
         }
         None => String::new(),
     };
+    // Normalized at the door the write tool normalizes at, so `portable` and `""` are one stored
+    // spelling and a scope naming no target a session can be on is refused by name rather than
+    // stored as a note that is never inlined.
+    let scope = match header.scope {
+        Some(scope) => normalize_scope(&scope)?,
+        None => String::new(),
+    };
     let stamp = |field: &str, raw: Option<String>| -> Result<Option<SystemTime>, String> {
         raw.map(|raw| parse_rfc3339(&raw).map_err(|reason| format!("{field} {reason}")))
             .transpose()
@@ -892,6 +1001,7 @@ pub fn memory_from_export(
         name: name.to_string(),
         project,
         description,
+        scope,
         priority: parse_priority(header.priority.map(i64::from), name),
         load: header.load.unwrap_or_default(),
         created_at,

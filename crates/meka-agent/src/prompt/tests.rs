@@ -45,6 +45,7 @@ fn sample_memory(name: &str, priority: u8, description: &str, age_days: u64) -> 
         name: name.to_string(),
         project: String::new(),
         description: description.to_string(),
+        scope: String::new(),
         priority,
         load: meka_base::memory::Load::Index,
         references: Vec::new(),
@@ -2702,6 +2703,29 @@ fn world_state_diff_never_advances_silently() {
             )
             .with_project(Some("webdev".to_string())),
         ),
+        ("memory tool, a scoped memory in reach", {
+            let mut memory = standing_memory("build-host", "How deploys work", "Use make.");
+            memory.scope = "ssh:build".to_string();
+            memory.created_at =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            snapshot_with_scopes(std::slice::from_ref(&memory), None, vec![
+                "ssh:build".to_string(),
+            ])
+        }),
+        ("memory tool, the same scoped memory out of reach", {
+            let mut memory = standing_memory("build-host", "How deploys work", "Use make.");
+            memory.scope = "ssh:build".to_string();
+            memory.created_at =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            snapshot_with_scopes(std::slice::from_ref(&memory), None, Vec::new())
+        }),
+        ("memory tool, a memory scoped elsewhere", {
+            let mut memory = sample_memory("other-host", 3, "a remote fact", 1);
+            memory.scope = "ssh:other".to_string();
+            memory.created_at =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            snapshot_with_scopes(std::slice::from_ref(&memory), None, Vec::new())
+        }),
         (
             "memory tool, a standing directive",
             WorldSnapshot::new(
@@ -4217,6 +4241,65 @@ fn snapshot_of(memories: &[Memory], project: Option<&str>) -> WorldSnapshot {
         chrono::Utc::now(),
     )
     .with_project(project.map(str::to_string))
+}
+
+fn snapshot_with_scopes(
+    memories: &[Memory],
+    project: Option<&str>,
+    active_scopes: Vec<String>,
+) -> WorldSnapshot {
+    WorldSnapshot::new(
+        &catalog_of(&[MEMORY_INDEX_TOOL, MEMORY_WRITE_TOOL, MEMORY_SEARCH_TOOL]),
+        &no_skills(),
+        memories,
+        &[],
+        &[],
+        chrono::Utc::now(),
+    )
+    .with_active_scopes(active_scopes)
+    .with_project(project.map(str::to_string))
+}
+
+/// A target-scoped standing rule is in force only where the session holds that route: elsewhere it
+/// stays in the index by description, and a route leaving or returning is announced in words that
+/// supersede or restate the body.
+#[test]
+fn a_target_scoped_memory_is_inlined_only_where_it_applies() {
+    let mut memory = standing_memory(
+        "build-host",
+        "How deploys work",
+        "Deploys run on the build host.",
+    );
+    memory.scope = "ssh:build".to_string();
+    let active = snapshot_with_scopes(std::slice::from_ref(&memory), None, vec![
+        "ssh:build".to_string(),
+    ]);
+    let inactive = snapshot_with_scopes(std::slice::from_ref(&memory), None, Vec::new());
+
+    let active_full = render_world_state(&active, None);
+    assert!(
+        active_full.contains("Deploys run on the build host."),
+        "{active_full}"
+    );
+    assert!(active_full.contains("scope ssh:build"), "{active_full}");
+
+    let inactive_full = render_world_state(&inactive, None);
+    assert!(
+        !inactive_full.contains("Deploys run on the build host."),
+        "{inactive_full}"
+    );
+    assert!(inactive_full.contains("not active here"), "{inactive_full}");
+
+    let lost = render_world_state(&inactive, Some(&active));
+    assert!(lost.contains("no longer in force here"), "{lost}");
+    assert!(lost.contains("copy above is superseded"), "{lost}");
+
+    let regained = render_world_state(&active, Some(&inactive));
+    assert!(regained.contains("in force here again"), "{regained}");
+    assert!(
+        regained.contains("Deploys run on the build host."),
+        "{regained}"
+    );
 }
 
 /// A session on a project reads its memories grouped by tier, the global tier first, under a

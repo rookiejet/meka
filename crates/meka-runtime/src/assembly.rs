@@ -2,7 +2,7 @@
 //! sessions share, a session's agent, retiring what the last holder of a session left, the
 //! retention sweeps, the store's path and the facts its migration needs, and the MCP client.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use meka_agent::Agent;
 use meka_base::{
@@ -496,6 +496,10 @@ pub(crate) async fn build_session_agent(
     if let Some(name) = &project {
         shared.store.require_project(name).await?;
     }
+    let admitted = re_admit_stored_wsl_directory(shared.config.as_ref(), &cwd.get()).await;
+    if let Some(spelling) = &admitted {
+        cwd.set(spelling.clone());
+    }
     let agent_options = session_agent_options(shared, &cwd.get(), &resolved);
     let mut cells = SessionCells::new(
         shared_permission,
@@ -518,6 +522,17 @@ pub(crate) async fn build_session_agent(
     cells.read_boundary = shared.read_boundary.clone();
     cells.read_only_roots = read_only_roots;
     cells.network = shared.config.network;
+    cells.ssh_targets = shared
+        .config
+        .session_ssh()?
+        .into_iter()
+        .map(|(name, target)| (name, std::sync::Arc::new(target)))
+        .collect();
+    #[cfg(windows)]
+    cells.set_managed_wsl(match admitted.as_deref() {
+        Some(path) => shared.config.managed_wsl(Some(path))?.map(Arc::new),
+        None => None,
+    });
     if let Some(id) = session_id {
         cells.seed_context_tokens(&shared.store, id).await;
     }
@@ -596,18 +611,22 @@ pub(crate) async fn shutdown_mcp_manager(manager: Arc<meka_mcp::McpClientManager
 /// home directory becomes writable, with a schedule able to fire before the user can react.
 /// `meka serve` reads the column the same way (`crate::process`).
 ///
-/// The launch directory is the fallback for two cases, both of which have to keep the run going:
-/// a row that carries no directory (`meka session import` records none where the archive's is not
-/// a directory here, and an archive may omit it) and one naming a directory that has since been
-/// removed.
+/// The launch directory is the fallback for a row that carries no directory, or one naming a
+/// native directory that has since been removed. A recorded WSL directory never falls back: it is
+/// history, not a grant, and a spelling the effective configuration no longer admits keeps its
+/// place in the row with execution refused at use.
 pub(crate) fn resume_working_directory(
     recorded: Option<std::path::PathBuf>,
     launch_cwd: &std::path::Path,
     session_id: Option<uuid::Uuid>,
 ) -> std::path::PathBuf {
-    let Some(recorded) = recorded else {
+    let Some(recorded) = recorded_working_directory(recorded, session_id) else {
         return launch_cwd.to_path_buf();
     };
+    match meka_base::paths::WslDirectory::from_run_directory(&recorded) {
+        Ok(Some(_)) | Err(_) => return recorded,
+        Ok(None) => {}
+    }
     if recorded.is_dir() {
         return recorded;
     }
@@ -622,6 +641,196 @@ pub(crate) fn resume_working_directory(
          opening in '{launch}' instead"
     );
     launch_cwd.to_path_buf()
+}
+
+/// A stored working directory in its canonical spelling. A WSL share is classified textually,
+/// never resolved through the UNC provider; an invalid WSL-looking spelling is kept as recorded
+/// so a later refusal names the path the row actually holds.
+pub(crate) fn recorded_working_directory(
+    recorded: Option<std::path::PathBuf>,
+    session_id: Option<uuid::Uuid>,
+) -> Option<std::path::PathBuf> {
+    recorded.map(|recorded| canonical_recorded_working_directory(recorded, session_id))
+}
+
+/// One stored working directory in its canonical spelling, for a door that already holds the
+/// path rather than an optional row column.
+pub(crate) fn canonical_recorded_working_directory(
+    recorded: std::path::PathBuf,
+    session_id: Option<uuid::Uuid>,
+) -> std::path::PathBuf {
+    match meka_base::paths::WslDirectory::from_run_directory(&recorded) {
+        Ok(Some(directory)) => meka_base::workspace::wsl_spelling(&directory),
+        Err(reason) => {
+            tracing::warn!(
+                "session {} records working directory '{}', which is not a valid WSL spelling \
+                 ({reason}); keeping it as recorded, with execution refused",
+                session_id.map_or_else(|| "?".to_string(), |id| id.to_string()),
+                recorded.display(),
+            );
+            recorded
+        }
+        Ok(None) => recorded,
+    }
+}
+
+/// The spelling and admission of a working directory before a door commits it. Every surface that
+/// creates, changes or copies into a directory asks this: the canonical spelling, the effective
+/// configuration's managed WSL rules, and — for a WSL directory — one bounded runner admission.
+/// Listing the share proves nothing about what the runner admits, so the typed admission is asked
+/// without a script, mounts or a transfer.
+#[cfg_attr(
+    not(windows),
+    allow(
+        unused_variables,
+        clippy::unused_async,
+        reason = "the managed WSL check is windows-only, and only it uses the configuration and awaits"
+    )
+)]
+pub(crate) async fn prepare_working_directory(
+    config: &ResolvedConfig,
+    path: &Path,
+) -> Result<std::path::PathBuf> {
+    let spelling = meka_base::workspace::judge_session_directory(path).map_err(|reason| {
+        MekaError::Usage(format!("working directory '{}' {reason}", path.display()))
+    })?;
+    #[cfg(windows)]
+    if let Ok(Some(directory)) = meka_base::paths::WslDirectory::from_run_directory(&spelling) {
+        config
+            .check_wsl_working_directory(&directory)
+            .map_err(|reason| {
+                MekaError::Usage(format!("working directory '{}' {reason}", path.display()))
+            })?;
+        preflight_wsl_directory(config, path, &directory).await?;
+    }
+    Ok(spelling)
+}
+
+/// The bounded runner preflight of one WSL working directory. The whole call is bounded, launch
+/// included, so a cold distribution cannot hold a request open.
+#[cfg(windows)]
+async fn preflight_wsl_directory(
+    config: &ResolvedConfig,
+    path: &Path,
+    directory: &meka_base::paths::WslDirectory,
+) -> Result<()> {
+    const ADMISSION_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+    const PREFLIGHT_TOTAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+    let spelling = meka_base::workspace::wsl_spelling(directory);
+    let target = config.managed_wsl(Some(&spelling))?.ok_or_else(|| {
+        MekaError::Usage(format!(
+            "working directory '{}' is not admitted by this server's managed WSL target",
+            path.display()
+        ))
+    })?;
+    let admitted = tokio::time::timeout(
+        PREFLIGHT_TOTAL,
+        meka_base::sandbox::wsl_host::admit_directory(
+            &target,
+            directory.guest_path(),
+            ADMISSION_BUDGET,
+        ),
+    )
+    .await;
+    match admitted {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(MekaError::Usage(format!(
+            "working directory '{}' cannot be admitted: {error:#}",
+            path.display()
+        ))),
+        Err(_) => Err(MekaError::Usage(format!(
+            "working directory '{}' cannot be admitted: the runner did not answer in time",
+            path.display()
+        ))),
+    }
+}
+
+/// Publish a committed working directory and its derived tool reach together: the managed target
+/// is re-resolved from the committed path, the registry republished around it with a fresh handle
+/// generation, and the cwd cell set last, so the live catalog and dispatch observe one scope.
+#[cfg_attr(
+    not(windows),
+    allow(
+        unused_variables,
+        reason = "the republished scope is the managed WSL one, which is windows-only"
+    )
+)]
+pub(crate) fn publish_working_directory(
+    config: &ResolvedConfig,
+    core: &CoreMaterials,
+    cells: &SessionCells,
+    registry: &ToolRegistry,
+    path: std::path::PathBuf,
+) {
+    #[cfg(windows)]
+    {
+        let wsl = match config.managed_wsl(Some(&path)) {
+            Ok(wsl) => wsl,
+            Err(error) => {
+                tracing::warn!(
+                    "the committed working directory {path:?} resolves no managed WSL target \
+                     ({error}); its WSL reach is taken out"
+                );
+                None
+            }
+        };
+        cells.set_managed_wsl(wsl.map(Arc::new));
+        registry.republish_managed_scope(
+            core,
+            cells.site(),
+            cells.wsl.get(),
+            cells.ssh_targets.clone(),
+        );
+    }
+    cells.cwd.set(path);
+}
+
+/// A stored WSL spelling is canonical history, never a grant. Activation asks the effective
+/// configuration and the runner again; a refusal keeps the spelling in the cwd cell but withholds
+/// every managed WSL route, so native execution is refused there and the row stays readable.
+#[cfg_attr(
+    not(windows),
+    allow(
+        unused_variables,
+        clippy::unused_async,
+        reason = "only Windows re-admits a stored WSL directory through the runner"
+    )
+)]
+pub(crate) async fn re_admit_stored_wsl_directory(
+    config: &ResolvedConfig,
+    path: &Path,
+) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        match meka_base::paths::WslDirectory::from_run_directory(path) {
+            Ok(Some(directory)) => {
+                let canonical = meka_base::workspace::wsl_spelling(&directory);
+                match prepare_working_directory(config, &canonical).await {
+                    Ok(spelling) => Some(spelling),
+                    Err(error) => {
+                        tracing::warn!(
+                            "the recorded working directory {path:?} is not admitted ({error}); \
+                             keeping it as history with execution refused"
+                        );
+                        None
+                    }
+                }
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    "the recorded working directory {path:?} is not a valid WSL spelling \
+                     ({reason}); keeping it as history with execution refused"
+                );
+                None
+            }
+            Ok(None) => Some(path.to_path_buf()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Some(path.to_path_buf())
+    }
 }
 impl Assembly {
     /// Read the standing instructions again from the tier this process resolves them from, after

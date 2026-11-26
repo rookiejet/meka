@@ -12,6 +12,75 @@ fn a_sub_agent_is_running_for_exactly_the_life_of_its_guard() {
     drop(guard);
     assert!(!registry.is_running(child));
 }
+/// The active memory scopes are the routes dispatch would admit: the Windows host on Windows, a
+/// reachable SSH target at its own level and network, and a WSL distribution only where a guest
+/// target is open. A scope with no tool or level behind it is not active.
+#[test]
+fn active_memory_scopes_follow_the_routes_dispatch_would_admit() {
+    use meka_base::{
+        config::Network,
+        memory::scope_applies,
+        permission::{EnabledPermissions, Permission},
+    };
+
+    let directories = meka_base::paths::Directories::new(None, None);
+    let mut cells = SessionCells::new(
+        meka_base::permission::SharedPermission::new(Permission::Read, EnabledPermissions::DEFAULT),
+        meka_base::workspace::SharedCwd::new(std::path::PathBuf::from("/work")),
+        meka_base::workspace::SharedRoots::default(),
+        meka_provider::PublishedProfile::unbound(),
+        Arc::new(meka_base::ports::Unattended),
+        Arc::new(meka_base::ports::Unattended),
+        Arc::new(meka_base::ports::Unattended),
+        &directories,
+    );
+    let target = meka_base::subshell::SshTarget::new(
+        "build",
+        "build.example",
+        22,
+        "dev",
+        "/keys/build",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .to_string(),
+        None,
+    )
+    .expect("a pinned SSH target");
+    cells
+        .ssh_targets
+        .insert("build".to_string(), Arc::new(target));
+
+    let reachable = cells.active_memory_scopes(
+        Some(Permission::Read),
+        Permission::Unrestricted,
+        Network::Host,
+    );
+    assert!(scope_applies("ssh:build", &reachable));
+    assert!(!scope_applies("ssh:other", &reachable));
+    #[cfg(windows)]
+    assert!(scope_applies(meka_base::memory::SCOPE_WINDOWS, &reachable));
+
+    let narrow =
+        cells.active_memory_scopes(Some(Permission::Read), Permission::Read, Network::Host);
+    assert!(!scope_applies("ssh:build", &narrow));
+    let remote = cells.active_memory_scopes(
+        Some(Permission::Read),
+        Permission::Unrestricted,
+        Network::Remote,
+    );
+    assert!(!scope_applies("ssh:build", &remote));
+    let no_shell = cells.active_memory_scopes(None, Permission::Unrestricted, Network::Host);
+    assert!(!scope_applies("ssh:build", &no_shell));
+    #[cfg(windows)]
+    assert!(scope_applies(meka_base::memory::SCOPE_WINDOWS, &no_shell));
+
+    let keys = scope_keys(Some("Ubuntu"), std::iter::once("build"));
+    #[cfg(windows)]
+    assert!(keys.contains(&"wsl:Ubuntu".to_string()));
+    #[cfg(not(windows))]
+    assert!(!keys.iter().any(|key| key.starts_with("wsl:")));
+    assert!(keys.contains(&"ssh:build".to_string()));
+}
+
 use meka_base::conversation::{self, format_session_as_markdown};
 use meka_store::export::{
     ImportInstallation, SESSION_EXPORT_FORMAT_VERSION_FOR_TEST, SessionExport,

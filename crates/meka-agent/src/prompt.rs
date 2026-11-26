@@ -92,6 +92,13 @@ struct MemoryIndexEntry {
     /// The project whose tier the memory is in; empty for the global tier. In the snapshot so
     /// the section can group by it and the diff can say which tier a change was in.
     project: String,
+    /// The raw target key the memory applies to, empty for portable. Kept raw because
+    /// `scope_applies` compares it byte for byte with the live route keys; rendering sanitizes it.
+    scope: String,
+    /// Whether that scope reaches this session, decided from the live route set when the snapshot
+    /// was built. Tracked apart from the string because the same scope can stop applying with no
+    /// change to it.
+    applies: bool,
     description: String,
     priority: u8,
     /// [`meka_base::memory::Memory::created_at`]: when the note was created, not when the row was
@@ -109,7 +116,8 @@ struct MemoryIndexEntry {
     /// to be told about, since a rule it was shown as in force has stopped being so.
     expired: bool,
     /// The body, for an inline memory only, so [`render_memory_section`] can put a standing
-    /// directive's *text* in context rather than a pointer to it.
+    /// directive's *text* in context when its scope reaches this session. The body stays in the
+    /// snapshot when the scope does not, so regaining the target can state the actual rule again.
     ///
     /// In the snapshot rather than read at render time because it has to take part in the diff:
     /// editing a standing rule's body changes what is in force, and a change the model is never
@@ -121,13 +129,13 @@ struct MemoryIndexEntry {
 
 impl MemoryIndexEntry {
     /// What this memory spends of the inline budget: its body's bytes when the band renders it,
-    /// nothing when it is listed, expired or empty.
+    /// nothing when its scope is elsewhere, it is listed, expired or empty.
     ///
     /// The store measures a write by the same rule over the stored bytes
     /// (`inline_bytes_in_force`); the sanitized body here can only be shorter, so a store its
     /// doors admitted never lays out over the budget.
     fn inline_bytes(&self) -> usize {
-        if self.expired {
+        if self.expired || !self.applies {
             return 0;
         }
         self.inline_body.as_ref().map_or(0, String::len)
@@ -244,6 +252,10 @@ pub(crate) struct WorldSnapshot {
     /// across days: rendering "14 days ago" into the snapshot would make every midnight look
     /// like a world change and force a full re-render.
     memories: Vec<MemoryIndexEntry>,
+    /// The live target keys of this session. They decide `applies` on each memory and are carried
+    /// across a failed store read so carried entries are re-marked for the routes that are here
+    /// now. They are not a fact the model is shown on their own, so equality leaves them out.
+    active_scopes: Vec<String>,
     /// What the inline band could not fit, when anything; see [`InlineOverflow`].
     inline_overflow: Option<InlineOverflow>,
     /// MCP server name → its `initialize` instructions.
@@ -281,6 +293,7 @@ impl PartialEq for WorldSnapshot {
             skipped_skills,
             scheduled,
             memories,
+            active_scopes: _,
             inline_overflow,
             mcp_instructions,
             memory_tools,
@@ -377,25 +390,44 @@ impl WorldSnapshot {
     /// memories as saved on the next turn that reads successfully: two false claims about its own
     /// memory, either of which it would act on.
     ///
-    /// Each carried entry's expiry is settled again at this snapshot's [`Self::read_at`], and the
-    /// band laid out again against `inline_max_bytes`, since a full render tells ages and expiries
-    /// against that time: an entry left as the earlier read settled it would list a rule as in
-    /// force on the same line that says it expired.
+    /// Each carried entry's expiry and target applicability are settled again at this snapshot's
+    /// [`Self::read_at`] and live route set, and the band laid out again against
+    /// `inline_max_bytes`, since a full render tells ages and expiries against that time: an entry
+    /// left as the earlier read settled it would list a rule as in force on the same line that says
+    /// it expired, or keep a rule for a target the session has since left in the standing band.
     pub(crate) fn carry_memories_from(
         &mut self,
         previous: &WorldSnapshot,
         inline_max_bytes: usize,
     ) {
         let now = std::time::SystemTime::from(self.read_at);
+        let active_scopes = self.active_scopes.clone();
         self.memories = previous
             .memories
             .iter()
             .map(|entry| MemoryIndexEntry {
+                applies: meka_base::memory::scope_applies(&entry.scope, &active_scopes),
                 expired: meka_base::memory::expiry_has_passed(entry.expires, now),
                 ..entry.clone()
             })
             .collect();
         self.inline_overflow = inline_overflow(&self.memories, inline_max_bytes);
+    }
+
+    /// Say which target scopes this turn can reach, and mark each memory's applicability against
+    /// them. A target-specific inline body stays in the snapshot but leaves the standing band
+    /// when its scope is not active, and returns when the route does.
+    pub(crate) fn with_active_scopes(mut self, active_scopes: Vec<String>) -> Self {
+        self.active_scopes = active_scopes;
+        let active_scopes = self.active_scopes.clone();
+        for entry in &mut self.memories {
+            entry.applies = meka_base::memory::scope_applies(&entry.scope, &active_scopes);
+        }
+        self.inline_overflow = inline_overflow(
+            &self.memories,
+            meka_base::config::MEMORY_INLINE_MAX_BYTES_DEFAULT,
+        );
+        self
     }
 
     /// Lay the inline band out against `[memory] inline_max_bytes` rather than its default; see
@@ -475,6 +507,10 @@ impl WorldSnapshot {
                 // `keepable_tag` and `clamp_priority` exist for.
                 name: meka_base::memory::render_description_for_model(&memory.name),
                 project: memory.project.clone(),
+                // The stored key decides applicability; rendering sanitizes this spelling. A
+                // scope that names no target this session holds is listed but not inlined.
+                scope: memory.scope.clone(),
+                applies: meka_base::memory::scope_applies(&memory.scope, &[]),
                 // Sanitized here, at the boundary, because the store hands back stored bytes:
                 // this text is read by the model on every turn and must not be able to open a
                 // forged section or reach the terminal rendering it. Doing it in the snapshot
@@ -488,7 +524,8 @@ impl WorldSnapshot {
                 expires: memory.expires_at,
                 expired: memory.is_expired(now),
                 // Only the inline band carries one, which is what `MemoryStore::index`
-                // loads. An empty body is the same as none for rendering purposes.
+                // loads. An empty body is the same as none for rendering purposes. A body whose
+                // scope is elsewhere stays here so regaining the target can restate the text.
                 inline_body: memory
                     .body
                     .as_ref()
@@ -535,6 +572,7 @@ impl WorldSnapshot {
                 .collect(),
             skipped_skills: skills.skipped.clone(),
             memories,
+            active_scopes: Vec::new(),
             inline_overflow,
             mcp_instructions: mcp_server_instructions
                 .iter()

@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Windows: `subshell_open`, `subshell_execute`, `subshell_export` and `subshell_close` run
+  confined commands in explicitly granted WSL 2 directories, one supervised scope per named
+  handle. Every command runs in a fresh shell the handle's grants confine, and `subshell_export`
+  copies files out of that scope into the session's write boundary, refusing everything the
+  scope would not have exposed to the shell itself.
+- Windows: `subshell_open` can pin a handle over a scratch workspace instead of a live
+  directory: a snapshot of an admitted source staged into a private Linux-native directory
+  under a quota, running at Linux speed. An export back over the staged source is refused
+  wherever the source changed since the snapshot, and it must name a fresh destination so an
+  existing staged file is never replaced; the workspace is deleted at close, so anything worth
+  keeping is exported first.
+- Windows: `shell_execute` takes an optional `wsl` parameter that routes the command through the
+  managed WSL target as a one-shot confined call, a call-bound channel created and destroyed
+  within the call rather than a persistent endpoint. Raw `wsl.exe` in `shell_execute` keeps its
+  current behavior.
+- SSH targets in `[shell.ssh]`: `shell_execute` takes an optional `ssh` parameter to route a
+  command through a named target whose server identity is pinned by the required `host_key`. The
+  target address is itself the scope, so the route requires `unrestricted` permission and a
+  network setting of `host`; forwarding, X11, agent use and local commands are off, and no
+  ambient SSH configuration applies.
+- Windows: the WSL subshell tools are available to sub-agents under the parent's ceiling. A
+  sub-agent may narrow its level, directories and network access, never widen them; a worker that
+  states a scope of its own inherits none of the parent's command targets.
+
 - The append renderer: `--renderer append`, or `[display].renderer = "append"`, runs the session
   as rows that print once into the terminal's normal buffer. Its scrollback and selection keep
   working, nothing is redrawn, and no mouse is captured.
@@ -37,14 +61,166 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Custom request headers on accounts and profiles, as `headers`: sent as written on every request
   to the model, a profile's entry overriding the account's under one name, and a `${VAR}` in a
   value resolved at send. Listings show the names alone, since a value may hold a secret.
+- `[shell.wsl]` names a managed WSL distribution and its trusted Linux runner path. `[shell.ssh.<name>]`
+  names SSH targets whose server identity is pinned by a required `host_key`, and
+  `[serve].command_targets` names the command targets a `meka serve` session may reach: `wsl` or
+  `ssh:<name>`. Default empty; an entry naming no configured target is refused at startup.
+- Memory facts record where they apply separately from where they were observed: `scope` names a
+  Windows host, a particular WSL distro, a configured SSH target, or is empty for portable. The
+  scope is emitted in exports only when set, and `meka memory add --scope` and `memory_write`'s
+  `scope` set it; an unrecognized scope is refused at the write door.
+- A WSL share path is parsed into its distribution and exact POSIX guest path, with one canonical
+  `\\wsl.localhost\<distro>\…` spelling, without consulting the UNC provider or starting a distro.
+- Windows builds bundle the WSL guest runner and deployment loader as statically linked Linux
+  payloads, checked as ELF64 little-endian x86-64 executables with bounds on their size; a build
+  with neither configured still compiles. The loader verifies the bundled runner's digest before
+  running it from a sealed anonymous file.
+- The Windows host controller and the Linux guest runner share one typed wire of protocol version 1:
+  a start permit, operation identifiers on every control frame, typed transfers behind a start
+  gate, mount roots carrying the full 128-bit Windows file-identity chain the guest verifies, and
+  a scriptless directory-admission request. Hidden `subshell-runner` and `subshell-exec` verbs
+  reach the guest runner before any runtime starts.
+- Windows releases use an installed `meka-runner` or deploy a bundled copy on demand, without any
+  guest interpreter or prior setup.
+- A workspace directory the runner can resolve is also a Windows-backed guest view of the managed
+  WSL target: the host pins the directory's 128-bit file identity and every strict ancestor, and
+  the guest verifies the opened descriptor against that chain before the mount is trusted.
+
+- Windows: a session may open in a managed WSL directory. `POST /v1/sessions`, ACP
+  `session/new`, `session/load`, `session/resume` and `session/fork`, the working-directory setting
+  and `/cd` accept a `\\wsl.localhost\<distro>\…` spelling (or its aliases) when the managed WSL
+  target is enabled — the sandbox on, and a served process holding `wsl` in
+  `[serve].command_targets`. The directory is recorded in one canonical spelling and admitted by
+  the runner's own bounded directory request before any door commits it. `GET /v1/info` names the
+  distribution such a directory must be in. A move commits atomically: work still running under
+  the old scope refuses the move, and a failed write leaves the old directory, its scope and its
+  handles intact. A stored spelling the effective configuration no longer admits stays in the row
+  as history, with execution refused; a resume or reattach re-admits it, and an import keeps it in
+  canonical form while granting nothing.
+- The agent is told when its working directory is a managed WSL directory: the scope states the
+  exact POSIX path, the managed-POSIX contract and the sandbox-local mount aliases. Native
+  `shell_execute` and cwd-relative native file calls are refused there with the managed routes
+  named as the remedy, while absolute native paths and the managed `wsl` route and `subshell_*`
+  tools run as before. A scheduled gate's probe is refused there rather than falling back to a
+  native directory.
+- `GET /v1/sessions/{id}/tools` reports the command routes `shell_execute` offers from the same
+  registry the model's schema comes from: each route's selector, configured alias and the level
+  and network setting a call through it requires. `meka tool list` and `meka tool show` carry the
+  same routes in their JSON views. No credentials, addresses or reachability claims are included.
+- Memories scoped to a Windows host, a WSL distribution or an SSH target are listed with their
+  scope and become standing instructions only where the session holds that active route. Losing a
+  route retracts the rule text in the world-state diff, and regaining it restates the body.
 
 ### Changed
+
+- WSL directory grants do not apply to native Windows tools. In a managed WSL working directory
+  a native `shell_execute` and a cwd-relative native file path are refused with the remedy named
+  (absolute native paths still work), while `shell_execute`'s `wsl` selector and the `subshell_*`
+  tools run unchanged. A scheduled gate's probe is refused there rather than falling back to a
+  native directory.
+- A sandboxed shell configured through a WSL or SSH route is admitted when the native sandbox is
+  unavailable, since a native sandbox cannot apply to the route.
+- An export whose sources are all guest paths and whose destination resolves beneath the handle's
+  own working-directory grant is copied by the runner itself instead of staged and published on
+  the host: one new transfer request per file, published exclusively where it lands and refused
+  there on identity, symlink, mount and change grounds. An export to a host path keeps its
+  volume-identity rule and its no-replace rename.
+- A subshell handle's mounts follow the session's permission for as long as it is open: a session
+  raised to `workspace` after a read-only open mounts the next command writable, and a lowered
+  session narrows an open handle at once. A shared permission lease ends work admitted at a level
+  the session has since lowered, even when a later raise follows.
+- A stopped WSL command reports what was observed: the guest reaped it, it never started, or its
+  end is unconfirmed. The guest's end is never inferred from the launcher's.
+- `subshell_export` takes no `overwrite` option and writes to fresh destination names only: a
+  name that already exists is refused when the plan is made, before any temporary is created.
+- The managed WSL runner speaks one exact wire version, protocol version 1. A runner of another
+  version is refused at the first exchange with both versions named; install the matching Linux
+  `meka` binary under the configured runner path, or remove it so the bundled runner deploys.
+- A Windows-backed mount is admitted at `read` too, not only at `workspace`: the host pins the
+  granted directory's file identity and every ancestor's by holding each open, and mounts at `read`
+  are read-only. A mount is admitted on a local fixed NTFS or ReFS volume where the guest can
+  verify the opened directory against the pinned identity and its canonical spelling.
+- The working directory counts as a derived Windows grant for the managed WSL target: a plain run
+  launched from a directory gets the `subshell_*` tools without naming a directory flag. A working
+  directory that is a drive root, lies inside Meka's private directories, or would overlap an
+  explicit grant grants nothing and warns instead of refusing the run.
+- A Windows-backed grant at or under one of Meka's private directories is refused, while one that
+  merely contains one is admitted with the contained directory masked inside the guest. Snapshots
+  and exports carry a masked directory as an empty directory, and a copy source that names one is
+  refused.
+- Exports publish only to local fixed NTFS and ReFS volumes. A DrvFS, network-backed or
+  unrecognized destination is refused before the copy, since publication bound to the checked
+  parent cannot be promised there.
+- Export publication is bound to the destination that was checked: the parent is held against
+  replacement through the commit, and a file takes its name by a handle-relative no-replace move.
+  A publish stopped partway reports what landed and what did not.
+- WSL transfers enforce declared per-file and total byte budgets as the manifest arrives, and the
+  documented ceilings for entries, depth and path length hold while the transfer runs.
+- A memory scope is matched exactly as stored: case and spacing are part of the target name, and a
+  scope no session can match applies nowhere.
+
+- **Breaking:** A stop request for a background task is recorded as intent and not reported as an
+  outcome. The row stays `stopping` until its work reports how it ended or the owner-loss sweep
+  retires it; when no live runner here can be signaled, `DELETE /v1/tasks/{id}` answers `202`.
+  Work that finished just before the stop reached it keeps its result.
 
 - A response's unordered list items open with a dash (`–`), not the `•` an act's status rows wear,
   so a list's rows are never read as tool calls where both sit at column 0.
 
 ### Fixed
 
+- `shell_execute` with `ssh` captures the remote command's output on both streams, reports an
+  unconfirmed remote state when the client is stopped, and refuses a target whose key or
+  certificate is missing, so OpenSSH never falls back to the account's own identities. A remote
+  exit status of 255 is reported as indistinguishable from the client's own failure, and a
+  configured working directory is entered with `cd -- /absolute/path || exit 1`, so a failed
+  `cd` stops the command.
+- `subshell_close` waits for the guest namespace to end and reports an unconfirmed teardown,
+  an export stops when its handle closes, and scratch staging refuses hard links, records a
+  SHA-256 digest for each staged file, re-checks a copy back over the source, and refuses to adopt
+  a scratch root it cannot scan.
+- `subshell_export` publishes each copy without clobbering: a copy is staged as a sealed temporary
+  whose identity, length and SHA-256 digest are rechecked at the commit, and an absent target
+  takes its name only while it is still absent.
+- `subshell_open` refuses `workspace` mounts alongside `scratch`, whose snapshot is the only
+  directory a scratch handle mounts.
+- A `shell_execute` SSH launch is serialized against a concurrent permission change: it holds the
+  ceiling and the session's own setter locks across the check and the launch, verifies the
+  session's snapshot token and ceiling there, and refuses rather than opening a remote session
+  under authority the downgrade already removed.
+- A stopped background task is `stopping` until its own result records how it ended, so a stop is
+  never presented as a tool result the work did not produce. The outcome says whether the run
+  confirmed its local teardown, rather than carrying a result the work never produced.
+- A WSL command stopped by a permission downgrade, a closed handle or the turn is ended through
+  its output collector: what it printed before the stop is kept, and the result says the guest
+  command's state is unknown; the local launcher's reap is not taken as the namespace's end.
+- Closing a subshell handle shuts new admission before it cancels: a call that arrives after the
+  close is refused and never starts in a scope the close released.
+- `DELETE /v1/tasks/{id}` and `/task cancel` record a stop request and signal a live runner
+  instead of writing a terminal row from a caller that cannot observe the teardown.
+- An SSH target offers only its configured key: public-key authentication is the only method
+  permitted, and `CertificateFile` is either the configured certificate or `none`, so a companion
+  certificate beside the key is never discovered.
+- `subshell_export` sent the caller to a destination inside the workspace before refusing it for
+  having no publishable volume. One refusal now states both rules and the one remedy for the
+  level the call runs at.
+- A Windows release build's managed-WSL payloads are checked as ELF64 little-endian x86-64
+  executables: a non-zero entry must lie in a `PT_LOAD`, every `PT_LOAD` keeps its file bytes
+  within its memory bytes and names a power-of-two alignment congruent with its file offset, the
+  program header stride is Linux's exact 56 bytes, and the table, not just each entry, must fit
+  the image. Inputs are read through their size ceiling rather than after it, and a `PT_INTERP`
+  segment is refused, so a dynamically linked or malformed payload fails the build instead of the
+  deployment.
+- A repeat stop on a background task whose row is already `stopping` re-signals its owner instead
+  of treating the durable request as proof that the first signal arrived.
+- A `stopping` row whose owner is gone is retired by the session sweep as `interrupted` with an
+  unconfirmed teardown; a live owner is spared until its own result lands.
+- A `meka serve` session reaches the command targets `[serve].command_targets` names: the
+  `subshell_*` tools and `shell_execute`'s `wsl` and `ssh` routes appear where the list names a
+  target, and a served session holds no target the list does not name.
+
+- The memory index a turn reads and `meka memory list` select each row's stored `scope`, so a
+  target-scoped note is never decoded as portable.
 - A multi-line paste into the append renderer sends one prompt on Windows as everywhere else:
   crossterm reports no bracketed paste there, so the terminal is read as a raw VT stream, where
   the paste markers that make one prompt of a run are visible.
@@ -64,7 +240,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Invalid `signature` in `thinking` block", and the `block_binding` remedy above does not survive
   every gateway. The dead reasoning is left behind at the boundary; reasoning other wires can
   still use (Chat Completions' `reasoning_content`, the Responses API's sealed state) stays.
-- A dropped stream can recover up to three times per turn, even if only reasoning arrived.
 - A stream failure says what cut the connection (dropped, timed out, truncated) instead of only
   'error decoding response body'.
 - Streaming replies are asked for uncompressed, so a stream error can never be the decompressor's.

@@ -10,6 +10,58 @@ takes `meka.db` alone can therefore carry a schema version its tables have not c
 Meka checks for that on open and refuses the store rather than running against it. Copy the `-wal`
 and `-shm` companions with the file.
 
+## Unreleased
+
+**WSL paths no longer grant native Windows tool access.** In either additional directory flag,
+`\\wsl.localhost\<distro>\...` and `\\wsl$\<distro>\...` are classified as guest directory grants
+rather than native roots, and require a configured `[shell.wsl]` target. Alternatively, run Meka
+inside the distribution and pass Linux directory paths. The default installed runner path is
+`/usr/local/bin/meka-runner`; an explicit `runner` path is still accepted.
+
+**Breaking:** the managed WSL runner speaks one exact wire version, protocol version 1. A runner
+that speaks any other version is refused at the first exchange with both versions named; replace it
+with the matching Linux `meka` binary, or remove it so the bundled runner deploys. The protocol
+frames a command's stdout and stderr beside `ready`, `started`, `stopped` and `done` control
+frames, every frame naming its operation, authorizes the start with one permit line, masks private
+directories a grant contains, and carries staging, export, a mount root's pinned file-identity
+chain, a typed directory admission and runner-side copies on typed transfers. A current runner and
+controller must be paired.
+
+**Exports are bound to the destination they checked.** `subshell_export` publishes through the
+pinned destination directory with a no-replace rename and an identity-checked temporary, and admits
+only a local fixed NTFS or ReFS destination: a DrvFS, network-backed or unrecognized volume is
+refused before any copy. A stop or downgrade during an export leaves the files already published in
+place and the error says how many were published before it and remain.
+
+**Breaking:** `subshell_export` no longer replaces anything. An existing destination name is
+refused when the plan is made, an entry that appears during the copy is refused at the publish, and
+an `overwrite` argument is a migration error naming the removal. Export to a fresh name.
+
+**A stopped WSL command reports only what its end proved.** The result distinguishes a command the
+guest reaped (with the status it reported), a command that never started because no start permit was
+acknowledged, and one whose guest end is unconfirmed; a local launcher's exit no longer stands in
+for the guest's teardown.
+
+**Windows builds carry the WSL payloads.** The `meka-windows-amd64.zip` archive bundles the Linux
+runner and the `meka-wsl-loader` that deploys it, so a managed WSL target works on a guest with no
+installed runner. A Windows binary built from source bundles the pair only when both
+`MEKA_WSL_RUNNER` and `MEKA_WSL_LOADER` named them at build time; one built without them runs only
+the runner installed in the distribution. Both inputs are checked as static ELF64 little-endian
+x86-64 executables. See [Building from source](./installation.md#build).
+
+**Memories carry a target scope.** Every memory written before this upgrade is portable, which is
+the empty `scope`. The column is added on the first open, behind the automatic backup, and a
+`scope` key in a memory export is restored by an import.
+
+**Managed WSL working directories are history, not grants.** A session may open in a
+`\\wsl.localhost\<distro>\…` directory when the managed WSL target is enabled. Creation, fork, the
+working-directory setting and `/cd` record one canonical spelling after a bounded runner admission,
+and `GET /v1/info` names the distribution under `working_directory_targets.wsl.distribution`. A
+resume or reattach re-admits the recorded directory; one the effective configuration no longer
+admits stays in the row with execution refused until the working-directory setting names another
+directory. An imported archive keeps a recorded WSL directory in canonical form while granting
+nothing. `GET /v1/sessions/{id}/tools` now reports each command route's selector and alias.
+
 ## 0.96 to 0.97
 
 The store moves forward on its first open, behind the automatic backup: a turn or a compaction can

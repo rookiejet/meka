@@ -2928,6 +2928,7 @@ async fn an_import_restores_the_files_and_refuses_what_a_write_would() {
         name: name.to_string(),
         project: project.to_string(),
         description: description.to_string(),
+        scope: String::new(),
         priority: 3,
         load: Load::Index,
         created_at: stamp("2024-05-06T07:08:09+00:00"),
@@ -2939,12 +2940,16 @@ async fn an_import_restores_the_files_and_refuses_what_a_write_would() {
         read_count: 7,
         body: "the body".to_string(),
     };
+    let scoped = |name: &str, project: &str, description: &str, scope: &str| ImportedMemory {
+        scope: scope.to_string(),
+        ..entry(name, project, description)
+    };
 
     let count = store
         .import(
             vec![
                 entry("tone", "", "Be brief"),
-                entry("stack", "p", "Uses pnpm"),
+                scoped("stack", "p", "Uses pnpm", "wsl:voidlinux-glibc"),
             ],
             false,
         )
@@ -2963,12 +2968,17 @@ async fn an_import_restores_the_files_and_refuses_what_a_write_would() {
     assert_eq!(tone.tags, ["t"]);
     assert_eq!(tone.references, ["other"]);
     assert_eq!(tone.source, "a test");
+    assert_eq!(tone.scope, "", "a file with no scope is portable");
     let stack = store
         .get("stack", &MemoryView::Project("p".to_string()))
         .await
         .expect("get")
         .expect("stack");
     assert_eq!(stack.project, "p");
+    assert_eq!(
+        stack.scope, "wsl:voidlinux-glibc",
+        "the scope the file states is restored"
+    );
     assert_eq!(
         names_of(&store.export_all(&MemoryView::All).await.expect("all")),
         ["tone", "stack"]
@@ -2999,6 +3009,22 @@ async fn an_import_restores_the_files_and_refuses_what_a_write_would() {
         .expect("get")
         .expect("tone");
     assert_eq!(overwritten.description, "Be briefer");
+
+    // The scope is the file's on every write, so an export that no longer states one clears it:
+    // the row is what the snapshot says, not a merge with what was stored.
+    store
+        .import(vec![entry("stack", "p", "Uses pnpm")], true)
+        .await
+        .expect("overwritten");
+    let stack = store
+        .get("stack", &MemoryView::Project("p".to_string()))
+        .await
+        .expect("get")
+        .expect("stack");
+    assert_eq!(
+        stack.scope, "",
+        "the file's portable scope replaced the stored one"
+    );
 
     // All or nothing: the good file beside a bad one does not land.
     let refused = store

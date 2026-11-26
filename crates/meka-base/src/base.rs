@@ -40,6 +40,7 @@ pub mod schedule;
 pub mod skills;
 pub mod stats;
 pub mod streams;
+pub mod subshell;
 pub mod sync;
 pub mod task;
 pub mod text;

@@ -714,6 +714,7 @@ impl WriteMemoryRequest {
             load: self.load,
             references: self.references,
             source: self.source,
+            scope: None,
             expires: self.expires,
             verified: self.verified.unwrap_or(false),
             if_exists: meka_runtime::doors::IfExists::Replace,

@@ -47,7 +47,7 @@ impl CoreMaterials {
 
     /// Sandbox off and unavailable, default web client, no filter, no installation.
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn for_test() -> Self {
+    pub fn for_test() -> Self {
         Self {
             web_client: meka_base::config::WebClientConfig::default(),
             sandbox_enabled: false,
@@ -180,12 +180,78 @@ impl SharedProject {
     }
 }
 
+/// The managed WSL target a session may reach now: one cell the working-directory move stores its
+/// replacement into and the republished registry reads beside it, so target and tools never
+/// disagree. A plain field would make the move need `&mut` on cells every holder shares; the cell
+/// keeps the switch one store, as the profile and the project are. `None` on any but a Windows
+/// host, and on a session whose configuration resolves no managed target.
+#[cfg(windows)]
+#[derive(Clone, Default)]
+pub struct SharedManagedWsl(Arc<std::sync::RwLock<Option<Arc<meka_base::subshell::Target>>>>);
+
+#[cfg(windows)]
+impl SharedManagedWsl {
+    /// A cell seeded with `target`: the builders' form, and a sub-agent's snapshot of its
+    /// parent's reach at spawn.
+    pub fn new(target: Option<Arc<meka_base::subshell::Target>>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(target)))
+    }
+
+    /// The target now, if the session has one. Read per use rather than held.
+    pub fn get(&self) -> Option<Arc<meka_base::subshell::Target>> {
+        meka_base::sync::read(&self.0).clone()
+    }
+
+    /// Store the target this session reaches from now on.
+    pub fn set(&self, target: Option<Arc<meka_base::subshell::Target>>) {
+        *meka_base::sync::write(&self.0) = target;
+    }
+}
+
+/// Whether a working-directory move is mid-flight for one session, shared by the cells every
+/// tool start reads through. A move bars new work for the window between its claim and its
+/// published replacement scope, so a call cannot begin against the scope the move is retiring.
+#[derive(Clone, Default)]
+pub struct ScopeSwitch(Arc<std::sync::atomic::AtomicBool>);
+
+impl ScopeSwitch {
+    /// Bar new tool starts, as a move begins committing.
+    pub fn bar(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Admit work again, as a move finishes or unwinds.
+    pub fn release(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The refusal a new start takes while the bar is up, or `None` when work may start.
+    pub fn start_refusal(&self) -> Option<String> {
+        self.0.load(std::sync::atomic::Ordering::Acquire).then(|| {
+            "this session's working directory is being changed; retry once the move has \
+             finished"
+                .to_string()
+        })
+    }
+}
+
 /// The live state of one session: the cells that change as it runs, read by every tool and by the
 /// agent through the same handles, so a change made through any one of them reaches all of them.
 #[derive(Clone)]
 pub struct SessionCells {
     pub permission: meka_base::permission::SharedPermission,
+    /// The managed WSL target this session may reach now, shared by handle as the cwd is: a
+    /// working-directory move stores its replacement here and republishes the registry beside it,
+    /// so both change together and every reader sees the same one. Guest grants are supplied by
+    /// this invocation and its moves, never restored from a session row.
+    #[cfg(windows)]
+    pub wsl: SharedManagedWsl,
+    /// Named SSH targets from `[shell.ssh]`.
+    pub ssh_targets: std::collections::BTreeMap<String, Arc<meka_base::subshell::SshTarget>>,
     pub cwd: meka_base::workspace::SharedCwd,
+    /// Set while a working-directory move publishes its replacement scope: new tool starts wait
+    /// for it to clear, so nothing begins against the scope the move is retiring.
+    pub scope_switch: ScopeSwitch,
     pub roots: meka_base::workspace::SharedRoots,
     /// Directories the session may read but not write, beyond its roots: what a parent's
     /// `additional_readable_directories` handed a sub-agent, or each
@@ -241,6 +307,27 @@ pub struct SessionCells {
     pub within: Option<Arc<ToolSite>>,
 }
 
+/// The memory scope keys a session with these targets can satisfy, in this order: `windows` on a
+/// Windows host, `wsl:<distro>` when a WSL target is configured, then one `ssh:<name>` per SSH
+/// target. A free function so the rules can be stated and tested without a whole session behind
+/// them.
+fn scope_keys<'a>(wsl: Option<&str>, ssh: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut scopes: Vec<String> = Vec::new();
+    #[cfg(windows)]
+    {
+        scopes.push(meka_base::memory::SCOPE_WINDOWS.to_string());
+        if let Some(distribution) = wsl {
+            scopes.push(format!("wsl:{distribution}"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = wsl;
+    }
+    scopes.extend(ssh.map(|name| format!("ssh:{name}")));
+    scopes
+}
+
 impl SessionCells {
     /// The cells of a session that has not run yet: no session id, an empty checklist, fresh
     /// gauges, nothing in the background, and reads unconfined but for the installation's own
@@ -261,7 +348,11 @@ impl SessionCells {
     ) -> Self {
         Self {
             permission,
+            #[cfg(windows)]
+            wsl: SharedManagedWsl::default(),
+            ssh_targets: std::collections::BTreeMap::new(),
             cwd,
+            scope_switch: ScopeSwitch::default(),
             roots,
             read_only_roots: meka_base::workspace::SharedRoots::default(),
             read_boundary: meka_base::workspace::ReadBoundary::unconfined(directories),
@@ -282,6 +373,50 @@ impl SessionCells {
             pending_compaction: PendingCompaction::default(),
             within: None,
         }
+    }
+
+    /// Install the managed WSL target this session reaches from now on.
+    #[cfg(windows)]
+    pub fn set_managed_wsl(&self, target: Option<Arc<meka_base::subshell::Target>>) {
+        self.wsl.set(target);
+    }
+
+    /// The scope keys this session can actually be on: `windows` on a Windows host, `wsl:<distro>`
+    /// when the session may open the configured WSL target, and `ssh:<name>` for each SSH target
+    /// its tools and level admit. `shell` is `shell_execute`'s requirement as the model's real
+    /// tool catalog states it, `None` when the catalog does not carry the tool. The answer is
+    /// what dispatch would admit, asked of the same pure rules and never a network or guest probe.
+    pub fn active_memory_scopes(
+        &self,
+        shell: Option<meka_base::permission::Permission>,
+        level: meka_base::permission::Permission,
+        network: meka_base::config::Network,
+    ) -> Vec<String> {
+        let shell_reaches = shell.is_some_and(|required| level.allows(required));
+        #[cfg(windows)]
+        let wsl = if shell_reaches && meka_base::permission::Permission::Read.is_within(level) {
+            self.wsl
+                .get()
+                .map(|target| target.distribution().to_string())
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let wsl: Option<String> = None;
+        // SSH is the one transport that runs at `unrestricted` alone, and only when the session
+        // admits a host network: the client dials the target's own address, which a remote-only
+        // setting cannot constrain.
+        let reachable = shell_reaches && network == meka_base::config::Network::Host;
+        let ssh: Vec<&str> = if reachable {
+            self.ssh_targets
+                .iter()
+                .filter(|(_, target)| target.minimum_permission().is_within(level))
+                .map(|(name, _)| name.as_str())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        scope_keys(wsl.as_deref(), ssh.into_iter())
     }
 
     /// What is in context as far as Meka knows: the last measurement plus what tools have reserved

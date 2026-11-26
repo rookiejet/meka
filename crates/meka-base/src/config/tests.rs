@@ -2417,3 +2417,140 @@ fn streaming_follows_the_file_and_the_flag() {
     assert!(!streaming_enabled(true, Some(true)));
     assert!(streaming_enabled(false, Some(true)));
 }
+
+/// Builds a `ResolvedConfig` from a real config file, so resolution is exercised rather than
+/// re-implemented in the test.
+fn resolve_with_config(body: &str) -> ResolvedConfig {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("config.toml"), body).expect("write config");
+    let directories = Directories::new(Some(dir.path().to_path_buf()), None);
+    ResolvedConfig::resolve(
+        CliOverrides::default(),
+        &Environment::default(),
+        &directories,
+    )
+}
+
+/// `[shell.wsl]` and `[shell.ssh.<name>]` parse on every platform, and both tables refuse a key
+/// they do not model rather than dropping it.
+#[test]
+fn wsl_and_ssh_target_configs_parse_and_refuse_unknown_keys() {
+    let config: ConfigFile = toml::from_str(
+        r#"
+[shell.wsl]
+distribution = "Test Linux"
+runner = "/usr/local/bin/meka-runner"
+
+[shell.ssh.build]
+host = "build.example"
+user = "dev"
+key = "/home/dev/.ssh/id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
+
+[serve]
+command_targets = ["wsl", "ssh:build"]
+"#,
+    )
+    .expect("the target tables parse");
+    let shell = config.shell.expect("a shell section");
+    assert_eq!(shell.wsl.expect("wsl").distribution, "Test Linux");
+    assert_eq!(shell.ssh.expect("ssh").len(), 1);
+    assert_eq!(
+        config.serve.expect("serve").command_targets,
+        Some(vec!["wsl".to_string(), "ssh:build".to_string()])
+    );
+    for table in ["[shell.wsl]\ndistribution = \"d\"\n", "[shell.ssh.a]\n"] {
+        let error = toml::from_str::<ConfigFile>(&format!("{table}not_a_key = 1\n"))
+            .expect_err("a key no table models must not parse")
+            .to_string();
+        assert!(error.contains("not_a_key"), "{table:?}: {error}");
+    }
+}
+
+/// A command target spells one of the two shapes, and prints back the spelling it was read from.
+#[test]
+fn a_command_target_spells_one_vocabulary() {
+    for (entry, expected) in [
+        ("wsl", CommandTarget::Wsl),
+        ("ssh:build", CommandTarget::Ssh("build".to_string())),
+    ] {
+        let parsed: CommandTarget = entry.parse().expect("a known target");
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.to_string(), entry);
+    }
+    for entry in ["", "bogus", "ssh:", "WSL", "wsl:extra"] {
+        let error: String = entry
+            .parse::<CommandTarget>()
+            .expect_err("an unknown target");
+        assert!(
+            error.contains("unknown command target"),
+            "{entry:?}: {error}"
+        );
+    }
+}
+
+/// An entry naming no target the installation can build is refused at startup, where the
+/// operator reads it, rather than surfacing as a session that silently holds nothing.
+#[test]
+fn a_command_target_naming_no_configured_target_is_refused_at_startup() {
+    let targets = r#"
+[shell.ssh.build]
+host = "build.example"
+user = "dev"
+key = "/home/dev/.ssh/id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
+"#;
+    for (command_targets, expected) in [
+        ("[\"ssh:ghost\"]", "names no configured SSH target"),
+        ("[\"bogus\"]", "unknown command target 'bogus'"),
+    ] {
+        let config = resolve_with_config(&format!(
+            "{targets}\n[serve]\ncommand_targets = {command_targets}\n"
+        ));
+        let error = config
+            .validate_command_targets()
+            .expect_err("an entry naming no target must not be accepted");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    resolve_with_config(&format!(
+        "{targets}\n[serve]\ncommand_targets = [\"ssh:build\"]\n"
+    ))
+    .validate_command_targets()
+    .expect("a named target is fine");
+}
+
+/// A served session holds only the SSH targets `[serve].command_targets` names; a session the
+/// launch describes reaches every configured target whatever the list says.
+#[test]
+fn a_served_session_holds_only_the_command_targets_it_is_named() {
+    let mut config = resolve_with_config(
+        r#"
+[shell.ssh.build]
+host = "build.example"
+user = "dev"
+key = "/home/dev/.ssh/id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
+
+[shell.ssh.prod]
+host = "prod.example"
+user = "dev"
+key = "/home/dev/.ssh/id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
+
+[serve]
+command_targets = ["ssh:build"]
+"#,
+    );
+    let keys = |config: &ResolvedConfig| {
+        config
+            .session_ssh()
+            .expect("targets")
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&config), ["build", "prod"]);
+    config.request.profile_named_per_session = true;
+    assert_eq!(keys(&config), ["build"]);
+    config.serve = Some(ServeConfig::default());
+    assert!(keys(&config).is_empty());
+}

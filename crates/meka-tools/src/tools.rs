@@ -257,12 +257,24 @@ pub(crate) fn without_background_flag(input: &serde_json::Value) -> serde_json::
 /// it, else `own`, the level the tool declares. The one spelling of the rule that decides whether
 /// a call runs, for every site that asks: dispatch, the gate, `tool_load`'s listing and the
 /// catalog.
-pub(crate) fn effective_permission(
+pub fn effective_permission(
     overrides: &HashMap<String, Permission>,
     name: &str,
     own: Permission,
 ) -> Permission {
-    overrides.get(name).copied().unwrap_or(own)
+    let required = overrides.get(name).copied().unwrap_or(own);
+    if meka_base::subshell::is_tool(name) {
+        // The managed guest has its own sandbox, but an explicit shell policy applies to both.
+        required.max(
+            overrides
+                .get("shell_execute")
+                .copied()
+                .unwrap_or(Permission::Read)
+                .max(Permission::Read),
+        )
+    } else {
+        required
+    }
 }
 
 /// Splice `background` into one tool's schema.
@@ -820,6 +832,36 @@ pub(crate) fn failure_text(message: impl std::fmt::Display) -> String {
     format!("Tool error: {message}")
 }
 
+/// What a run that stopped its own work saw of the end it asked for.
+///
+/// A cancellation request says what the caller wants; it does not say that the work's processes
+/// are gone. A run that kills a tree and reaps it records that here, and a background task's
+/// outcome is worded from the observation rather than from the request. Shared through
+/// [`ToolContext`], because the run and the caller that stores its outcome are not the same
+/// future.
+#[derive(Debug, Default)]
+pub struct TeardownObservation {
+    observed: std::sync::atomic::AtomicBool,
+    confirmed: std::sync::atomic::AtomicBool,
+}
+
+impl TeardownObservation {
+    /// Record that the work's end was (`true`) or was not (`false`) confirmed.
+    pub fn note(&self, confirmed: bool) {
+        self.confirmed
+            .store(confirmed, std::sync::atomic::Ordering::Relaxed);
+        self.observed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What was recorded, or `None` when the run never got as far as stopping its work.
+    pub fn confirmed(&self) -> Option<bool> {
+        self.observed
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| self.confirmed.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// What a tool call knows about the session it runs in, handed to [`Tool::execute`] by whoever
 /// dispatches it. One per call, and the only way a tool learns any of it: the inline dispatch,
 /// the background spawn, the checkpoint turn and a gate probe each build one, so a tool cannot
@@ -846,6 +888,10 @@ pub struct ToolContext {
     /// The background task this call runs as, when it was detached with `background: true`, so
     /// a tool that starts something long-lived can record it on the task's row.
     pub task_id: Option<String>,
+    /// Where a run that stops its own work records whether it saw that work end, so the caller
+    /// that stores the outcome can word the stop from what happened rather than from the request.
+    /// `None` for a call nothing records an outcome for.
+    pub teardown: Option<Arc<TeardownObservation>>,
 }
 
 impl ToolContext {
@@ -872,6 +918,7 @@ impl ToolContext {
             files: Arc::new(meka_base::ports::Unattended),
             cancellation,
             task_id: None,
+            teardown: None,
         }
     }
 }
@@ -1109,9 +1156,26 @@ fn flatten_tool_text(output: &ToolOutput) -> String {
 /// the primary-parameter table it extends.
 pub fn builtin_code_param(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
-        "shell_execute" => Some(("command", "bash")),
+        "shell_execute" | "subshell_execute" => Some(("command", "bash")),
         _ => None,
     }
+}
+
+/// One command route `shell_execute` offers, kept beside the tool built with it and from the
+/// same values: the selector a call names, the alias it is configured under, and what a call
+/// through it requires. Configuration facts alone — no credentials, no addresses, and nothing
+/// about whether a target answers.
+#[derive(Debug, Clone)]
+pub struct CommandRoute {
+    /// The selector a call names on `shell_execute`: `wsl`, or `ssh` with its `target` value.
+    pub route: &'static str,
+    /// The configured alias: the managed WSL distribution, or the SSH target's name from
+    /// `[shell.ssh]`.
+    pub alias: String,
+    /// The least permission a call through this route takes.
+    pub required_permission: Permission,
+    /// The network setting a call through this route requires; `None` where any setting serves.
+    pub required_network: Option<meka_base::config::Network>,
 }
 
 /// The arguments of a built-in that its reported change already shows: the text a write puts in
@@ -1298,9 +1362,11 @@ fn builtin_primary_key(name: &str) -> Option<&'static str> {
         "scratchpad_merge" => "sources",
         "scratchpad_rename" => "old",
         "session_search" => "query",
-        "shell_execute" => "command",
+        "shell_execute" | "subshell_execute" => "command",
         "skill_delete" | "skill_edit" | "skill_read" | "skill_write" => "name",
         "skill_search" => "pattern",
+        "subshell_close" | "subshell_open" => "handle",
+        "subshell_export" => "paths",
         "tool_load" => "name",
         "tool_search" => "query",
         "web_fetch" => "url",

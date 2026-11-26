@@ -18,6 +18,89 @@ pub(super) fn approval_input(input: &serde_json::Value, detach: bool) -> serde_j
     shown
 }
 
+/// The built-in native file tools a WSL working directory constrains, each with the arguments
+/// its schema resolves against the session's working directory — the only arguments a WSL cwd can
+/// break. One table, kept beside its only reader [`wsl_dispatch_refusal`], so a new path-valued
+/// built-in has one place to join.
+const NATIVE_FILE_PATH_ARGUMENTS: &[(&str, &[&str])] = &[
+    ("file_edit", &["path"]),
+    ("file_find", &["path"]),
+    ("file_read", &["path"]),
+    ("file_search", &["path"]),
+    ("file_write", &["path"]),
+    ("scratchpad_load_file", &["path"]),
+    ("scratchpad_save_file", &["path"]),
+];
+
+/// What a `shell_execute` on its native route meets in a WSL working directory. A call carrying
+/// a `wsl` or `ssh` selector is a managed route, which confines itself, and is never refused here.
+const NATIVE_SHELL_IN_WSL_REFUSAL: &str = "this session's working directory is a WSL directory; \
+    POSIX commands run through `shell_execute`'s `wsl` route or the `subshell_*` tools, and the \
+    native shell cannot run here";
+
+/// What a cwd-relative native file path meets in a WSL working directory: it would be resolved
+/// against a directory the native tools cannot resolve against.
+const RELATIVE_FILE_IN_WSL_REFUSAL: &str = "this session's working directory is a WSL directory; \
+    native file tools cannot resolve relative paths here — use absolute native paths, or the \
+    `subshell_*` tools for the WSL directory";
+
+/// The refusal a call meets while the session's working directory is a WSL directory, or `None`
+/// when the call runs unchanged. The one place the contract is enforced: the prompt states it,
+/// this decides it, and only at command/file dispatch.
+///
+/// A `shell_execute` carrying a `wsl` or `ssh` selector is a managed route and is never refused
+/// here, whether or not the working directory classifies; a native-route `shell_execute` is.
+/// Among the native file tools, a relative path argument is refused, an absolute one runs. A
+/// WSL-looking spelling that classifies as an error is never a native path: there, the native
+/// shell and every native file call are refused outright, absolute arguments included.
+fn wsl_dispatch_refusal(
+    cwd: &std::path::Path,
+    name: &str,
+    input: &serde_json::Value,
+) -> Option<String> {
+    let malformed = match meka_base::paths::WslDirectory::from_run_directory(cwd) {
+        Ok(None) => return None,
+        Ok(Some(_)) => None,
+        Err(reason) => Some(reason),
+    };
+    if name == "shell_execute" {
+        let routed = ["wsl", "ssh"]
+            .iter()
+            .any(|route| input.get(*route).is_some_and(|value| !value.is_null()));
+        if routed {
+            return None;
+        }
+        return Some(match malformed {
+            None => NATIVE_SHELL_IN_WSL_REFUSAL.to_string(),
+            Some(reason) => format!(
+                "this session's working directory ({}) is a WSL-looking path that is not a valid \
+                 WSL directory: {reason}. A WSL-looking path is never a native directory, so the \
+                 native shell cannot run here; fix the working directory, or run POSIX commands \
+                 through `shell_execute`'s `wsl` route or the `subshell_*` tools",
+                cwd.display()
+            ),
+        });
+    }
+    let (_, path_arguments) = NATIVE_FILE_PATH_ARGUMENTS
+        .iter()
+        .find(|(tool, _)| *tool == name)?;
+    match malformed {
+        Some(reason) => Some(format!(
+            "this session's working directory ({}) is a WSL-looking path that is not a valid WSL \
+             directory: {reason}. A WSL-looking path is never a native directory, so native file \
+             tools cannot run here at all; fix the working directory, or use the `subshell_*` tools",
+            cwd.display()
+        )),
+        None => path_arguments.iter().find_map(|argument| {
+            let relative = input
+                .get(*argument)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| !std::path::Path::new(path).is_absolute());
+            relative.then(|| RELATIVE_FILE_IN_WSL_REFUSAL.to_string())
+        }),
+    }
+}
+
 /// What the loop resolved: the call's id, its tool's name and its arguments as the model sent
 /// them.
 pub(super) struct ResolvedCall<'a> {
@@ -344,6 +427,11 @@ impl Agent {
         cancellation: CancellationToken,
         door: CallDoor,
     ) -> meka_tools::ToolOutput {
+        // The very first door: while a working-directory move is mid-flight, no tool start of any
+        // kind may begin against the scope the move is retiring.
+        if let Some(refusal) = self.cells.scope_switch.start_refusal() {
+            return meka_tools::ToolOutput::text(refusal, true);
+        }
         let ResolvedCall {
             tool_call_id,
             name,
@@ -356,6 +444,12 @@ impl Agent {
         // compaction writes as text and never lists.
         if !matches!(door, CallDoor::CheckpointSubmission) {
             self.note_tool_called(name);
+        }
+        // A managed WSL working directory leaves the native shell and cwd-relative native file
+        // paths with nothing honest to resolve against. Decided here, at dispatch, and nowhere
+        // else: the tool catalog and the prompt state the same contract.
+        if let Some(refusal) = wsl_dispatch_refusal(&self.cells.cwd.get(), name, input) {
+            return meka_tools::ToolOutput::text(refusal, true);
         }
         // Read at the enforcement site, so a level cycled or a switch toggled during dispatch
         // means the next call rather than a snapshot captured earlier in the loop.
@@ -458,6 +552,7 @@ impl Agent {
                 files: Arc::clone(&self.cells.files),
                 cancellation,
                 task_id: None,
+                teardown: None,
             })
             .await
         };
@@ -656,7 +751,11 @@ impl Agent {
         // Published for the call's `Asks` and `Files` as well as passed to the tool: a delegated
         // `fs/*` or elicitation must race the token the work runs under, not the session's current
         // turn. See `meka_base::ports::scope_call_cancellation`.
+        // A stop asks for the work to end; the run itself says whether it saw that end. One
+        // observation shared by the start and the run, read when their outcome is recorded.
+        let teardown = Arc::new(meka_tools::TeardownObservation::default());
         let context = |cancellation: CancellationToken| meka_tools::ToolContext {
+            teardown: Some(Arc::clone(&teardown)),
             session_id: Some(session_id),
             tool_call_id: Some(tool_call_id.to_string()),
             prompt_id,
@@ -986,6 +1085,7 @@ pub(super) async fn record_background_outcome(
     task_id: &str,
     status: meka_base::task::TaskStatus,
     outcome: RecordedOutcome,
+    teardown: meka_store::background::Teardown,
 ) {
     let background = store.background_store();
     // The entries go in the write that is guarded on the row still running, so an outcome a stop
@@ -1000,16 +1100,23 @@ pub(super) async fn record_background_outcome(
         async move {
             if entries.is_empty() {
                 background
-                    .finish_background_task(task_id, status, Some(report.clone()), spilled.clone())
+                    .finish_background_task_observed(
+                        task_id,
+                        status,
+                        Some(report.clone()),
+                        spilled.clone(),
+                        teardown,
+                    )
                     .await
             } else {
                 background
-                    .finish_background_task_with_entries(
+                    .finish_background_task_with_entries_observed(
                         task_id,
                         status,
                         report.clone(),
                         spilled.clone(),
                         entries.clone(),
+                        teardown,
                     )
                     .await
             }

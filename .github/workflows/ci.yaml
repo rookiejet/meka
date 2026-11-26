@@ -91,6 +91,14 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      # Cargo has no test target for a build script, so the ELF fixture harness is compiled and
+      # run directly. Without this step a regression in the payload checks passes every gate.
+      - name: Run the build script's fixture harness
+        shell: bash
+        run: |
+          rustc --edition 2024 --test crates/meka-base/build.rs -o "$RUNNER_TEMP/meka-build-tests"
+          "$RUNNER_TEMP/meka-build-tests"
+
       # `--all-targets` builds the dev-dependencies, which turn each crate's `testing` feature on
       # for its product code too, so the step above never lints the configuration that ships.
       - name: Run clippy on what ships

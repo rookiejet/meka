@@ -288,6 +288,10 @@ async fn every_tool_with_arguments_can_show_a_primary_param() {
     }
 
     for name in BUILTIN_TOOL_NAMES {
+        // Shared config can name the guest tools even on hosts that cannot register them.
+        if !cfg!(windows) && meka_base::subshell::is_tool(name) {
+            continue;
+        }
         assert!(
             swept.contains(*name),
             "{name} was never examined: `registry_with_every_builtin` does not register it, so \
@@ -310,7 +314,7 @@ async fn every_tool_with_arguments_can_show_a_primary_param() {
 #[tokio::test]
 async fn only_the_shell_reports_a_failure_as_its_output() {
     let registry = registry_with_every_builtin().await;
-    let reporting: Vec<String> = registry
+    let mut reporting: Vec<String> = registry
         .registered_tool_names()
         .into_iter()
         .filter(|name| {
@@ -319,7 +323,12 @@ async fn only_the_shell_reports_a_failure_as_its_output() {
                 .is_some_and(|tool| tool.reports_failure_as_output())
         })
         .collect();
-    assert_eq!(reporting, vec!["shell_execute".to_string()]);
+    reporting.sort_unstable();
+    assert_eq!(reporting, [
+        "shell_execute",
+        #[cfg(windows)]
+        "subshell_execute",
+    ]);
 }
 
 /// Which built-ins keep their result inline, so the `scratchpad` redirect leaves it there:
@@ -359,6 +368,63 @@ async fn registry_with_every_builtin() -> ToolRegistry {
     let store = Store::for_test().await;
 
     registry.enable_background();
+    #[cfg(windows)]
+    {
+        let directories = meka_base::paths::Directories::new(None, None);
+        let grant = meka_base::paths::WslDirectory::from_run_directory(std::path::Path::new(
+            r"\\wsl.localhost\test-guest\home\project",
+        ))
+        .expect("classify")
+        .expect("a WSL spelling");
+        let target = Arc::new(
+            meka_base::subshell::Target::from_grants(
+                "test-guest",
+                meka_base::subshell::DEFAULT_RUNNER,
+                &[grant],
+                &[],
+                &[],
+                &directories,
+            )
+            .expect("a target"),
+        );
+        let handles = Arc::new(meka_base::subshell::Handles::default());
+        let site = crate::session::ToolSite::for_test();
+        registry
+            .register(Arc::new(shell::SubshellOpenTool {
+                directories: directories.clone(),
+                handles: Arc::clone(&handles),
+                target: Arc::clone(&target),
+                permission: shared_permission_for_test(),
+                required: Permission::Read,
+                site: site.clone(),
+            }))
+            .expect("register subshell_open");
+        registry
+            .register(Arc::new(shell::SubshellExecuteTool {
+                handles: Arc::clone(&handles),
+                target: Arc::clone(&target),
+                permission: shared_permission_for_test(),
+                required: Permission::Read,
+            }))
+            .expect("register subshell_execute");
+        registry
+            .register(Arc::new(shell::SubshellExportTool {
+                handles: Arc::clone(&handles),
+                target: Arc::clone(&target),
+                permission: shared_permission_for_test(),
+                required: Permission::Read,
+                scope: meka_base::workspace::WriteScope::deny_all(&directories),
+                site,
+            }))
+            .expect("register subshell_export");
+        registry
+            .register(Arc::new(shell::SubshellCloseTool {
+                handles,
+                permission: shared_permission_for_test(),
+                required: Permission::Read,
+            }))
+            .expect("register subshell_close");
+    }
     for tool in task_tools::build(
         store.clone(),
         crate::session::ToolSite::for_test(),

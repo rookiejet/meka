@@ -156,7 +156,7 @@ fn retain_broadest(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 ///
 /// Synchronous because both kinds of caller need it: the async fence and the `pre_exec` sandbox
 /// setup, where an `.await` is not available. The cost is a handful of `stat` calls per write.
-pub(crate) fn writable_roots(
+pub fn writable_roots(
     cwd: &SharedCwd,
     roots: &SharedRoots,
     directories: &Directories,
@@ -1328,7 +1328,35 @@ pub fn render_scope_lines(scope: &ScopeLines<'_>) -> String {
     if scope.permission == Permission::None {
         return String::new();
     }
-    let mut lines = format!("Working directory: {}\n", scope.cwd.display());
+    // A managed WSL directory is stated by the POSIX path the guest routes take, with the
+    // contract beside it: the native tools do not resolve relative names through that spelling.
+    let mut lines = match crate::paths::WslDirectory::from_run_directory(scope.cwd) {
+        Ok(None) => format!("Working directory: {}\n", scope.cwd.display()),
+        Ok(Some(wsl)) => {
+            #[cfg(windows)]
+            {
+                format!(
+                    "Working directory: {} (WSL distribution {:?}; Windows spelling `{wsl}`)\n\
+                     This is a managed WSL directory: the native shell and cwd-relative native file \
+                     tools are refused here. Run POSIX commands through `shell_execute`'s `wsl` \
+                     route or the `subshell_*` tools; `/workspace` and `/references/0` in tool \
+                     output are sandbox-local aliases, not host paths.\n",
+                    wsl.guest_path(),
+                    wsl.distribution(),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = wsl;
+                format!("Working directory: {}\n", scope.cwd.display())
+            }
+        }
+        Err(reason) => format!(
+            "Working directory: {}\nThis is not a valid WSL directory: {reason}; execution is \
+             refused in this session.\n",
+            scope.cwd.display()
+        ),
+    };
     let workspace = crate::workspace::additional_workspace_directories(
         scope.cwd,
         scope.roots,
@@ -1744,38 +1772,7 @@ pub(crate) static RUNTIME_DIR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex:
 /// the tree's one answer to what shape a path is in, so everything that produces one goes through
 /// it; [`accept_cwd`] is where a working directory does.
 pub fn strip_verbatim(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        let mut components = path.components();
-        // Rebuilt from the remaining components rather than by trimming the rendered string. A
-        // path is a sequence of `OsStr`s, not text: `to_string_lossy` would replace any unpaired
-        // surrogate in a Windows filename with U+FFFD, and comparing a boundary against a path
-        // that has silently changed is exactly the class of bug this function exists to fix.
-        let designator = match components.next() {
-            Some(Component::Prefix(prefix)) => match prefix.kind() {
-                // An ASCII drive letter by construction, so this part can be built as text.
-                Prefix::VerbatimDisk(letter) => {
-                    Some(std::ffi::OsString::from(format!("{}:", letter as char)))
-                }
-                Prefix::VerbatimUNC(server, share) => {
-                    let mut designator = std::ffi::OsString::from(r"\\");
-                    designator.push(server);
-                    designator.push(r"\");
-                    designator.push(share);
-                    Some(designator)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(designator) = designator {
-            let mut rebuilt = PathBuf::from(designator);
-            rebuilt.extend(components);
-            return rebuilt;
-        }
-    }
-    path
+    crate::fs::strip_verbatim(path)
 }
 
 /// Whether a directory's path is valid Unicode, which a working directory's has to be. The session
@@ -1832,6 +1829,33 @@ pub fn judge_directory(path: &Path) -> Result<PathBuf, String> {
         return Err(NOT_UNICODE.to_string());
     }
     Ok(canonical)
+}
+
+/// The recorded spelling of a classified WSL directory: the one `\\wsl.localhost\<distro>\…` form
+/// a session row persists and every surface re-validates on use.
+pub fn wsl_spelling(directory: &crate::paths::WslDirectory) -> PathBuf {
+    PathBuf::from(directory.to_string())
+}
+
+/// Whether `path` names a session working directory that is there and that [`is_unicode`] holds
+/// for, and its canonical spelling when it does. A WSL share never reaches native
+/// canonicalization: [`crate::paths::WslDirectory`] is the one classifier, its canonical
+/// `\\wsl.localhost\<distro>\…` spelling is the recorded one, and existence is not asked of the
+/// share here. Listing the directory proves nothing about what the runner will admit, and
+/// following Windows resolution could land in a different guest path than the one named.
+pub fn judge_session_directory(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("is not an absolute path".to_string());
+    }
+    if path.as_os_str().to_string_lossy().contains('\0') {
+        return Err("contains a NUL byte".to_string());
+    }
+    match crate::paths::WslDirectory::from_run_directory(path) {
+        Ok(Some(directory)) => return Ok(wsl_spelling(&directory)),
+        Err(reason) => return Err(reason.to_string()),
+        Ok(None) => {}
+    }
+    judge_directory(path)
 }
 
 /// Whether `path` names a directory that can be a workspace root, and its canonical spelling when

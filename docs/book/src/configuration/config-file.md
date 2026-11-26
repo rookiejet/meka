@@ -1077,6 +1077,53 @@ Default: `/var/run/jailbroker.sock`.
 jailbroker_socket = "/var/run/jailbroker.sock"
 ```
 
+### `[shell.wsl]`
+
+Windows only. Configure one trusted WSL 2 distribution. Unset by default; no distribution is
+selected automatically. The table requires `shell.sandbox = true` and is independent of
+`shell.sandbox_backend`, which selects the native Windows sandbox.
+
+```toml
+[shell.wsl]
+distribution = "Ubuntu"
+# runner = "/usr/local/bin/meka-runner"
+```
+
+Use the name from `wsl --list --verbose`, including its exact spelling in a WSL grant path.
+`runner` overrides the absolute Linux path checked for an installed binary; it defaults to
+`/usr/local/bin/meka-runner`. An absent runner selects the bundled copy if one was embedded in the
+Windows build, but a runner that is present and fails the installation checks is an error. A
+`wsl` entry in [`serve.command_targets`](#servecommand_targets) needs this table and a usable
+sandbox; an entry naming no configured target is refused at startup.
+
+### `[shell.ssh]`
+
+Named SSH targets. Each target is one table under `[shell.ssh]`, named by the identifier a command
+route and a memory scope use. Every field but `port` and `certificate` is required, and a target is
+refused at startup when one is missing or ill-formed.
+
+```toml
+[shell.ssh.build]
+host = "build.example.net"
+user = "dev"
+key = "C:\\Users\\me\\.ssh\\id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL0example"
+# port = 22
+# certificate = "C:\\Users\\me\\.ssh\\id_ed25519-cert.pub"
+```
+
+| Field | Description |
+|---|---|
+| `host` | Host name or IP address. |
+| `port` | Optional, the SSH port. Default: 22. |
+| `user` | Remote user name. |
+| `key` | Path to the private key used for authentication. |
+| `host_key` | Required, the server's public key in OpenSSH `<type> <base64>` form, as in a `known_hosts` line. `ssh-ed25519`, `ssh-rsa`, the ECDSA P-256/384/521 types and the FIDO `sk-` types are accepted. |
+| `certificate` | Optional, a client certificate for `key`. It is not proof of the server's identity and does not replace `host_key`. |
+
+The pinned key is presented through a private known-hosts file written for that call. A served
+session reaches a target only where [`serve.command_targets`](#servecommand_targets) names it.
+
 ## `[tools]`: built-in tool filters
 
 The three knobs `[[mcp.servers]]` exposes for MCP tools also apply to Meka's built-in tools (`file_read`, `file_write`, `shell_execute`, etc.) via a top-level `[tools]` table. MCP per-server filtering is separate from this and keeps its own namespaces; this block only affects the built-ins.
@@ -1954,6 +2001,25 @@ scopes = [
 ```
 
 Scopes are flat: `memory:r` does not imply `memory:w`, and neither implies the other. See the [HTTP API scope table](../usage/http-api.md#scopes) for what each permits. A scope Meka does not have, a typo like `sessions:write` among them, is a startup **error** that names the scopes there are.
+
+### `serve.command_targets`
+
+Command targets a served session may reach: `wsl`, the [managed WSL execution target](#shellwsl),
+or `ssh:<name>`, one [`[shell.ssh.<name>]`](#shellssh) target.
+
+| Type | Default |
+|------|---------|
+| `array` of `string` | `[]` |
+
+```toml
+[serve]
+command_targets = ["wsl", "ssh:build"]
+```
+
+A session you launch yourself (the screen, a one-shot run, `meka acp`) reaches every configured
+target whatever this list says. The list exists because a served session's clients attach to a
+standing server rather than launching Meka, so the process's command targets reach them only where
+you name them. An entry naming no configured target is refused at startup.
 
 ### `[[serve.webhooks]]`
 

@@ -51,6 +51,8 @@ async fn add_force_without_a_body_keeps_the_existing_one() {
 
         source: None,
 
+        scope: None,
+
         expires: None,
 
         verified: false,
@@ -88,6 +90,8 @@ async fn add_refuses_an_existing_name_without_force() {
         references: &[],
 
         source: None,
+
+        scope: None,
 
         expires: None,
 

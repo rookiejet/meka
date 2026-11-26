@@ -4,6 +4,88 @@
 
 use std::path::{Path, PathBuf};
 
+/// A directory in a WSL distribution. The guest path is POSIX text, not a Windows `PathBuf`, so
+/// comparison and resolution cannot accidentally follow Win32 path rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WslDirectory {
+    distribution: String,
+    guest_path: String,
+}
+
+impl WslDirectory {
+    /// The distribution the directory belongs to.
+    pub fn distribution(&self) -> &str {
+        &self.distribution
+    }
+
+    /// The exact POSIX path of the directory inside the distribution.
+    pub fn guest_path(&self) -> &str {
+        &self.guest_path
+    }
+
+    /// Recognize WSL aliases on Windows without consulting the UNC provider or starting a distro.
+    /// An invalid path in either alias is an error, never a native path.
+    pub fn from_run_directory(path: &Path) -> Result<Option<Self>, &'static str> {
+        if !cfg!(windows) {
+            return Ok(None);
+        }
+        Self::from_explorer_path(path)
+    }
+
+    fn from_explorer_path(path: &Path) -> Result<Option<Self>, &'static str> {
+        // Recognize the ASCII namespace even if a later path component is not Unicode. A lossy
+        // conversion is sufficient only for that test; it must never supply a guest path.
+        let displayed = path.to_string_lossy();
+        let separators = ['\\', '/'];
+        let rest = displayed.trim_start_matches(separators);
+        if displayed.len() - rest.len() < 2 {
+            return Ok(None);
+        }
+        let mut components = rest.split(separators);
+        let server = match components.next() {
+            Some("?" | ".") => match components.next() {
+                Some(namespace) if namespace.eq_ignore_ascii_case("unc") => components.next(),
+                _ => None,
+            },
+            server => server,
+        };
+        if !server.is_some_and(|server| {
+            server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$")
+        }) {
+            return Ok(None);
+        }
+        if path.to_str().is_none() || displayed.chars().any(char::is_control) {
+            return Err("WSL paths must be Unicode and contain no control characters");
+        }
+        let distribution = components
+            .next()
+            .filter(|name| !matches!(*name, "" | "." | ".."))
+            .ok_or("a WSL path must name a distribution")?;
+        let components: Vec<_> = components.filter(|part| !part.is_empty()).collect();
+        if components.is_empty() {
+            return Err("a WSL path must name a directory below the distribution root");
+        }
+        if components.iter().any(|part| matches!(*part, "." | "..")) {
+            return Err("WSL paths must not contain `.` or `..` components");
+        }
+        Ok(Some(Self {
+            distribution: distribution.to_owned(),
+            guest_path: format!("/{}", components.join("/")),
+        }))
+    }
+}
+
+impl std::fmt::Display for WslDirectory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            r"\\wsl.localhost\{}{}",
+            self.distribution,
+            self.guest_path.replace('/', "\\"),
+        )
+    }
+}
+
 /// Expand a leading `~` or `~/` in a user-supplied path to the home directory.
 ///
 /// Returns `None` only when a tilde needs the home directory but it cannot be determined, which the

@@ -34,6 +34,7 @@ use super::{
     },
     observer::{Observer, Subscription},
     tree::RunsStopped,
+    view::CommandRouteView,
 };
 
 /// Where the session's task sends a command's answer.
@@ -969,4 +970,7 @@ pub struct ToolEntry {
     pub permission: Permission,
     /// Whether the model is offered it only once it loads it.
     pub deferred: bool,
+    /// The command routes a `shell_execute` entry offers, omitted on every other tool and on
+    /// one with no configured route.
+    pub routes: Option<Vec<CommandRouteView>>,
 }

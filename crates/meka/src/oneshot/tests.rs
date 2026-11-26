@@ -471,6 +471,29 @@ impl Fixture {
             .expect("the store opens again")
     }
 
+    /// A new runtime over the same installation, as a later run would open it: taking the
+    /// session's lease again is what retires the rows whose owner is gone.
+    async fn reopen(&self) -> Runtime {
+        let config = ResolvedConfig::resolve(
+            meka_base::config::CliOverrides::default(),
+            &meka_base::config::Environment::default(),
+            &self.directories,
+        );
+        let (mut setup, _) = setup(config);
+        setup.clock = clock();
+        setup.providers = Some({
+            let provider = Arc::clone(&self.provider);
+            Arc::new(move |_| Arc::clone(&provider) as Arc<dyn meka_provider::Provider>)
+        });
+        setup.tools = vec![Arc::new(meka_tools::DetachableForTest(
+            Arc::clone(&self.build) as Arc<dyn meka_tools::Tool>,
+        ))];
+        within(Runtime::open(setup))
+            .await
+            .expect("the runtime opens again")
+            .runtime
+    }
+
     /// The one turn of the one session, and its one task's row when it has one.
     async fn only_turn(&self) -> (TurnRecord, Option<meka_base::task::BackgroundTask>) {
         let store = self.store().await;
@@ -616,8 +639,9 @@ async fn the_first_press_stops_the_turn_it_finds() {
 }
 
 /// A first press with no turn running stops nothing itself: here it ends the wait at exit, and
-/// the task is stopped by the release, recorded interrupted. It is the ladder's first rung all the
-/// same: two more, during the release, leave at once, past a run that ignores its stop.
+/// the task's release records a stop whose owner leaves before it can answer. It is the ladder's
+/// first rung all the same: two more, during the release, leave at once, past a run that ignores
+/// its stop. A later open retires the unanswered row as interrupted.
 #[tokio::test(start_paused = true)]
 async fn a_first_press_with_no_turn_running_stops_nothing_and_climbs_the_ladder() {
     let (logged, _guard) = logged();
@@ -634,6 +658,7 @@ async fn a_first_press_with_no_turn_running_stops_nothing_and_climbs_the_ladder(
     })
     .await;
     assert!(interrupted(&left), "{left:?}");
+    drop(left);
     let text = logged.text();
     assert!(
         text.contains("WARN meka::oneshot: interrupted"),
@@ -642,9 +667,34 @@ async fn a_first_press_with_no_turn_running_stops_nothing_and_climbs_the_ladder(
     assert!(!text.contains("did not stop in time"), "{text}");
     let (_, task) = fixture.only_turn().await;
     assert_eq!(
-        task.map(|task| task.status),
-        Some(meka_base::task::TaskStatus::Interrupted),
-        "{text}"
+        task.as_ref().map(|task| task.status),
+        Some(meka_base::task::TaskStatus::Stopping),
+        "the release records the stop, not an outcome: {text}"
+    );
+
+    let store = fixture.store().await;
+    let session_id = store
+        .last_session_id(None)
+        .await
+        .expect("the sessions read")
+        .expect("a session");
+    let runtime = fixture.reopen().await;
+    within(runtime.session(session_id).status())
+        .await
+        .expect("the session opens again");
+    let swept = store
+        .background_store()
+        .list_background_tasks(session_id)
+        .await
+        .expect("the tasks read");
+    assert_eq!(swept.len(), 1, "one task to retire: {swept:?}");
+    assert_eq!(swept[0].status, meka_base::task::TaskStatus::Interrupted);
+    assert!(
+        swept[0]
+            .outcome
+            .as_deref()
+            .is_some_and(|outcome| outcome.contains("local teardown is unconfirmed")),
+        "an unanswered stop cannot claim its teardown: {swept:?}"
     );
 }
 

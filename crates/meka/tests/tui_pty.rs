@@ -259,13 +259,13 @@ impl PreparedExec {
             // The screen says the startup ones itself, under its own crate root (`meka_tui`): a
             // directive naming that target would take the screen module's debug lines with it, and
             // `/log` is asserted to hold them, so `meka=error` holds every Meka warning off the
-            // transcript and the three `warn` directives hand back the ones a test draws as a row.
+            // transcript and the `warn` directives hand back the ones a test draws as a row.
             // The screen's filter adds `meka=debug` for that same target, which replaces
             // `meka=error` there, so `/log` still keeps every line.
             .env(
                 "RUST_LOG",
                 "warn,meka_base::sandbox=error,meka=error,meka_runtime::assembly=warn,\
-                 meka_base::workspace=warn,meka_base::config=warn,\
+                 meka_agent::turn=warn,meka_base::workspace=warn,meka_base::config=warn,\
                  rmcp::transport::common::client_side_sse=error,rmcp::transport::worker=off",
             );
         install.env(&mut command);
