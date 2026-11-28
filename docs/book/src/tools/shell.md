@@ -91,7 +91,8 @@ executable on the distro's root ext filesystem, owned by root with no setuid or 
 The path may not contain symlinks or components writable by group or others. A present but
 untrusted or failing runner is an error, not a reason to try a different binary.
 
-The runner speaks a versioned protocol, currently version 6. Protocol 6 frames command stdout
+The runner speaks a versioned protocol, currently version 8. Protocol 8 masks the private
+directories a grant contains inside the sandbox; protocol 6 frames command stdout
 and stderr on the runner's stdout together with `started`, `stopped` and `done` control frames,
 so no raw command byte can be mistaken for a teardown proof; protocol 5 made staging and export
 runner-owned typed transfers; protocol 4 changed the hello line and the request shape. An
@@ -151,11 +152,14 @@ trusted.
 With `scratch` instead of `working_directory`, the handle runs over a private directory the
 guest creates under `/var/tmp/meka-scratch` rather than over a live tree. `source` names the
 directory to snapshot into it: a Windows path beneath one of the session's workspace roots, or
-a granted WSL directory. A Windows grant naming a drive root or one that overlaps Meka's private
-directories is refused before a scratch opens. The snapshot is one typed transfer. A guest source
+a granted WSL directory. A Windows grant naming a drive root or one inside Meka's private
+directories is refused before a scratch opens; a grant that merely contains them opens with the
+private directories masked, as the native sandboxes hide them under a root at `$HOME`. The
+snapshot is one typed transfer. A guest source
 is walked by the runner itself: it opens every source directory and file, records each entry's
 length, modification time and SHA-256 digest, and refuses links, hard links and mount crossings
-while it copies. A Windows source is walked by the host under its native read fence and uploaded
+while it copies. A masked directory is carried as an empty directory — the view its mask gives
+the sandboxed shell — and never walked into. A Windows source is walked by the host under its native read fence and uploaded
 to the guest instead: every file is read through the handle it is identified at, to exactly the
 length it announced, and a file that changed, grew, or took another name while it was read refuses
 the snapshot. The runner writes what arrived into the workspace and refuses any file whose bytes

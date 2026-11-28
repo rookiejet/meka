@@ -83,12 +83,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The managed WSL runner speaks protocol version 7: a command's start is authorized by a permit
+- The managed WSL runner speaks protocol version 8: a command's start is authorized by a permit
   exchange, every control frame names the operation it belongs to, snapshot staging and export
   travel on runner-owned typed transfers behind a start gate before the sandbox forks a command,
   and no raw command byte can be read as a teardown acknowledgement. A runner of another version
   is refused at the first exchange with both versions named; install the matching Linux `meka`
   binary under the configured runner path, or remove it so the bundled runner deploys.
+- The working directory counts as a derived Windows grant for the managed WSL target: a plain
+  run launched from a directory gets the `subshell_*` tools without naming a directory flag. A
+  working directory that is not a drive-absolute Windows directory, that lies inside Meka's
+  private directories, or that would overlap an explicit grant grants nothing and warns instead
+  of refusing the run.
+- A Windows-backed grant at or under one of Meka's private directories is refused as before, but
+  a grant that merely contains one is now admitted with the contained directory masked: the
+  guest hides it behind its own tmpfs and pins its ancestors as mount points, so no command can
+  rename the store out from under the mask. Stage snapshots and exports carry a masked directory
+  as an empty directory — the view its mask gives the sandboxed shell — and a copy source that
+  names one is refused.
 - WSL directory grants do not apply to native Windows tools.
 - `subshell_export` takes no `overwrite` option and writes to fresh destination names only: a
   name that already exists is refused when the plan is made, before any temporary is created.

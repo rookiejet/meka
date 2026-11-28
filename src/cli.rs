@@ -135,6 +135,13 @@ pub(crate) enum Command {
         writable: Vec<std::path::PathBuf>,
         #[arg(long)]
         read_only: Vec<std::path::PathBuf>,
+        /// A pinned ancestor under a mounted root, held in place so no command can rename a
+        /// masked directory out from under its mask (repeatable)
+        #[arg(long)]
+        pin: Vec<std::path::PathBuf>,
+        /// A masked directory under a mounted root, hidden behind its own tmpfs (repeatable)
+        #[arg(long)]
+        mask: Vec<std::path::PathBuf>,
         #[arg(last = true, required = true)]
         script: String,
     },

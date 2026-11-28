@@ -61,8 +61,8 @@ cargo build --release
 
 Windows release builds bundle two Linux executables — the runner, and the `meka-wsl-loader` that
 deploys it — so [managed WSL](../tools/shell.md#subshell_open--subshell_execute--subshell_export--subshell_close)
-works on a guest with no runner installed. Both are built from the same tree and speak runner
-protocol 5. A Windows build from source carries them only when
+works on a guest with no runner installed. Both are built from the same tree and speak the same
+runner protocol as it. A Windows build from source carries them only when
 **both** `MEKA_WSL_RUNNER` and `MEKA_WSL_LOADER` are set, each naming a Linux x86-64 ELF executable.
 A statically linked musl build — a static-pie executable without an `INTERP` program header naming
 a loader the guest may not have — is the supported shape. Build the pair for x86-64 Linux first —

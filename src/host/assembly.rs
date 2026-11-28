@@ -888,7 +888,8 @@ pub(crate) async fn build_session_agent(
     if let Some(name) = &project {
         shared.store.require_project(name).await?;
     }
-    let agent_options = session_agent_options(shared, &cwd.get(), &resolved);
+    let session_cwd = cwd.get();
+    let agent_options = session_agent_options(shared, &session_cwd, &resolved);
     let mut cells = SessionCells::new(
         shared_permission,
         cwd,
@@ -902,7 +903,9 @@ pub(crate) async fn build_session_agent(
     );
     #[cfg(windows)]
     {
-        let wsl = shared.config.managed_wsl()?;
+        // The session's own working directory is the derived grant's source, not the process's:
+        // a client that names a directory per session (ACP) derives from what it named.
+        let wsl = shared.config.managed_wsl(Some(&session_cwd))?;
         // What a target's grants are made of decides whether `read` can open it at all, so it is
         // recorded with the target rather than re-derived from the configuration later.
         let needs_workspace = wsl.is_some() && shared.config.managed_wsl_needs_workspace();

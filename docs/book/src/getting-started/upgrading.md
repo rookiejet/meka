@@ -19,9 +19,12 @@ and require a configured `[shell.wsl]`
 target. Alternatively, run Meka inside the distribution and pass Linux directory paths.
 The default installed runner path is `/usr/local/bin/meka-runner`; Windows release builds can
 run their bundled copy when that file is absent. An explicit `runner` path is still accepted.
-**Breaking:** The runner speaks protocol version 7. A runner installed by an earlier Meka speaks an older
+**Breaking:** The runner speaks protocol version 8. A runner installed by an earlier Meka speaks an older
 version and is refused at the first exchange, with both versions named, rather than run under a
-protocol it does not follow; replace it with the matching Linux `meka` binary. Protocol 7 frames a
+protocol it does not follow; replace it with the matching Linux `meka` binary. Protocol 8 carries
+the private directories a grant masks along with the grant: the guest hides each behind its own
+tmpfs and pins its ancestors, and stage snapshots and exports carry a masked directory as an
+empty directory. Protocol 7 frames a
 command's stdout and stderr on the runner's output beside `ready`, `started`, `stopped` and `done`
 control frames, every frame naming its operation, and authorizes the start with one permit line the
 host commits under the session's live permission. It builds on protocol 6's runner-owned staging and

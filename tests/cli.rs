@@ -1279,6 +1279,29 @@ fn a_managed_wsl_catalog_follows_the_shell_tool_policy() {
             assert_eq!(guest["enabled"], enabled, "{policy}: {guest}");
         }
     }
+    // The working directory alone is a derived grant: a plain run from an ordinary directory
+    // lists the tools even when it names no directory flag.
+    install.write_config(TEST_WSL_TARGET);
+    let listed = json_stdout(run_isolated(&install, &[
+        "tool", "list", "--format", "json",
+    ]));
+    for name in [
+        "subshell_close",
+        "subshell_execute",
+        "subshell_export",
+        "subshell_open",
+    ] {
+        assert!(
+            listed["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name),
+            "{name} must be listed from the working directory alone"
+        );
+    }
+    // Without a managed target, nothing derives at all.
+    install.write_config("");
     let listed = json_stdout(run_isolated(&install, &[
         "tool", "list", "--format", "json",
     ]));
