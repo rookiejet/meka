@@ -143,10 +143,10 @@ async fn guest_subshell_command_is_confined_to_its_lease() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(hello, "MEKA-RUNNER 1\n");
+        assert_eq!(hello, "MEKA-RUNNER 2\n");
         let timeout_ms = if status == Some(124) { 900 } else { 5_000 };
         let request = serde_json::json!({
-            "version": 1, "op": format!("{:032x}", timeout_ms),
+            "version": 2, "op": format!("{:032x}", timeout_ms),
             "access": access, "working_directory": workspace,
             "workspace": [], "readable": [reference], "timeout_ms": timeout_ms, "script": script,
         });
@@ -233,7 +233,7 @@ async fn guest_subshell_command_is_confined_to_its_lease() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(hello, "MEKA-RUNNER 1\n");
+    assert_eq!(hello, "MEKA-RUNNER 2\n");
     let stale = serde_json::json!({
         "version": 6, "op": "0123456789abcdef0123456789abcdef",
         "access": "workspace", "working_directory": workspace,
@@ -1279,6 +1279,29 @@ fn a_managed_wsl_catalog_follows_the_shell_tool_policy() {
             assert_eq!(guest["enabled"], enabled, "{policy}: {guest}");
         }
     }
+    // The working directory alone is a derived grant: a plain run from an ordinary directory
+    // lists the tools even when it names no directory flag.
+    install.write_config(TEST_WSL_TARGET);
+    let listed = json_stdout(run_isolated(&install, &[
+        "tool", "list", "--format", "json",
+    ]));
+    for name in [
+        "subshell_close",
+        "subshell_execute",
+        "subshell_export",
+        "subshell_open",
+    ] {
+        assert!(
+            listed["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name),
+            "{name} must be listed from the working directory alone"
+        );
+    }
+    // Without a managed target, nothing derives at all.
+    install.write_config("");
     let listed = json_stdout(run_isolated(&install, &[
         "tool", "list", "--format", "json",
     ]));

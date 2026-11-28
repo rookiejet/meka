@@ -2589,21 +2589,32 @@ fn snapshot_stage_tree(
 ) -> std::result::Result<StageSnapshot, String> {
     verify_native_ancestors(root)?;
     check_real_directory(root)?;
+    // The walk's joined names are compared against Meka's private directories, so the walk starts
+    // from the canonical spelling: nothing below may cross a reparse point (the walk refuses each
+    // one), which makes every name joined beneath this root canonical as well.
+    let root = crate::fs::strip_verbatim(
+        std::fs::canonicalize(root)
+            .map_err(|error| format!("cannot resolve {}: {error}", root.display()))?,
+    );
+    let private = crate::fs::private_directories();
     let mut snapshot = StageSnapshot {
         entries: Vec::new(),
         payload: Vec::new(),
     };
-    snapshot_directory(root, &mut Vec::new(), quota_bytes, &mut snapshot)?;
+    snapshot_directory(&root, &mut Vec::new(), quota_bytes, &private, &mut snapshot)?;
     Ok(snapshot)
 }
 
 /// The walk itself: one directory's names in a stable order, each entry judged on the metadata of
-/// the object its name resolved to, never on the name alone.
+/// the object its name resolved to, never on the name alone. A directory under one of Meka's own
+/// is carried as an empty directory — the view its mask gives the sandboxed shell — and never
+/// walked into.
 #[cfg(windows)]
 fn snapshot_directory(
     directory: &std::path::Path,
     relative: &mut Vec<String>,
     quota_bytes: u64,
+    private: &[std::path::PathBuf],
     snapshot: &mut StageSnapshot,
 ) -> std::result::Result<(), String> {
     use std::os::windows::fs::MetadataExt as _;
@@ -2655,6 +2666,27 @@ fn snapshot_directory(
             )
         })?;
         let (modified_secs, modified_nanos) = crate::subshell::system_time_parts(modified);
+        // A masked path is carried as the empty directory the sandboxed shell sees behind its
+        // mask; the store the mask hides is read by no walk.
+        let hidden = {
+            let text = child.to_string_lossy();
+            private.iter().any(|directory| {
+                crate::subshell::windows_beneath(&text, &directory.to_string_lossy())
+            })
+        };
+        if hidden {
+            snapshot.entries.push(crate::subshell::TransferEntry {
+                root: 0,
+                path,
+                len: 0,
+                modified_secs,
+                modified_nanos,
+                digest: crate::subshell::digest_hex(&empty_digest()),
+                directory: true,
+            });
+            relative.pop();
+            continue;
+        }
         if metadata.is_dir() {
             check_real_directory(&child)?;
             snapshot.entries.push(crate::subshell::TransferEntry {
@@ -2666,7 +2698,7 @@ fn snapshot_directory(
                 digest: crate::subshell::digest_hex(&empty_digest()),
                 directory: true,
             });
-            snapshot_directory(&child, relative, quota_bytes, snapshot)?;
+            snapshot_directory(&child, relative, quota_bytes, private, snapshot)?;
         } else if metadata.is_file() {
             let len = metadata.len();
             // A declared length past any one budget is refused before the copy allocates or
@@ -3632,6 +3664,7 @@ fn plan_export(
     if paths.is_empty() {
         return Err(subshell_error(SUBSHELL_EXPORT, "no paths to export"));
     }
+    let private = crate::fs::private_directories();
 
     let mut plan = ExportPlan {
         root: destination.clone(),
@@ -3649,7 +3682,7 @@ fn plan_export(
                 subshell_error(SUBSHELL_EXPORT, format!("not a file name: {path:?}"))
             })?;
             let target = destination.join(name);
-            collect_export(&source, &target, &mut plan)?;
+            collect_export(&source, &target, &private, &mut plan)?;
         } else {
             let source = guest_export_source(handle, path)?;
             plan.guest_sources.push(source);
@@ -4257,6 +4290,20 @@ fn export_source(handle: &crate::subshell::Handle, path: &str) -> Result<std::pa
                 ),
             ));
         }
+        // A copy source may never name Meka's own directories. The sandboxed shell sees them
+        // masked, so what it can name here is what an empty directory would be; the store behind
+        // one is read by nothing that exports.
+        let canonical = crate::fs::strip_verbatim(canonical);
+        let canonical_text = canonical.to_string_lossy();
+        for directory in crate::fs::private_directories() {
+            let directory = directory.to_string_lossy();
+            if crate::subshell::windows_beneath(&canonical_text, &directory) {
+                return Err(subshell_error(
+                    SUBSHELL_EXPORT,
+                    format!("{path:?} is inside Meka's private directory; nothing is read from it"),
+                ));
+            }
+        }
         return Ok(native);
     }
     Err(subshell_error(
@@ -4454,11 +4501,14 @@ fn planned_destination(target: &std::path::Path) -> Result<()> {
 }
 
 /// Add one source subtree to the plan: the files to copy and the directories to create, refusing
-/// any entry that is a symlink and any destination name already taken.
+/// any entry that is a symlink and any destination name already taken. A path under one of
+/// Meka's own directories is carried as the empty directory its mask gives the sandboxed shell,
+/// and never walked into: the store behind the mask is exported by nothing.
 #[cfg(windows)]
 fn collect_export(
     source: &std::path::Path,
     target: &std::path::Path,
+    private: &[std::path::PathBuf],
     plan: &mut ExportPlan,
 ) -> Result<()> {
     let name = target.file_name().ok_or_else(|| {
@@ -4483,6 +4533,24 @@ fn collect_export(
                 source.display()
             ),
         ));
+    }
+    // Judged on the canonical spelling: the walk's own names are the operator's, and a short or
+    // differently-cased spelling must not carry a walk past the mask.
+    let canonical = std::fs::canonicalize(source).map_err(|error| {
+        subshell_error(
+            SUBSHELL_EXPORT,
+            format!("cannot resolve {}: {error}", source.display()),
+        )
+    })?;
+    let canonical = crate::fs::strip_verbatim(canonical)
+        .to_string_lossy()
+        .into_owned();
+    if private
+        .iter()
+        .any(|directory| crate::subshell::windows_beneath(&canonical, &directory.to_string_lossy()))
+    {
+        plan.directories.push(target.to_owned());
+        return Ok(());
     }
     if !metadata.is_dir() {
         if !metadata.is_file() {
@@ -4528,7 +4596,12 @@ fn collect_export(
                 format!("cannot read {}: {error}", source.display()),
             )
         })?;
-        collect_export(&entry.path(), &target.join(entry.file_name()), plan)?;
+        collect_export(
+            &entry.path(),
+            &target.join(entry.file_name()),
+            private,
+            plan,
+        )?;
     }
     Ok(())
 }
@@ -10028,6 +10101,43 @@ mod tests {
         assert_eq!(
             snapshot.entries[0].parsed_digest().expect("a digest"),
             alpha
+        );
+    }
+
+    /// A stage snapshot carries a directory under one of Meka's own as the empty directory its
+    /// mask gives the sandboxed shell, and never walks into it: the store the mask hides is
+    /// staged by no walk.
+    #[cfg(windows)]
+    #[test]
+    fn a_stage_snapshot_carries_a_masked_directory_as_empty() {
+        let base = tempfile::tempdir().expect("source");
+        std::fs::create_dir(base.path().join("store")).expect("the masked directory");
+        std::fs::write(base.path().join("store").join("meka.db"), b"secret").expect("a secret");
+        std::fs::write(base.path().join("visible.txt"), b"alpha").expect("a file");
+        let private = vec![crate::fs::strip_verbatim(
+            std::fs::canonicalize(base.path().join("store")).expect("canonical"),
+        )];
+        // The walk's contract is the canonical spelling of its root — what `snapshot_stage_tree`
+        // guarantees — so the names it joins land on the spelling the private list carries.
+        let root =
+            crate::fs::strip_verbatim(std::fs::canonicalize(base.path()).expect("canonical"));
+        let mut snapshot = StageSnapshot {
+            entries: Vec::new(),
+            payload: Vec::new(),
+        };
+        snapshot_directory(&root, &mut Vec::new(), 1024 * 1024, &private, &mut snapshot)
+            .expect("the tree is snapshotted");
+        assert_eq!(
+            snapshot
+                .entries
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.directory))
+                .collect::<Vec<_>>(),
+            vec![("store", true), ("visible.txt", false)]
+        );
+        assert_eq!(
+            snapshot.payload, b"alpha",
+            "the masked store is read by no walk"
         );
     }
 

@@ -104,6 +104,8 @@ fn main() -> anyhow::Result<()> {
             start_descriptor,
             writable,
             read_only,
+            pin,
+            mask,
             script,
         }) => {
             let error = crate::sandbox::wsl_guest::run_command(
@@ -111,6 +113,8 @@ fn main() -> anyhow::Result<()> {
                 *start_descriptor,
                 writable,
                 read_only,
+                pin,
+                mask,
                 script,
             );
             eprintln!("meka subshell-command: {error:#}");

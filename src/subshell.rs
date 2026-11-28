@@ -22,10 +22,12 @@ use crate::paths::WslDirectory;
 use crate::permission::Permission;
 
 /// The wire version. One exact-version bump carries the coordinated wire changes: the
-/// READY/permit/ACK command handshake with its operation identifier, typed export sources, and
-/// the shared budget table. There is no legacy fallback: an installed runner that speaks any other
-/// version is refused before a request is written, never trusted to mix shapes with this one.
-pub(crate) const VERSION: u32 = 1;
+/// READY/permit/ACK command handshake with its operation identifier, typed export sources,
+/// the shared budget table, and anything that changes what a request may carry. There is no
+/// legacy fallback: an installed runner that speaks any other version is refused before a
+/// request is written, never trusted to mix shapes with this one, so a provisioned runner that
+/// predates a change fails closed rather than executing under rules it does not know.
+pub(crate) const VERSION: u32 = 2;
 /// Hello precedes the request so an unrelated installed executable never receives it.
 pub(crate) fn hello() -> String {
     format!("MEKA-RUNNER {VERSION}\n")
@@ -174,15 +176,24 @@ pub(crate) enum MountRoot {
     Windows(WindowsRoot),
 }
 
-/// A Windows-backed mount: the directory as the operator's grant spelled it, and the name of the
-/// proof file the host dropped into it for this request. The runner resolves the guest view from
-/// its own mount table and refuses the mount unless the proof is a regular file in exactly that
-/// view, so a wrong translation fails closed instead of mounting some other directory.
+/// A Windows-backed mount: the directory as the operator's grant spelled it, the name of the
+/// proof file the host dropped into it for this request, and the private directories inside it
+/// that must stay unreachable. The runner resolves the guest view from its own mount table and
+/// refuses the mount unless the proof is a regular file in exactly that view, so a wrong
+/// translation fails closed instead of mounting some other directory.
+///
+/// `masks` are relative component paths beneath the root: Meka's own configuration and credential
+/// store, which live under some grants (a root at `$HOME` contains them). The native sandboxes
+/// hide such a directory under a root that contains it rather than refusing the root
+/// (`workspace::is_masked_root`), and the guest does the same: the runner masks each one behind
+/// tmpfs and pins its ancestors so no command can rename the directory out from under the mask.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WindowsRoot {
     pub(crate) windows: String,
     pub(crate) proof: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) masks: Vec<Vec<String>>,
 }
 
 /// The proof file name's prefix, and how much lowercase hex follows it: a fresh name per request,
@@ -258,6 +269,19 @@ pub(crate) fn is_normalized_guest_path(text: &str) -> bool {
 }
 
 impl MountRoot {
+    /// The private directories masked inside this root, as relative component paths. A guest root
+    /// carries none: the guest refuses its own private directories as roots outright instead.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "the guest's mount walk reads it")
+    )]
+    pub(crate) fn masks(&self) -> &[Vec<String>] {
+        match self {
+            MountRoot::Guest(_) => &[],
+            MountRoot::Windows(root) => &root.masks,
+        }
+    }
+
     /// The shape the wire may carry: a guest source is a normalized absolute Linux path, a Windows
     /// source a normalized drive-absolute path with a well-formed proof name. The guest resolves
     /// and proves the directory itself; this is only what may travel at all.
@@ -277,6 +301,21 @@ impl MountRoot {
                     root.windows
                 );
                 ensure!(is_proof_name(&root.proof), "invalid mount proof name");
+                for mask in &root.masks {
+                    ensure!(
+                        !mask.is_empty() && mask.len() <= MAX_TRANSFER_DEPTH,
+                        "invalid Windows mount mask depth"
+                    );
+                    for component in mask {
+                        ensure!(
+                            !component.is_empty()
+                                && !matches!(component.as_str(), "." | "..")
+                                && !component.contains(['\\', '/', '\0'])
+                                && !component.chars().any(char::is_control),
+                            "invalid Windows mount mask component: {component:?}"
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -1314,6 +1353,44 @@ pub(crate) fn windows_beneath(path: &str, root: &str) -> bool {
     path == root || path.starts_with(&format!("{root}\\"))
 }
 
+/// The components of `path` beneath the Windows `root`, or `None` when it is not beneath it.
+/// Compared the way Windows names a tree, so the on-disk spelling one side canonicalized matches
+/// the other's even where the case differs. The root itself yields `None`: a mask names something
+/// strictly inside a mount, never the mount itself.
+#[cfg(windows)]
+fn windows_relative(root: &str, path: &str) -> Option<Vec<String>> {
+    let fold = |text: &str| text.to_lowercase();
+    let mut root_parts = root.split(['\\', '/']).filter(|part| !part.is_empty());
+    let mut path_parts = path.split(['\\', '/']).filter(|part| !part.is_empty());
+    for expected in root_parts.by_ref() {
+        let actual = path_parts.next()?;
+        if fold(actual) != fold(expected) {
+            return None;
+        }
+    }
+    let relative: Vec<String> = path_parts.map(str::to_owned).collect();
+    (!relative.is_empty()).then_some(relative)
+}
+
+/// Whether `relative`, as components beneath some mount, is at or beneath one of the `masks`.
+/// The comparison is the Windows one (case-insensitive): both spellings name a Windows tree, and
+/// the guest walk and the host's canonicalization need not agree on case to name the same
+/// directory. Used by the walks that copy a Windows tree out, where a masked directory is carried
+/// as an empty directory — the same view the sandboxed shell has of it.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "the guest's stage walk matches by components")
+)]
+pub(crate) fn mask_covers(masks: &[Vec<String>], relative: &[String]) -> bool {
+    masks.iter().any(|mask| {
+        mask.len() <= relative.len()
+            && mask
+                .iter()
+                .zip(relative)
+                .all(|(masked, actual)| masked.to_lowercase() == actual.to_lowercase())
+    })
+}
+
 /// Whether `path`, in the spelling its kind uses, is at or below the grant `root`. A guest path is
 /// only ever checked against a guest grant and a Windows path against a Windows grant, since the
 /// two spellings name different trees.
@@ -1349,7 +1426,7 @@ fn relative_beneath(root: &str, path: &str) -> Option<Vec<String>> {
 }
 
 /// Refuse a Windows-backed grant that must not become a guest mount, and return the canonical
-/// directory it names.
+/// directory it names beside the masks it needs.
 ///
 /// The proof a request drops in the root shows only that the guest resolved *this* directory. It
 /// says nothing about whether the directory is one the native sandbox masks: the guest checks its
@@ -1357,8 +1434,17 @@ fn relative_beneath(root: &str, path: &str) -> Option<Vec<String>> {
 /// cannot see. The host therefore decides from the canonical path (the one the kernel reports
 /// after following junctions) both where the grant is configured and again before each request
 /// writes its proof. A drive root is refused outright: proving it would hand over the whole drive.
+///
+/// The private rule is the native one (`workspace::is_masked_root`): a grant **at or under** a
+/// private directory is refused, a grant that merely **contains** one is admitted with the
+/// contained directory masked. A workspace root at `$HOME` is how most sessions run, and the
+/// guarantee that keeps `~/.config/meka` out of reach is the mask, not the refusal; the masks
+/// returned here are what the runner installs and the copying walks honor.
 #[cfg(windows)]
-fn admit_windows_grant(grant: &str, private: &[std::path::PathBuf]) -> Result<std::path::PathBuf> {
+fn admit_windows_grant(
+    grant: &str,
+    private: &[std::path::PathBuf],
+) -> Result<(std::path::PathBuf, Vec<Vec<String>>)> {
     use anyhow::Context as _;
 
     let (_, components) = windows_components(grant)
@@ -1375,15 +1461,19 @@ fn admit_windows_grant(grant: &str, private: &[std::path::PathBuf]) -> Result<st
         "the Windows workspace grant is not a directory: {grant:?}"
     );
     let spelled = canonical.to_string_lossy();
+    let mut masks = Vec::new();
     for directory in private {
         let private = directory.to_string_lossy();
         ensure!(
-            !windows_beneath(&spelled, &private) && !windows_beneath(&private, &spelled),
-            "the Windows workspace grant {grant:?} overlaps Meka's private directory {}",
+            !windows_beneath(&spelled, &private),
+            "the Windows workspace grant {grant:?} is inside Meka's private directory {}",
             directory.display()
         );
+        if let Some(relative) = windows_relative(&spelled, &private) {
+            masks.push(relative);
+        }
     }
-    Ok(canonical)
+    Ok((canonical, masks))
 }
 
 /// One selected grant as a wire mount, dropping the identity proof a Windows-backed root needs
@@ -1394,7 +1484,7 @@ fn mount_root(grant: &str, markers: &mut WindowsProofs) -> Result<MountRoot> {
     if windows_components(grant).is_none() {
         return Ok(MountRoot::Guest(PathBuf::from(grant)));
     }
-    admit_windows_grant(grant, &crate::fs::private_directories())?;
+    let (_, masks) = admit_windows_grant(grant, &crate::fs::private_directories())?;
     let proof = proof_name();
     let marker = std::path::Path::new(grant).join(&proof);
     std::fs::OpenOptions::new()
@@ -1408,6 +1498,7 @@ fn mount_root(grant: &str, markers: &mut WindowsProofs) -> Result<MountRoot> {
     Ok(MountRoot::Windows(WindowsRoot {
         windows: grant.to_owned(),
         proof,
+        masks,
     }))
 }
 
@@ -3151,10 +3242,12 @@ mod tests {
         }
     }
 
-    /// A Windows-backed grant may not expose Meka's own directories, in either direction, and a
-    /// drive root is refused before any proof could claim it.
+    /// A Windows-backed grant at or under Meka's own directory is refused; one that merely
+    /// contains it is admitted with the contained directory masked, the same rule the native
+    /// sandboxes apply to a root at `$HOME`. A drive root is refused before any proof could
+    /// claim it.
     #[test]
-    fn windows_grants_may_not_overlap_private_directories() {
+    fn windows_grants_at_or_under_private_directories_are_refused() {
         let temp =
             std::env::temp_dir().join(format!("meka-private-{}", uuid::Uuid::new_v4().simple()));
         let private = temp.join("private");
@@ -3168,17 +3261,13 @@ mod tests {
         let private_text = private.to_string_lossy().to_string();
         let root_text = root.to_string_lossy().to_string();
 
-        for grant in [
-            private_text.clone(),
-            format!("{private_text}\\child"),
-            root_text.clone(),
-        ] {
+        for grant in [private_text.clone(), format!("{private_text}\\child")] {
             let error = admit_windows_grant(&grant, std::slice::from_ref(&private))
-                .expect_err("a grant overlapping a private directory");
+                .expect_err("a grant inside a private directory");
             assert!(
                 error
                     .to_string()
-                    .contains("overlaps Meka's private directory"),
+                    .contains("is inside Meka's private directory"),
                 "{grant}: {error}"
             );
         }
@@ -3187,10 +3276,18 @@ mod tests {
             error.to_string().contains("cannot be a drive root"),
             "{error}"
         );
+        let (admitted, masks) = admit_windows_grant(&root_text, std::slice::from_ref(&private))
+            .expect("a grant containing a private directory is admitted");
+        assert_eq!(admitted, root, "the canonical grant is returned");
+        assert_eq!(
+            masks,
+            vec![vec!["private".to_string()]],
+            "the contained private directory becomes a mask"
+        );
         assert_eq!(
             admit_windows_grant(&sibling.to_string_lossy(), &[private]).unwrap(),
-            sibling,
-            "a grant beside the private directory is fine"
+            (sibling, Vec::new()),
+            "a grant beside the private directory is fine and unmasked"
         );
         std::fs::remove_dir_all(&temp).unwrap();
     }
@@ -3284,18 +3381,43 @@ mod tests {
         let bad_proof = MountRoot::Windows(WindowsRoot {
             windows: r"C:\src".into(),
             proof: "not-a-proof".into(),
+            masks: Vec::new(),
         });
         assert!(bad_proof.validate_shape().is_err());
         let bad_path = MountRoot::Windows(WindowsRoot {
             windows: r"C:\has\..\dot".into(),
             proof: proof_name(),
+            masks: Vec::new(),
         });
         assert!(bad_path.validate_shape().is_err());
+        let bad_mask = MountRoot::Windows(WindowsRoot {
+            windows: r"C:\src".into(),
+            proof: proof_name(),
+            masks: vec![vec!["ok".into(), "..".into()]],
+        });
+        assert!(bad_mask.validate_shape().is_err());
         let good = MountRoot::Windows(WindowsRoot {
             windows: r"C:\src".into(),
             proof: proof_name(),
+            masks: vec![vec!["AppData".into(), "Roaming".into(), "meka".into()]],
         });
         assert!(good.validate_shape().is_ok());
+    }
+
+    /// A mask covers its own path and everything beneath it, matched the way Windows names a
+    /// tree, and nothing beside, above or merely adjacent to it.
+    #[test]
+    fn a_mask_covers_only_itself_and_what_is_beneath_it() {
+        let at = |parts: &[&str]| parts.iter().map(|part| (*part).to_string()).collect();
+        let mask = vec![at(&["AppData", "Roaming", "meka"])];
+        assert!(mask_covers(&mask, &at(&["AppData", "Roaming", "meka"])));
+        assert!(mask_covers(
+            &mask,
+            &at(&["appdata", "ROAMING", "meka", "meka.db"])
+        ));
+        assert!(!mask_covers(&mask, &at(&["AppData", "Roaming"])));
+        assert!(!mask_covers(&mask, &at(&["AppData", "Roaming", "mekax"])));
+        assert!(!mask_covers(&mask, &at(&["other", "Roaming", "meka"])));
     }
 
     /// One request around a transfer, so each shape is judged the way the wire judges it.

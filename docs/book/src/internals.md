@@ -359,7 +359,7 @@ The Linux binary has two internal entry points, `subshell-runner` and `subshell-
 opens a session or a store. The guest enforces the grants it receives; it does not authorize them
 on behalf of the Windows session.
 
-The runner takes a single newline-terminated UTF-8 JSON request on a pipe. Protocol version 1
+The runner takes a single newline-terminated UTF-8 JSON request on a pipe. Protocol version 2
 has these fields: `version`, `op` (the operation identifier every later frame must echo),
 `access` (`read` or `workspace`), `working_directory`, `workspace` (an array of additional
 workspace paths), `readable` (an array of reference paths), `timeout_ms`, `script`, optionally
@@ -369,8 +369,9 @@ before
 any grant, command or transfer byte is read, and the refusal says how to replace a stale installed
 runner rather than falling back to a bundled one. A transfer request carries no script and runs in
 a guest directory. Each mount source is either a plain guest path string or a `WindowsRoot` object
-with `windows` (the operator's drive-absolute spelling) and `proof` (a per-request identity proof
-file name). The guest resolves the Windows root from the kernel's own mount table and checks the
+with `windows` (the operator's drive-absolute spelling), `proof` (a per-request identity proof
+file name), and `masks` (relative component paths of the private directories masked inside the
+root, carried as empty directories to the command). The guest resolves the Windows root from the kernel's own mount table and checks the
 proof is a regular file in exactly the resolved directory before the mount is trusted, so a wrong
 translation fails closed. An export source is typed on the wire: a root that is either the
 request's own scratch workspace or one of its numbered mounts, plus validated relative components
@@ -466,9 +467,12 @@ supervisor, and a stop, revoke or close is observed before the manifest and betw
 The runner requires a non-root user, a root-owned Bubblewrap with fd binds, user namespaces,
 Landlock ABI 6 or newer, and seccomp on x86-64 or little-endian ARM64. It opens the guest roots
 without crossing symlinks or mount points, admits ext filesystems only, and refuses overlapping
-roots and Meka's private directories. The sandbox mounts them at `/workspace`, `/workspaces/N`
-and `/references/N`; reference mounts are always read-only. It binds a read-only system runtime
-and masks WSL's host-backed subtrees under `/usr`. `subshell-exec` checks the mounts before it
+roots and any root at or under Meka's private directories. A root that merely contains one is
+mounted with the private directory masked behind its own tmpfs and its ancestors pinned as mount
+points, the same rule the native sandboxes apply to a root at `$HOME`. The sandbox mounts them at
+`/workspace`, `/workspaces/N` and `/references/N`; reference mounts are always read-only. It binds
+a read-only system runtime and masks WSL's host-backed subtrees under `/usr`. `subshell-exec`
+checks the mounts — including the pins and masks — before it
 applies Landlock and a syscall filter that denies opening sockets, creating socket pairs and using
 `io_uring`. The command starts in private PID and network namespaces, with a clean environment and
 a private 256 MiB `/tmp`. That `/tmp` is per-command space, not a persistent scratch workspace.

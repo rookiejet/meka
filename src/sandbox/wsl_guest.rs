@@ -496,6 +496,9 @@ struct Mount {
     source: File,
     destination: PathBuf,
     writable: bool,
+    /// Private directories inside this root, as relative component paths: each is masked behind
+    /// its own tmpfs after the root is bound, and each of its ancestors is pinned first.
+    masks: Vec<Vec<String>>,
 }
 
 /// A drive mount the kernel knows about: the Windows root it serves and where the guest sees it.
@@ -1828,6 +1831,9 @@ struct StageWalk<'a> {
     /// The source root's kernel mount identity, which also refuses a bind mount of the same
     /// filesystem beneath it.
     mount: u64,
+    /// The private directories masked inside the source root: each is carried as the empty
+    /// directory its mask gives the sandboxed shell, and never walked into.
+    masks: &'a [Vec<String>],
     entries: Vec<subshell::TransferEntry>,
     bytes: u64,
 }
@@ -1849,6 +1855,7 @@ fn stage_into(
         scratch,
         device,
         mount,
+        masks: source.masks(),
         entries: Vec::new(),
         bytes: 0,
     };
@@ -1894,6 +1901,25 @@ impl StageWalk<'_> {
                 subshell::is_transfer_entry_path(&path),
                 "a source path is too long or too deep: {path:?}"
             );
+            // A masked path is carried as the empty directory its mask gives the sandboxed
+            // shell, and never walked into: the store the mask hides is staged by no walk.
+            if subshell::mask_covers(self.masks, relative) {
+                let child = open_child(source, &name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+                let metadata = child.metadata()?;
+                self.push(subshell::TransferEntry {
+                    root: 0,
+                    path,
+                    len: 0,
+                    modified_secs: metadata.mtime(),
+                    modified_nanos: metadata.mtime_nsec() as u32,
+                    digest: subshell::digest_hex(&empty_digest()),
+                    directory: true,
+                })?;
+                let created = create_scratch_directory(destination, &name)?;
+                drop(created);
+                relative.pop();
+                continue;
+            }
             let kind = child_kind(source, &name)?;
             match kind {
                 ChildKind::Directory => {
@@ -2654,42 +2680,49 @@ fn remove_within(directory: &File, device: u64, mount: u64, depth: usize) -> Res
 }
 
 fn prepare_mounts(request: &Request) -> Result<Vec<Mount>> {
-    let roots: Vec<(&MountRoot, PathBuf, bool)> =
-        std::iter::once((
-            &request.working_directory,
-            PathBuf::from(WORKING_DIRECTORY),
+    let roots: Vec<(&MountRoot, PathBuf, bool, &[Vec<String>])> = std::iter::once((
+        &request.working_directory,
+        PathBuf::from(WORKING_DIRECTORY),
+        request.access == Permission::Workspace,
+        request.working_directory.masks(),
+    ))
+    .chain(request.workspace.iter().enumerate().map(|(number, path)| {
+        (
+            path,
+            Path::new("/workspaces").join(number.to_string()),
             request.access == Permission::Workspace,
-        ))
-        .chain(request.workspace.iter().enumerate().map(|(number, path)| {
-            (
-                path,
-                Path::new("/workspaces").join(number.to_string()),
-                request.access == Permission::Workspace,
-            )
-        }))
-        .chain(
-            request.readable.iter().enumerate().map(|(number, path)| {
-                (path, Path::new(REFERENCES).join(number.to_string()), false)
-            }),
+            path.masks(),
         )
-        .collect();
+    }))
+    .chain(request.readable.iter().enumerate().map(|(number, path)| {
+        (
+            path,
+            Path::new(REFERENCES).join(number.to_string()),
+            false,
+            path.masks(),
+        )
+    }))
+    .collect();
     // Each root is opened before the mounts are assembled. A Windows root is opened through its
     // proof: the descriptor is only trusted when the directory holds this request's marker, so a
     // translation that lands on the wrong directory fails closed instead of being mounted. The
     // canonical guest path the proof was found at is what overlap checks and the mount source use.
-    let resolved: Vec<(File, PathBuf, PathBuf, bool)> = roots
+    // One opened root as the mount assembly carries it: the directory handle, its source and
+    // destination paths, whether it is writable, and the masks to install inside it.
+    type ResolvedRoot<'a> = (File, PathBuf, PathBuf, bool, &'a [Vec<String>]);
+    let resolved: Vec<ResolvedRoot<'_>> = roots
         .iter()
-        .map(|(root, destination, writable)| {
+        .map(|(root, destination, writable, masks)| {
             let (directory, path) = match root {
                 MountRoot::Guest(path) => (open_guest_directory(path)?, PathBuf::from(path)),
                 MountRoot::Windows(win) => open_windows_directory(win)?,
             };
-            Ok((directory, path, destination.clone(), *writable))
+            Ok((directory, path, destination.clone(), *writable, *masks))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut mounts: Vec<Mount> = Vec::new();
     let mut sources: Vec<PathBuf> = Vec::new();
-    for (source, path, destination, writable) in resolved {
+    for (source, path, destination, writable, masks) in resolved {
         ensure!(
             !sources.iter().any(|source| overlaps(source, &path)),
             "overlapping subshell roots: {}",
@@ -2700,6 +2733,7 @@ fn prepare_mounts(request: &Request) -> Result<Vec<Mount>> {
             source,
             destination,
             writable,
+            masks: masks.to_vec(),
         });
     }
     Ok(mounts)
@@ -2838,6 +2872,40 @@ fn spawn(
             .arg(mount.source.as_raw_fd().to_string())
             .arg(&mount.destination);
     }
+    // A masked directory is hidden behind its own tmpfs, and every directory between it and its
+    // root is bound onto itself first: a mount point cannot be renamed, so no command can carry
+    // the store out from under the path the mask names. The pins are opened beneath the root
+    // descriptor the mount itself used, so each is the real ancestor however the tree is spelled,
+    // and they are emitted shallowest first so every deeper pin lands inside the shallower one.
+    let mut pinned: Vec<File> = Vec::new();
+    let mut pins: Vec<PathBuf> = Vec::new();
+    let mut masks: Vec<PathBuf> = Vec::new();
+    for mount in &mounts {
+        for mask in &mount.masks {
+            for depth in 1..mask.len() {
+                let pin = mask
+                    .iter()
+                    .take(depth)
+                    .fold(mount.destination.clone(), |path, part| path.join(part));
+                if pins.contains(&pin) {
+                    continue;
+                }
+                let relative: PathBuf = mask.iter().take(depth).collect();
+                let directory = openat2_beneath(&mount.source, &relative, false)?;
+                command
+                    .arg("--bind-fd")
+                    .arg(directory.as_raw_fd().to_string())
+                    .arg(&pin);
+                pinned.push(directory);
+                pins.push(pin);
+            }
+            let hidden = mask
+                .iter()
+                .fold(mount.destination.clone(), |path, part| path.join(part));
+            command.arg("--tmpfs").arg(&hidden);
+            masks.push(hidden);
+        }
+    }
     command.args([
         "--",
         &format!("/proc/self/fd/{}", executable.as_raw_fd()),
@@ -2858,6 +2926,14 @@ fn spawn(
                 "--read-only"
             })
             .arg(&mount.destination);
+    }
+    // What the mounts above installed, so the sandbox's own verifier can refuse a table that
+    // lacks them and one that holds anything nested besides them.
+    for pin in &pins {
+        command.arg("--pin").arg(pin);
+    }
+    for mask in &masks {
+        command.arg("--mask").arg(mask);
     }
     command.arg("--").arg(&request.script);
     let parent = std::process::id() as libc::pid_t;
@@ -2880,6 +2956,7 @@ fn spawn(
             ]
             .into_iter()
             .chain(mounts.iter().map(|mount| mount.source.as_raw_fd()))
+            .chain(pinned.iter().map(|directory| directory.as_raw_fd()))
             {
                 if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
                     return Err(io::Error::last_os_error());
@@ -2897,7 +2974,9 @@ fn spawn(
 
 struct MountEntry<'a> {
     id: u64,
-    point: &'a str,
+    /// The mount point with the kernel's octal escapes decoded, so a path with a space in it
+    /// compares against the plain spelling the pins and masks arrive with.
+    point: String,
     options: &'a str,
     filesystem: &'a str,
     propagates: bool,
@@ -2939,11 +3018,25 @@ fn visible_runtime_mask_ids() -> Result<Vec<(&'static str, u64)>> {
     Ok(masks)
 }
 
+/// The kernel mount identity of each path as this namespace sees it, taken from the opened
+/// directory so the row that claims the name is tied to the object a walk of it would reach.
+fn opened_mount_ids(paths: &[PathBuf]) -> Result<Vec<(PathBuf, u64)>> {
+    let mut opened = Vec::new();
+    for path in paths {
+        let directory = File::open(path)
+            .with_context(|| format!("cannot open the sandbox mount {}", path.display()))?;
+        opened.push((path.clone(), mount_id(&directory)?));
+    }
+    Ok(opened)
+}
+
 fn verify_mount_table(
     text: &str,
     writable: &[PathBuf],
     read_only: &[PathBuf],
-    masks: &[(&str, u64)],
+    pins: &[(PathBuf, u64)],
+    masks: &[(PathBuf, u64)],
+    runtime_masks: &[(&str, u64)],
 ) -> Result<()> {
     let mut mounts = Vec::new();
     for line in text.lines() {
@@ -2964,13 +3057,13 @@ fn verify_mount_table(
         let filesystem = fields.next().context("missing mount filesystem")?;
         mounts.push(MountEntry {
             id,
-            point,
+            point: unescape_octal(point),
             options,
             filesystem,
             propagates,
         });
     }
-    for &(path, id) in masks {
+    for &(path, id) in runtime_masks {
         ensure!(
             mounts.iter().any(|mount| mount.id == id
                 && mount.point == path
@@ -2982,16 +3075,50 @@ fn verify_mount_table(
             "runtime mask at {path} is not a read-only tmpfs"
         );
     }
+    // The masks and pins the runner installed before the table is judged. Each mount identity was
+    // read from the opened path, so the row that claims the name is tied to the object a walk of
+    // it would reach; each pin must be a mount point at exactly its path, which is what makes a
+    // rename of it fail. Neither may propagate: a shared bind could gain an outside submount
+    // after this check.
+    for (path, id) in masks {
+        let point = path.to_str().context("non-Unicode sandbox mask")?;
+        ensure!(
+            mounts.iter().any(|mount| mount.id == *id
+                && mount.point == point
+                && mount.filesystem == "tmpfs"
+                && !mount.propagates
+                && ["nodev", "nosuid"]
+                    .iter()
+                    .all(|required| mount.options.split(',').any(|option| option == *required))),
+            "sandbox mask at {point} is not a tmpfs"
+        );
+    }
+    for (path, id) in pins {
+        let point = path.to_str().context("non-Unicode sandbox pin")?;
+        ensure!(
+            mounts
+                .iter()
+                .any(|mount| mount.id == *id && mount.point == point && !mount.propagates),
+            "sandbox pin at {point} is not a mount point"
+        );
+    }
     // The kernel lists mounts underneath an overmount as well. Only ignore the subtree if opening
     // its root actually reached the mask, not simply because a mount table row claims it exists.
+    let covered = |mount: &MountEntry<'_>, point: &str| {
+        mount.point == point
+            || mount
+                .point
+                .strip_prefix(point)
+                .is_some_and(|tail| tail.starts_with('/'))
+    };
     mounts.retain(|mount| {
-        !masks.iter().any(|(path, _)| {
-            mount.point == *path
-                || mount
-                    .point
-                    .strip_prefix(path)
-                    .is_some_and(|tail| tail.starts_with('/'))
-        })
+        !runtime_masks.iter().any(|(path, _)| covered(mount, path))
+            && !masks
+                .iter()
+                .any(|(path, _)| covered(mount, &path.to_string_lossy()))
+            && !pins
+                .iter()
+                .any(|(path, _)| covered(mount, &path.to_string_lossy()))
     });
     let unique = |point: &str| -> Result<&MountEntry<'_>> {
         let mut matching = mounts.iter().filter(|mount| mount.point == point);
@@ -3022,7 +3149,7 @@ fn verify_mount_table(
             !mount.propagates
                 || (mount.filesystem == "devtmpfs"
                     && matches!(
-                        mount.point,
+                        mount.point.as_str(),
                         "/dev/null"
                             | "/dev/zero"
                             | "/dev/full"
@@ -3133,6 +3260,8 @@ pub(crate) fn run_command(
     start_descriptor: RawFd,
     writable: &[PathBuf],
     read_only: &[PathBuf],
+    pins: &[PathBuf],
+    masks: &[PathBuf],
     script: &str,
 ) -> anyhow::Error {
     use std::os::unix::process::CommandExt as _;
@@ -3152,7 +3281,14 @@ pub(crate) fn run_command(
         );
         let mounts = std::fs::read_to_string("/proc/self/mountinfo")
             .context("cannot verify sandbox mounts")?;
-        verify_mount_table(&mounts, writable, read_only, &visible_runtime_mask_ids()?)?;
+        verify_mount_table(
+            &mounts,
+            writable,
+            read_only,
+            &opened_mount_ids(pins)?,
+            &opened_mount_ids(masks)?,
+            &visible_runtime_mask_ids()?,
+        )?;
         restrict_command_syscalls()?;
         let readable: Vec<_> = writable
             .iter()
@@ -3354,6 +3490,8 @@ mod tests {
             text,
             &[WORKING_DIRECTORY.into()],
             &["/references/0".into(), "/usr".into()],
+            &[],
+            &[],
             masks,
         )
     }
@@ -3369,6 +3507,73 @@ mod tests {
         assert!(verify(&writable, &[(path, 8)]).is_err());
         let sibling = MOUNT_TABLE.replace("/usr/lib/wsl/lib", "/usr/lib/wsl-other/lib");
         assert!(verify(&sibling, &[(path, 8)]).is_err());
+    }
+
+    const MASKED_TABLE: &str = "\
+1 0 0:10 / / rw,nosuid,nodev - tmpfs tmpfs rw
+2 1 0:11 / /proc rw,nosuid,nodev,noexec - proc proc rw
+3 1 0:12 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw
+4 1 8:1 /work /workspace rw,nosuid,nodev - ext4 /dev/sda rw
+5 4 8:1 /work/AppData /workspace/AppData rw,nosuid,nodev - ext4 /dev/sda rw
+6 5 8:1 /work/AppData/Roaming /workspace/AppData/Roaming rw,nosuid,nodev - ext4 /dev/sda rw
+7 6 0:15 / /workspace/AppData/Roaming/meka rw,nosuid,nodev - tmpfs tmpfs rw
+8 1 8:1 /docs /references/0 ro,nosuid,nodev - ext4 /dev/sda rw
+9 1 8:1 /usr /usr ro,nosuid,nodev - ext4 /dev/sda rw
+";
+
+    /// The pins and masks the runner installs must be the mount table's exact shape: a mask that
+    /// is not a tmpfs at its exact path would let the store show through, a pin that is not a
+    /// mount point would let a command rename the store out from under the mask, and anything
+    /// else nested under a root is refused whatever it claims to be.
+    #[test]
+    fn a_pinned_ancestor_and_a_masked_directory_must_be_installed() {
+        let pins = vec![
+            (PathBuf::from("/workspace/AppData"), 5),
+            (PathBuf::from("/workspace/AppData/Roaming"), 6),
+        ];
+        let masks = vec![(PathBuf::from("/workspace/AppData/Roaming/meka"), 7)];
+        let verify = |text: &str| {
+            verify_mount_table(
+                text,
+                &[WORKING_DIRECTORY.into()],
+                &["/references/0".into(), "/usr".into()],
+                &pins,
+                &masks,
+                &[],
+            )
+        };
+        verify(MASKED_TABLE).expect("pins and masks as the runner installs them");
+        for (from, to, reason) in [
+            (
+                "7 6 0:15 / /workspace/AppData/Roaming/meka rw,nosuid,nodev - tmpfs tmpfs rw",
+                "7 6 0:15 / /workspace/AppData/Roaming/meka rw,nosuid,nodev - ext4 /dev/sda rw",
+                "a mask that is not a tmpfs",
+            ),
+            (
+                "7 6 0:15 / /workspace/AppData/Roaming/meka rw,nosuid,nodev - tmpfs tmpfs rw",
+                "7 6 0:15 / /workspace/AppData/Roaming/meka rw,nosuid,nodev master:20 - tmpfs \
+                 tmpfs rw",
+                "a mask that can receive outside mounts",
+            ),
+            (
+                "5 4 8:1 /work/AppData /workspace/AppData rw,nosuid,nodev - ext4 /dev/sda rw",
+                "5 4 8:1 /work/Nowhere /workspace/Nowhere rw,nosuid,nodev - ext4 /dev/sda rw",
+                "a pin that is not a mount point at its path",
+            ),
+            (
+                "8 1 8:1 /docs",
+                "10 4 0:16 / /workspace/unexpected rw,nosuid,nodev - tmpfs tmpfs rw\n\
+                 8 1 8:1 /docs",
+                "an unexpected mount nested under a root",
+            ),
+        ] {
+            let table = MASKED_TABLE.replace(from, to);
+            let error = verify(&table).expect_err(reason);
+            assert!(
+                format!("{error:#}").contains("sandbox") || format!("{error:#}").contains("nested"),
+                "{reason}: {error:#}"
+            );
+        }
     }
 
     #[test]

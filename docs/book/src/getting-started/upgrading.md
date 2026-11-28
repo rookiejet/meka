@@ -19,13 +19,16 @@ and require a configured `[shell.wsl]`
 target. Alternatively, run Meka inside the distribution and pass Linux directory paths.
 The default installed runner path is `/usr/local/bin/meka-runner`; Windows release builds can
 run their bundled copy when that file is absent. An explicit `runner` path is still accepted.
-**The runner speaks protocol version 1.** A runner of another version is refused at the first
-exchange, with both versions named, rather than run under a protocol it does not follow; replace
-it with the matching Linux `meka` binary. Protocol 1 frames a command's stdout and stderr on the
-runner's output beside `ready`, `started`, `stopped` and `done` control frames, every frame
-naming its operation, authorizes the start with one permit line the host commits under the
-session's live permission, and carries staging and export on runner-owned typed transfers, so a
-current runner and controller must be paired.
+**Breaking:** The runner speaks protocol version 2. A runner installed by an earlier Meka speaks
+version 1 and is refused at the first exchange, with both versions named, rather than run under a
+protocol it does not follow; replace it with the matching Linux `meka` binary. Protocol 2 carries
+the private directories a grant masks along with the grant: the guest hides each behind its own
+tmpfs and pins its ancestors, and stage snapshots and exports carry a masked directory as an
+empty directory. Protocol 1 frames a command's stdout and stderr on the runner's output beside
+`ready`, `started`, `stopped` and `done` control frames, every frame naming its operation,
+authorizes the start with one permit line the host commits under the session's live permission,
+and carries staging and export on runner-owned typed transfers, so a current runner and
+controller must be paired.
 
 **Exports are bound to the destination they checked.** `subshell_export` now publishes through the
 pinned destination directory with a no-replace rename and an identity-checked temporary, and

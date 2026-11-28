@@ -3910,25 +3910,108 @@ impl ResolvedConfig {
     /// session can prove is a guest path alone (`Target::request` refuses the rest). When this
     /// run's grants are all Linux flags, some directory is selectable at `read`. When they are
     /// empty and the target exists, every grant is one derived from a native workspace
-    /// directory, so nothing is. Meaningful only alongside [`Self::managed_wsl`], which is what
-    /// decides whether a target exists.
+    /// directory or the working directory, so nothing is. Meaningful only alongside
+    /// [`Self::managed_wsl`], which is what decides whether a target exists.
     #[cfg(windows)]
     pub(crate) fn managed_wsl_needs_workspace(&self) -> bool {
         self.request.wsl_directories.is_empty()
     }
 
-    /// Resolve the optional managed target from this run's directory grants: the explicit Linux
-    /// ones, and any native workspace directory the runner can resolve as a Windows-backed guest
-    /// view.
+    /// The run's working directory as a derived Windows grant, when it can be one at all.
+    ///
+    /// A derived grant is convenience, never a reason to refuse a run: a working directory that
+    /// is not a drive-absolute Windows directory, that is at or under Meka's own (which no grant
+    /// may reach), that would overlap an explicit grant, or that would exceed the root budget is
+    /// dropped with a warning and the run continues without it. What passes here is exactly what
+    /// `Target::from_grants` admits, so the derived grant can never fail the run later.
     #[cfg(windows)]
-    pub(crate) fn managed_wsl(&self) -> crate::error::Result<Option<crate::subshell::Target>> {
+    fn derived_cwd_grant(&self, working_directory: Option<&std::path::Path>) -> Option<String> {
+        use crate::subshell::{windows_beneath, windows_components};
+
+        let cwd = working_directory?;
+        let text = cwd.to_str()?;
+        let (_, components) = windows_components(text)?;
+        if components.is_empty() {
+            tracing::warn!("the working directory {text:?} is a drive root; it grants nothing");
+            return None;
+        }
+        let canonical = match std::fs::canonicalize(cwd) {
+            Ok(canonical) => crate::fs::strip_verbatim(canonical),
+            Err(error) => {
+                tracing::warn!(
+                    "the working directory {text:?} cannot be resolved ({error}); it grants \
+                     nothing"
+                );
+                return None;
+            }
+        };
+        if !canonical.is_dir() {
+            tracing::warn!("the working directory {text:?} is not a directory; it grants nothing");
+            return None;
+        }
+        let spelled = canonical.to_string_lossy();
+        for directory in crate::fs::private_directories() {
+            let private = directory.to_string_lossy();
+            if windows_beneath(&spelled, &private) {
+                tracing::warn!(
+                    "the working directory {text:?} is inside Meka's private directory {}; it \
+                     grants nothing",
+                    directory.display()
+                );
+                return None;
+            }
+        }
+        let explicit = || {
+            self.request
+                .additional_workspace_directories
+                .iter()
+                .filter_map(|path| path.to_str())
+                .filter(|path| windows_components(path).is_some())
+        };
+        let overlaps_explicit = explicit().any(|grant| {
+            // The same directory is spelled many ways — 8.3 components, case, separators — so the
+            // overlap runs on the canonical spelling of both sides: a grant that merely spells the
+            // working directory differently still reads as the overlap it is.
+            let grant = std::fs::canonicalize(grant)
+                .map(crate::fs::strip_verbatim)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| grant.to_owned());
+            windows_beneath(&spelled, &grant) || windows_beneath(&grant, &spelled)
+        });
+        if overlaps_explicit {
+            tracing::warn!(
+                "the working directory {text:?} overlaps an explicit workspace grant; it grants \
+                 nothing"
+            );
+            return None;
+        }
+        let mut roots = self.request.wsl_directories.workspace.len()
+            + self.request.wsl_directories.readable.len()
+            + explicit().count();
+        roots += 1;
+        if roots > crate::subshell::MAX_ROOTS {
+            tracing::warn!("too many WSL directory grants; the working directory grants nothing");
+            return None;
+        }
+        Some(spelled.into_owned())
+    }
+
+    /// Resolve the optional managed target from this run's directory grants: the explicit Linux
+    /// ones, the working directory, and any native workspace directory the runner can resolve as
+    /// a Windows-backed guest view.
+    #[cfg(windows)]
+    pub(crate) fn managed_wsl(
+        &self,
+        working_directory: Option<&std::path::Path>,
+    ) -> crate::error::Result<Option<crate::subshell::Target>> {
         use crate::error::MekaError;
 
         let grants = &self.request.wsl_directories;
         // A native workspace directory the runner can resolve becomes a Windows-backed guest
-        // grant. What cannot name a drive-absolute path keeps its native meaning alone, so
-        // nothing that was only ever a Windows sandbox root is refused for being one.
-        let windows: Vec<String> = self
+        // grant, as does the working directory the session runs in. What cannot name a
+        // drive-absolute path keeps its native meaning alone, so nothing that was only ever a
+        // Windows sandbox root is refused for being one.
+        let mut windows: Vec<String> = self
             .request
             .additional_workspace_directories
             .iter()
@@ -3936,6 +4019,9 @@ impl ResolvedConfig {
             .filter(|path| crate::subshell::windows_components(path).is_some())
             .map(str::to_owned)
             .collect();
+        if let Some(cwd) = self.derived_cwd_grant(working_directory) {
+            windows.push(cwd);
+        }
         if grants.is_empty() {
             // A derived grant is convenience, never a reason to refuse a run: without the managed
             // target, the sandbox, or outside a session `meka serve` names, it simply does not
@@ -4032,7 +4118,10 @@ impl ResolvedConfig {
             return Err(crate::error::MekaError::Config(error.clone()));
         }
         #[cfg(windows)]
-        self.managed_wsl()?;
+        {
+            let cwd = std::env::current_dir().ok();
+            self.managed_wsl(cwd.as_deref())?;
+        }
         self.managed_ssh()?;
         self.validate_default_profile()?;
         validate_fallback_chains(&self.accounts, &self.profiles, self.session_context_window)
@@ -5816,6 +5905,72 @@ retention = "90d"
             !with_guest.managed_wsl_needs_workspace(),
             "a guest grant is selectable at `read`",
         );
+    }
+
+    /// The working directory counts as a derived Windows grant: a plain run whose only directory
+    /// is the one it was launched in still gets the managed target, and a working directory that
+    /// would overlap an explicit grant grants nothing rather than refusing the run.
+    #[cfg(windows)]
+    #[test]
+    fn the_working_directory_is_a_derived_grant_when_it_can_be_one() {
+        use clap::Parser as _;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let project = directory.path().join("project");
+        std::fs::create_dir(&project).expect("project");
+        let config_dir = tempfile::tempdir().expect("config dir");
+        std::fs::write(
+            config_dir.path().join("config.toml"),
+            "[shell.wsl]\ndistribution = \"Test Linux\"\n",
+        )
+        .expect("write config");
+        let _guard = CONFIG_DIR_ENV_LOCK.blocking_lock();
+        // SAFETY: `MEKA_CONFIG_DIR` is process-global; `CONFIG_DIR_ENV_LOCK` serializes every
+        // test that touches it, and the guard is held across the whole set → resolve → clear
+        // cycle.
+        unsafe { std::env::set_var("MEKA_CONFIG_DIR", config_dir.path()) };
+        let resolve = |args: &[&str]| {
+            let mut argv = vec!["meka"];
+            argv.extend_from_slice(args);
+            ResolvedConfig::resolve(crate::cli::Cli::parse_from(argv).overrides())
+        };
+        let plain = resolve(&[]);
+        let explicit = resolve(&[
+            "--additional-workspace-directory",
+            project.to_str().expect("Unicode"),
+        ]);
+        unsafe { std::env::remove_var("MEKA_CONFIG_DIR") };
+        drop(_guard);
+
+        let derived = plain
+            .derived_cwd_grant(Some(&project))
+            .expect("the working directory is a derived grant");
+        let canonical =
+            crate::fs::strip_verbatim(std::fs::canonicalize(&project).expect("canonical"))
+                .to_string_lossy()
+                .into_owned();
+        assert_eq!(derived, canonical);
+        let target = plain
+            .managed_wsl(Some(&project))
+            .unwrap()
+            .expect("a plain run from the directory gets the target");
+        assert!(
+            target
+                .scope_description()
+                .contains(&format!("{canonical:?}")),
+            "{}",
+            target.scope_description()
+        );
+
+        assert!(
+            explicit.derived_cwd_grant(Some(&project)).is_none(),
+            "a working directory overlapping an explicit grant grants nothing"
+        );
+        assert!(
+            explicit.managed_wsl(Some(&project)).unwrap().is_some(),
+            "the explicit grant alone still opens the target"
+        );
+        assert!(plain.derived_cwd_grant(None).is_none());
     }
 
     /// A default the catalog refuses stops a run that needs it now, and is deferred for a resume,
