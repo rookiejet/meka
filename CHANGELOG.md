@@ -69,8 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SSH targets in `[shell.ssh]`: named targets whose server identity is pinned by a required
   `host_key`. `shell_execute` takes an optional `ssh` parameter to route a command through a
   named target. The target address is itself the scope, so the route requires `unrestricted`
-  permission and a network setting other than `none`; forwarding, X11, agent use and local
+  permission and a network setting of `host`; forwarding, X11, agent use and local
   commands are off, and no ambient SSH configuration applies.
+- `[serve].command_targets` names the command targets a `meka serve` session may reach: `wsl`, the
+  managed WSL target, or `ssh:<name>` from `[shell.ssh]`. Default empty: a served session reaches
+  no command target. An entry naming no configured target is refused at startup.
 - Memory facts record where they apply separately from where they were observed: `scope` names a
   Windows host, a particular WSL distro, a configured SSH target, or is empty for portable. The
   scope is emitted in exports only when set. Target-specific notes are searchable by target and

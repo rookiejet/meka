@@ -21,10 +21,11 @@ When `[shell.ssh]` configures named targets, `shell_execute` takes an optional `
 route a command through one. A remote login is not a boundary this process can enforce, so the
 route requires `unrestricted` permission and a session whose `[permissions].network` is `host`.
 A remote-only setting cannot be enforced here: the local client dials whatever address the target
-names, including one on this machine, so `remote` and `none` both refuse the route. It is not
-offered by `meka serve`, whose sessions are built per request, and a scoped
-sub-agent does not inherit the targets; a bare worker holds the parent's directories. The target
-address is the scope.
+names, including one on this machine, so `remote` and `none` both refuse the route. A
+`meka serve` session holds a target only where
+[`serve.command_targets`](../configuration/config-file.md#servecommand_targets) names it, and a
+scoped sub-agent does not inherit the targets; a bare worker holds the parent's directories. The
+target address is the scope.
 
 Each call runs an absolute `ssh` binary with `-F none`, so no ambient SSH configuration applies.
 The configured key is the only identity (`IdentitiesOnly=yes`, `IdentityAgent=none`,
@@ -65,8 +66,10 @@ Run POSIX shell commands on a configured WSL 2 distribution from a top-level Win
 These tools do not change what PowerShell, Windows file tools, or a raw `wsl.exe` invocation can
 access. They are available to sub-agents under the parent's ceiling: a sub-agent may narrow its
 level, directories, and network access, never widen them. A scoped sub-agent does not inherit
-the WSL or SSH targets; a bare worker holds the parent's directories. They are not available to
-schedule gates or HTTP sessions.
+the WSL or SSH targets; a bare worker holds the parent's directories. A `meka serve` session
+holds the WSL target only where
+[`serve.command_targets`](../configuration/config-file.md#servecommand_targets) names `wsl`, over
+its own working directory; schedule gates hold no targets.
 
 ### Setup and scope
 

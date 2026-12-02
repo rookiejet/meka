@@ -528,9 +528,9 @@ cargo test --locked --test cli windows_wsl_ -- --ignored
 
 `[shell.ssh]` names targets for `shell_execute`'s `ssh` route. Validation requires a
 `host_key` in OpenSSH public-key form and refuses a target without one; a `certificate` is a
-client credential for `key`, never proof of the server. `ResolvedConfig::session_ssh` withholds
-the targets from `meka serve` sessions, which are built per request by a client that did not
-launch the process. The route is registered for a session only when the targets resolve, and it
+client credential for `key`, never proof of the server. `ResolvedConfig::session_ssh` hands
+`meka serve` sessions only the targets `[serve].command_targets` names, since they are built per
+request by a client that did not launch the process. The route is registered for a session only when the targets resolve, and it
 is `unrestricted` only because the remote host is not a boundary this process enforces; a
 session whose network setting is anything other than `host` refuses it too, since the client
 dials the target's own address and a remote-only setting cannot be enforced for it.

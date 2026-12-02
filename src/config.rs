@@ -4024,9 +4024,12 @@ impl ResolvedConfig {
         }
         if grants.is_empty() {
             // A derived grant is convenience, never a reason to refuse a run: without the managed
-            // target, the sandbox, or outside a session `meka serve` names, it simply does not
-            // exist and the directory keeps its native meaning alone.
-            if windows.is_empty() || !self.sandbox || self.request.profile_named_per_session {
+            // target or the sandbox, and for a served session whose `[serve].command_targets` does
+            // not name `wsl`, it simply does not exist and the directory keeps its native meaning
+            // alone.
+            let held = !self.request.profile_named_per_session
+                || self.serve_command_targets()?.contains(&CommandTarget::Wsl);
+            if windows.is_empty() || !self.sandbox || !held {
                 return Ok(None);
             }
             let Some(target) = self.wsl_target.as_ref() else {
@@ -4097,16 +4100,78 @@ impl ResolvedConfig {
         Ok(result)
     }
 
-    /// The SSH targets a session may actually reach. `meka serve` builds a session per request
-    /// from a client that did not launch this process, so the process's SSH targets stay out of
-    /// reach there; the configuration is still validated, and `meka tool list` still shows them.
+    /// The `[serve].command_targets` entries, parsed: the one definition of the spelling. What a
+    /// served session reaches and what [`Self::validate`] accepts both read through here.
+    fn serve_command_targets(&self) -> crate::error::Result<Vec<CommandTarget>> {
+        let Some(serve) = self.serve.as_ref() else {
+            return Ok(Vec::new());
+        };
+        serve
+            .command_targets
+            .iter()
+            .flatten()
+            .map(|entry| entry.parse().map_err(crate::error::MekaError::Config))
+            .collect()
+    }
+
+    /// The SSH targets a session may actually reach. A served session holds only the targets
+    /// `[serve].command_targets` names: its clients attach to a standing server rather than
+    /// launching this process, so the process's logins reach them only where the operator names
+    /// them. The configuration is still validated, and `meka tool list` still shows every target.
     pub(crate) fn session_ssh(
         &self,
     ) -> crate::error::Result<std::collections::BTreeMap<String, crate::subshell::SshTarget>> {
-        if self.request.profile_named_per_session {
-            return Ok(std::collections::BTreeMap::new());
+        let targets = self.managed_ssh()?;
+        if !self.request.profile_named_per_session {
+            return Ok(targets);
         }
-        self.managed_ssh()
+        let named = self.serve_command_targets()?;
+        Ok(targets
+            .into_iter()
+            .filter(|(name, _)| named.contains(&CommandTarget::Ssh(name.clone())))
+            .collect())
+    }
+
+    /// Every `[serve].command_targets` entry names a target this installation can build. The
+    /// reach methods answer what a session holds; this refuses a file naming nothing behind that
+    /// answer, at startup rather than at the first session.
+    fn validate_command_targets(&self) -> crate::error::Result<()> {
+        let ssh = self.managed_ssh()?;
+        for target in self.serve_command_targets()? {
+            match &target {
+                CommandTarget::Wsl => {
+                    #[cfg(not(windows))]
+                    {
+                        return Err(crate::error::MekaError::Config(format!(
+                            "command target '{target}' names no managed WSL execution target: it \
+                             exists only on Windows"
+                        )));
+                    }
+                    #[cfg(windows)]
+                    {
+                        if self.wsl_target.is_none() {
+                            return Err(crate::error::MekaError::Config(format!(
+                                "command target '{target}' names no managed WSL execution target: \
+                                 add `[shell.wsl]`"
+                            )));
+                        }
+                        if !self.sandbox {
+                            return Err(crate::error::MekaError::Config(format!(
+                                "command target '{target}' needs `[shell].sandbox = true`"
+                            )));
+                        }
+                    }
+                }
+                CommandTarget::Ssh(name) => {
+                    if !ssh.contains_key(name) {
+                        return Err(crate::error::MekaError::Config(format!(
+                            "command target '{target}' names no configured SSH target"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn validate(&self) -> crate::error::Result<()> {
@@ -4123,6 +4188,7 @@ impl ResolvedConfig {
             self.managed_wsl(cwd.as_deref())?;
         }
         self.managed_ssh()?;
+        self.validate_command_targets()?;
         self.validate_default_profile()?;
         validate_fallback_chains(&self.accounts, &self.profiles, self.session_context_window)
             .map_err(crate::error::MekaError::Config)?;
@@ -5971,6 +6037,146 @@ retention = "90d"
             "the explicit grant alone still opens the target"
         );
         assert!(plain.derived_cwd_grant(None).is_none());
+    }
+
+    /// A served session holds only the SSH targets `[serve].command_targets` names; a session the
+    /// launch describes reaches every configured target whatever the list says.
+    #[test]
+    fn a_served_session_holds_only_the_command_targets_it_is_named() {
+        let targets = r#"
+[shell.ssh.build]
+host = "build.example"
+user = "dev"
+key = "/home/deploy/.ssh/id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
+
+[shell.ssh.prod]
+host = "prod.example"
+user = "dev"
+key = "/home/deploy/.ssh/id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
+"#;
+        let keys = |config: &ResolvedConfig| {
+            config
+                .session_ssh()
+                .expect("targets")
+                .into_keys()
+                .collect::<Vec<_>>()
+        };
+        let mut config = resolve_with_config(&format!(
+            "{targets}\n[serve]\ncommand_targets = [\"ssh:build\"]\n"
+        ));
+        assert_eq!(keys(&config), ["build", "prod"]);
+        config.request.profile_named_per_session = true;
+        assert_eq!(keys(&config), ["build"]);
+        config.serve = Some(ServeConfig::default());
+        assert!(keys(&config).is_empty());
+    }
+
+    /// A served session's working directory derives its WSL grant like a launched run's, behind
+    /// the one switch that says the served session holds the target at all.
+    #[cfg(windows)]
+    #[test]
+    fn a_served_session_derives_its_wsl_grant_only_when_named() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let project = directory.path().join("project");
+        std::fs::create_dir(&project).expect("project");
+        let body = |command_targets: &str| {
+            format!(
+                "[shell.wsl]\ndistribution = \"Test Linux\"\n[serve]\ncommand_targets = \
+                 {command_targets}\n"
+            )
+        };
+        let mut unnamed = resolve_with_config(&body("[]"));
+        unnamed.request.profile_named_per_session = true;
+        let mut named = resolve_with_config(&body("[\"wsl\"]"));
+        named.request.profile_named_per_session = true;
+        assert!(
+            unnamed.managed_wsl(Some(&project)).unwrap().is_none(),
+            "a served session reaches no unnamed target"
+        );
+        assert!(
+            named.managed_wsl(Some(&project)).unwrap().is_some(),
+            "the named target opens over the session's own directory"
+        );
+    }
+
+    /// An entry naming no target the installation can build is refused at startup, where the
+    /// operator reads it, rather than surfacing as a session that silently holds nothing.
+    #[test]
+    fn a_command_target_naming_no_configured_target_is_refused_at_startup() {
+        let run = |command_targets: &str| {
+            resolve_with_config(&format!(
+                r#"
+default_profile = "p"
+
+[accounts.p]
+backend = "openai-chat-completions"
+
+[profiles.p]
+account = "p"
+model = "m"
+
+[shell.ssh.build]
+host = "build.example"
+user = "dev"
+key = "/home/deploy/.ssh/id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
+
+[serve]
+command_targets = {command_targets}
+"#
+            ))
+        };
+        for (command_targets, expected) in [
+            ("[\"ssh:ghost\"]", "names no configured SSH target"),
+            ("[\"bogus\"]", "unknown command target 'bogus'"),
+        ] {
+            let error = run(command_targets)
+                .validate()
+                .expect_err("an entry naming no target must not be accepted");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        run("[\"ssh:build\"]")
+            .validate()
+            .expect("a named target is fine");
+    }
+
+    /// A `wsl` entry needs the managed target the installation can build: `[shell.wsl]`, and the
+    /// sandbox that bounds it.
+    #[cfg(windows)]
+    #[test]
+    fn a_wsl_command_target_naming_no_buildable_target_is_refused_at_startup() {
+        let run = |shell: &str| {
+            resolve_with_config(&format!(
+                r#"
+default_profile = "p"
+
+[accounts.p]
+backend = "openai-chat-completions"
+
+[profiles.p]
+account = "p"
+model = "m"
+
+{shell}
+
+[serve]
+command_targets = ["wsl"]
+"#
+            ))
+        };
+        let error = run("")
+            .validate()
+            .expect_err("no [shell.wsl] names no managed target");
+        assert!(error.to_string().contains("add `[shell.wsl]`"), "{error}");
+        let error = run("[shell]\nsandbox = false\n[shell.wsl]\ndistribution = \"Test Linux\"")
+            .validate()
+            .expect_err("the managed target needs the sandbox");
+        assert!(
+            error.to_string().contains("`[shell].sandbox = true`"),
+            "{error}"
+        );
     }
 
     /// A default the catalog refuses stops a run that needs it now, and is deferred for a resume,

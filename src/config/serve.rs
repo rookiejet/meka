@@ -96,8 +96,49 @@ pub(crate) struct ServeConfig {
     /// Bearer tokens configured for this deployment. An empty list is refused at startup: `meka
     /// serve` exits rather than binding a port nothing can authenticate against.
     pub(crate) tokens: Option<Vec<ServeTokenConfig>>,
+    /// Command targets a served session may reach, spelled `wsl` (the managed WSL execution
+    /// target from `[shell.wsl]`) or `ssh:<name>` (an `[shell.ssh.<name>]` target). Default empty:
+    /// a served session reaches no command target. An entry naming no configured target is
+    /// refused at startup.
+    pub(crate) command_targets: Option<Vec<String>>,
     /// Outbound webhook endpoints. Empty (the default) means Meka never makes an outbound request.
     pub(crate) webhooks: Option<Vec<WebhookConfig>>,
+}
+
+/// One entry of `[serve].command_targets`: a command target a served session may reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CommandTarget {
+    /// The managed WSL execution target from `[shell.wsl]`, spelled `wsl`.
+    Wsl,
+    /// An `[shell.ssh.<name>]` target, spelled `ssh:<name>`: the spelling its memory scope uses.
+    Ssh(String),
+}
+
+impl std::str::FromStr for CommandTarget {
+    type Err = String;
+
+    fn from_str(entry: &str) -> Result<Self, Self::Err> {
+        if entry == "wsl" {
+            return Ok(Self::Wsl);
+        }
+        if let Some(name) = entry.strip_prefix("ssh:")
+            && !name.is_empty()
+        {
+            return Ok(Self::Ssh(name.to_owned()));
+        }
+        Err(format!(
+            "unknown command target '{entry}'; use 'wsl' or 'ssh:<name>'"
+        ))
+    }
+}
+
+impl std::fmt::Display for CommandTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Wsl => f.write_str("wsl"),
+            Self::Ssh(name) => write!(f, "ssh:{name}"),
+        }
+    }
 }
 /// One entry in `[[serve.webhooks]]`.
 #[derive(Deserialize, Clone)]

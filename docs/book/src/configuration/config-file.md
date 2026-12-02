@@ -1082,8 +1082,11 @@ jailbroker_socket = "/var/run/jailbroker.sock"
 ### `[shell.wsl]`
 
 Windows only. Configure one trusted WSL 2 distribution. Unset by default; no distribution is
-selected automatically. This table has no effect without WSL paths in the run's additional
-directory flags. It requires `shell.sandbox = true` and is independent of
+selected automatically. The target exists only where a directory can be granted: WSL paths in the
+run's additional directory flags, a native workspace directory, or the session's own working
+directory. A `meka serve` session is granted its working directory alone, and only where
+[`serve.command_targets`](#servecommand_targets) names `wsl`. The table requires
+`shell.sandbox = true` and is independent of
 `shell.sandbox_backend`, which selects the native Windows sandbox.
 
 ```toml
@@ -1125,8 +1128,9 @@ host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL0example"
 | `certificate` | Optional, a client certificate for `key`. It is not proof of the server's identity and does not replace `host_key`. |
 
 The route needs `unrestricted` permission and `[permissions].network = "host"` (a client that
-dials the target's own address cannot honor a setting that confines the host), and
-`meka serve` sessions do not receive the targets. Forwarding, X11, the SSH agent and local
+dials the target's own address cannot honor a setting that confines the host), and a
+`meka serve` session reaches a target only where [`serve.command_targets`](#servecommand_targets)
+names it. Forwarding, X11, the SSH agent and local
 commands are disabled, `-F none` keeps the operator's own SSH configuration out, public-key
 authentication is the only method allowed, and the pinned
 key is presented through a private known-hosts file written for that call. See
@@ -2023,6 +2027,31 @@ scopes = [
 ```
 
 Scopes are flat: `memory:r` does not imply `memory:w`, and neither implies the other. See the [HTTP API scope table](../usage/http-api.md#scopes) for what each permits. An unrecognized scope logs a warning at startup and grants nothing, so a typo like `sessions:write` is visible rather than silently inert.
+
+### `serve.command_targets`
+
+Command targets a served session may reach: `wsl`, the [managed WSL execution target](#shellwsl),
+or `ssh:<name>`, one [`[shell.ssh.<name>]`](#shellssh) target.
+
+| Type | Default |
+|------|---------|
+| `array` of `string` | `[]` |
+
+```toml
+[serve]
+command_targets = ["wsl", "ssh:build"]
+```
+
+A session you launch yourself (the screen, a one-shot run, `meka acp`) reaches every configured
+target whatever this list says. The list exists because a served session's clients attach to a
+standing server rather than launching Meka, so the process's logins and execution target reach
+them only where you name them.
+
+Naming a target changes what a session holds, not what a call needs: the [`ssh`
+route](../tools/shell.md#shell_execute-with-ssh) still requires `unrestricted` permission and
+`[permissions].network = "host"`, and the `subshell_*` tools still need `[shell].sandbox = true`
+and open only over the session's own working directory. An entry naming no configured target is
+refused at startup.
 
 ### `[[serve.webhooks]]`
 
