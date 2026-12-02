@@ -66,18 +66,6 @@ pub(crate) fn file_identity_provider_allows(fs_name: &str, drive_type: u32) -> b
     drive_type == DRIVE_FIXED && matches!(fs_name, "NTFS" | "ReFS")
 }
 
-/// The Windows providers whose file identity a mount's verification can hold: local fixed NTFS,
-/// and nothing else. A guest's drive mount derives its inode from the Windows file identity
-/// within a constant offset on NTFS, which is what the runner's distance check verifies. ReFS
-/// publishes a packed 128-bit identity instead and documents its 64-bit index as not unique, so
-/// a mount there is refused at the door rather than failing at the guest.
-#[cfg(windows)]
-pub(crate) fn mount_identity_provider_allows(fs_name: &str, drive_type: u32) -> bool {
-    /// `GetDriveTypeW`'s fixed local volume.
-    const DRIVE_FIXED: u32 = 3;
-    drive_type == DRIVE_FIXED && fs_name == "NTFS"
-}
-
 /// Refuse a path whose volume cannot promise a stable file identity, naming what cannot be
 /// established there.
 #[cfg(windows)]
@@ -90,21 +78,6 @@ pub(crate) fn require_file_identity_volume(
         purpose,
         file_identity_provider_allows,
         "a local fixed NTFS or ReFS volume",
-    )
-}
-
-/// Refuse a mount on a path whose volume cannot promise an identity the guest's verification can
-/// check.
-#[cfg(windows)]
-pub(crate) fn require_mount_volume(
-    target: &std::path::Path,
-    purpose: &str,
-) -> std::result::Result<(), String> {
-    require_volume(
-        target,
-        purpose,
-        mount_identity_provider_allows,
-        "a local fixed NTFS volume",
     )
 }
 
@@ -200,6 +173,102 @@ pub(crate) fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentit
         u64::from(information.dwVolumeSerialNumber),
         (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
     ))
+}
+/// Read the identity of an already-open file at full width, from the descriptor rather than the
+/// path.
+///
+/// [`file_identity`] reports the 64-bit index Windows has always exposed, which on NTFS is the
+/// whole identity. ReFS keeps a wider one whose halves fold into the index the filesystem reports
+/// to guest code, so verifying a mount on ReFS needs both halves. The tuple is `(volume serial,
+/// low 64, high 64)`; the high half is zero on NTFS.
+///
+/// A platform that is neither Unix nor Windows gets a compile error here rather than a lock nothing
+/// revalidates.
+#[cfg(unix)]
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the host reads this identity; the guest reads the wire form"
+    )
+)]
+pub(crate) fn file_identity_128(file: &std::fs::File) -> std::io::Result<(u64, u64, u64)> {
+    let (volume_serial, index) = file_identity(file)?;
+    Ok((volume_serial, index, 0))
+}
+#[cfg(windows)]
+pub(crate) fn file_identity_128(file: &std::fs::File) -> std::io::Result<(u64, u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    // SAFETY: `FILE_ID_INFO` is plain data with no niche, so an all-zero value is a valid one to
+    // hand out for filling.
+    let mut information: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is borrowed from a live `File` for the duration of the call, and the
+    // pointer is to a stack local of exactly the type the call expects. `FileIdInfo` is the class
+    // that fills `FILE_ID_INFO`, and the length is that struct's.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileIdInfo,
+            &mut information as *mut FILE_ID_INFO as _,
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let id = information.FileId.Identifier;
+    let mut low = [0u8; 8];
+    low.copy_from_slice(&id[..8]);
+    let mut high = [0u8; 8];
+    high.copy_from_slice(&id[8..]);
+    Ok((
+        information.VolumeSerialNumber,
+        u64::from_le_bytes(low),
+        u64::from_le_bytes(high),
+    ))
+}
+/// The canonical spelling of an already-open file's path, in the case the volume stores it, read
+/// from the descriptor rather than by resolving the name again. `GetFinalPathNameByHandleW` walks
+/// the file object's own names, so the spelling this returns and the identity the same handle
+/// reports come from one open object with no lookup in between. The `\\?\` verbatim prefix is
+/// stripped, so the result compares as the same directory a grant spells.
+#[cfg(windows)]
+pub(crate) fn file_final_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle};
+
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is borrowed from a live `File` for the duration of the call, and the
+        // buffer is writable for the length passed.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as _,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        };
+        if length == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // A full buffer reports the length it needs, terminating NUL included; a successful copy
+        // reports the length it copied, not including the NUL, which always fits.
+        if length as usize >= buffer.len() {
+            buffer.resize(length as usize, 0);
+            continue;
+        }
+        buffer.truncate(length as usize);
+        return Ok(strip_verbatim(std::path::PathBuf::from(
+            std::ffi::OsString::from_wide(&buffer),
+        )));
+    }
 }
 /// How many directory entries name this file. Windows keeps the count in the file's handle
 /// information and exposes no stable `Metadata` method for it; the number is what tells a staged

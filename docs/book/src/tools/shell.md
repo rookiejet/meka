@@ -148,8 +148,9 @@ written to a direct workspace persist. A grant not selected is not mounted; syml
 crossings and overlapping grants are refused. A workspace directory the runner can resolve is
 also a Windows-backed guest view of the managed target: the guest reads the kernel's own mount
 table to find the drive mount and verifies the opened directory against the file identity the
-host pinned, calibrated through the drive mount's own root because the guest's inode view derives
-from the file identity rather than reporting it. Nothing is written into the granted directory to
+host pinned — the identity must derive the inode the drive mount reports under a derivation this
+platform's mounts are known to use, and must line up with the drive mount's own root, whose
+identity travels in the request's ancestor chain. Nothing is written into the granted directory to
 prove it, at `read` or at `workspace`.
 
 ### Scratch workspaces

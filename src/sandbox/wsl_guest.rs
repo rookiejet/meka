@@ -769,65 +769,86 @@ fn open_windows_directory(root: &subshell::WindowsRoot) -> Result<(File, PathBuf
         openat2_beneath(&mount_fd, remainder, false)?
     };
 
-    // The verification, in two halves, on the opened descriptor. The host pinned the directory's
+    // The verification on the opened descriptor, in three legs. The host pinned the directory's
     // file identity when it admitted the request and read the same identity for every ancestor of
-    // the spelling, so the drive mount's root is named in `roots`. This platform's drive mounts do
-    // not report the Windows file identity as the inode — the guest's view is the host's identity
-    // under a per-volume derivation — so the identities are compared as distances: the opened
-    // directory minus the mount root in the guest's view must equal the pinned directory minus
-    // the pinned mount root. A derivation outside a constant offset per volume fails this closed.
-    let Some(pinned_root) = root
-        .roots
-        .iter()
-        .find(|entry| subshell::windows_spelling_eq(&entry.windows, &mount_windows_root))
-    else {
-        bail!(
-            "the request carries no identity for the resolved mount root {:?}",
-            mount_windows_root
-        );
-    };
+    // the spelling through handles it still holds, so the drive mount's root is named in `roots`
+    // and nothing along the chain can be renamed or replaced while the call stands.
+    //
+    // The first leg folds the identity forward through the derivations this platform's drive
+    // mounts are known to turn file identity into guest inodes with: the 64-bit index under a
+    // constant offset on NTFS, and both halves of the wider identity packed under a type tag on
+    // ReFS. The opened directory's inode must be one of those forms; a platform deriving its
+    // inodes some other way fails this leg closed.
+    let low = root.file_index;
+    let high = root.file_index_high;
     let mut opened: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: the directory fd is open and the stat buffer is writable for the call.
     if unsafe { libc::fstat(directory.as_raw_fd(), &raw mut opened) } != 0 {
         return Err(io::Error::last_os_error())
             .context("cannot read the Windows-backed mount's file identity");
     }
-    let point_c = CString::new(point.as_bytes())?;
-    let mut mounted: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: the mount point is a NUL-terminated path and the stat buffer is writable for the
-    // call.
-    if unsafe { libc::stat(point_c.as_ptr(), &raw mut mounted) } != 0 {
-        return Err(io::Error::last_os_error())
-            .context("cannot read the drive mount root's file identity");
+    let opened_ino = opened.st_ino as u64;
+    let mut derived = vec![low, low.wrapping_add(2)];
+    for tag in 2..=4u64 {
+        derived.push((tag << 60) | ((low << 12) | high));
+        derived.push((tag << 60) | ((low << 12) | high.wrapping_add(2)));
+    }
+    let mut verified = derived.contains(&opened_ino);
+    // The second leg compares identity distances against the mounted drive root, which needs no
+    // assumption about the derivation beyond one constant per volume: the opened directory minus
+    // the mount root in the guest's view must equal the pinned directory minus the pinned mount
+    // root. A request whose chain names no entry for the resolved mount root has no calibration
+    // for this leg, and the legs stand without it.
+    if let Some(pinned_root) = root
+        .roots
+        .iter()
+        .find(|entry| subshell::windows_spelling_eq(&entry.windows, &mount_windows_root))
+    {
+        let point_c = CString::new(point.as_bytes())?;
+        let mut mounted: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the mount point is a NUL-terminated path and the stat buffer is writable for
+        // the call.
+        if unsafe { libc::stat(point_c.as_ptr(), &raw mut mounted) } != 0 {
+            return Err(io::Error::last_os_error())
+                .context("cannot read the drive mount root's file identity");
+        }
+        verified |= opened_ino.wrapping_sub(mounted.st_ino as u64)
+            == root.file_index.wrapping_sub(pinned_root.file_index);
     }
     ensure!(
-        (opened.st_ino as u64).wrapping_sub(mounted.st_ino as u64)
-            == root.file_index.wrapping_sub(pinned_root.file_index),
+        verified,
         "the Windows-backed mount does not carry the identity the host admitted: {}",
         guest_path.display()
     );
-    // And the opened object's own name must invert to the admitted spelling: the descriptor's
-    // true path, read back through the kernel rather than trusted from the walk, mapped through
-    // the same drive mount, is the spelling the host admitted or the resolution is not the one
-    // the request named.
+    // The third leg is the inversion: the opened object's own name must invert to the admitted
+    // spelling. The descriptor's true path, read back through the kernel rather than trusted from
+    // the walk, mapped through the same drive mount, must carry the admitted tail in the very case
+    // the host pinned — an exact compare, not the case-insensitive match Windows resolution
+    // allows, so a case alias cannot stand in for the directory the host admitted.
     let true_path = std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()))
         .context("cannot read the Windows-backed mount's own path")?;
-    let under = true_path.strip_prefix(&mount_point)?;
-    let mut spelled = if mount_windows_root.ends_with(['\\', '/']) {
-        mount_windows_root.clone()
-    } else {
-        format!("{mount_windows_root}\\")
-    };
-    for part in under.components() {
-        if let std::path::Component::Normal(part) = part {
-            if !spelled.ends_with('\\') {
-                spelled.push('\\');
-            }
-            spelled.push_str(&part.to_string_lossy());
-        }
-    }
+    let under = true_path
+        .strip_prefix(&mount_point)
+        .context("the opened directory is not under the drive mount it resolved through")?;
+    let true_tail: Option<Vec<&std::ffi::OsStr>> = under
+        .components()
+        .map(|part| match part {
+            std::path::Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let true_tail = true_tail.context("the opened directory's path is not a plain directory")?;
+    let (_, mount_comps) = subshell::windows_components(&mount_windows_root)
+        .ok_or_else(|| anyhow::anyhow!("invalid Windows mount root {mount_windows_root:?}"))?;
+    let (_, wire_comps) = subshell::windows_components(&root.windows)
+        .ok_or_else(|| anyhow::anyhow!("invalid Windows directory: {:?}", root.windows))?;
+    let wire_tail = wire_comps
+        .get(mount_comps.len().min(wire_comps.len())..)
+        .unwrap_or_default();
     ensure!(
-        subshell::windows_spelling_eq(&spelled, &root.windows),
+        wire_tail.len() == true_tail.len()
+            && std::iter::zip(wire_tail, &true_tail)
+                .all(|(wire, opened)| wire.as_bytes() == opened.as_bytes()),
         "the Windows-backed mount is not the directory the host admitted: {}",
         guest_path.display()
     );

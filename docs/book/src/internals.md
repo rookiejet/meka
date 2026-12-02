@@ -369,20 +369,27 @@ before
 any grant, command or transfer byte is read, and the refusal says how to replace a stale installed
 runner rather than falling back to a bundled one. A transfer request carries no script and runs in
 a guest directory. Each mount source is either a plain guest path string or a `WindowsRoot` object
-with `windows` (the operator's drive-absolute spelling), `file_index` (the file identity the host
-admitted the directory under), `roots` (the same identity for every strict ancestor of the
-spelling, the drive root included), and `masks` (relative component paths of the private
-directories masked inside the root, carried as empty directories to the command). The host pins
-the directory's identity by holding it open for the call, which denies its deletion and rename.
-The guest resolves the Windows root from the kernel's own mount table and verifies the opened
-directory before the mount is trusted, in two halves. A drive mount derives the inode from the
-Windows file identity rather than reporting it, so the identities are compared as distances: the
-opened directory minus the drive mount's root in the guest's view must equal the pinned directory
-minus the pinned root, the entry in `roots` that names the mount's `path=` root. And the opened
-descriptor's own path, read back through the kernel rather than trusted from the walk, must map
-through the same drive mount to the admitted spelling. A wrong translation, a swapped directory
-or a derivation outside a constant offset per volume fails closed. Nothing is written into the
-granted directory at either level. An export source is typed on the wire: a root that is either the
+with `windows` (the drive-absolute spelling in the case the volume stores it, read from the same
+handle as the identity), `file_index` and `file_index_high` (the volume's 128-bit file identity:
+the 64-bit index and the high half above it, the latter zero on NTFS where the index is the whole
+identity), `roots` (the same identity for every strict ancestor of the spelling, the drive root
+included, each read through its own held handle), and `masks` (relative component paths of the
+private directories masked inside the root, carried as empty directories to the command). The
+host pins the whole chain by holding every one of those handles open for the call, which denies
+the deletion and rename of the directory and its ancestors alike. The guest resolves the Windows
+root from the kernel's own mount table and verifies the opened directory before the mount is
+trusted, in three legs. The identity the request carries, folded forward through the derivations
+this platform's drive mounts turn file identity into guest inodes with — the 64-bit index under a
+constant offset on NTFS, both halves of the wider identity packed under a type tag on ReFS —
+must produce the opened directory's inode. Alternatively the identities line up as distances: the
+opened directory minus the drive mount's root in the guest's view equals the pinned directory
+minus the pinned root, the entry in `roots` that names the mount's `path=` root, which needs no
+assumption about the derivation beyond one constant per volume. And the opened descriptor's own
+path, read back through the kernel rather than trusted from the walk, must map through the same
+drive mount to the admitted spelling, with the tail beyond the mount root compared exactly in the
+case the host pinned so a case alias cannot stand in for the admitted directory. A wrong
+translation, a swapped directory, an inode derived some other way, or a name that is not the
+admitted one fails closed. Nothing is written into the granted directory at either level. An export source is typed on the wire: a root that is either the
 request's own scratch workspace or one of its numbered mounts, plus validated relative components
 beneath it. No free-standing absolute path is accepted as an export source, and a component that
 is empty, `.`, `..`, or contains a separator or NUL is refused before anything is opened. The

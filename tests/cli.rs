@@ -349,32 +349,59 @@ async fn guest_windows_mount_identity_is_verified_before_the_mount() {
     let root_ref = 0x1000_0000_0000_0001u64;
     let pinned = root_ref.wrapping_add(inode.wrapping_sub(root_inode));
 
-    // Each case speaks the wire directly to the runner: the identity the host would have pinned
-    // runs the script, one that names any other directory is refused before anything runs, and
-    // no identity at all never travels. A request with no root identity is refused too: nothing
-    // calibrates without it.
+    // Each case speaks the wire directly to the runner: an identity that matches the directory
+    // under a derivation the guest knows runs the script, one that names any other directory is
+    // refused before anything runs, and no identity at all never travels. The distance form
+    // calibrates against the root chain; the forward form needs nothing but the identity itself,
+    // so a request whose chain is empty still verifies there. A root identity may carry its
+    // identity in the high half alone — a ReFS index need not be unique in the low half — and the
+    // pair `(0, 0)` is the only "no identity" placeholder.
     let install = Install::new();
     let timeout_ms = 5_000_u64;
-    for (name, carried, roots, expected) in [
+    for (name, carried, high, roots, expected) in [
         (
-            "the pinned identity",
+            "the pinned identity, calibrated against the drive root",
             pinned,
-            vec![serde_json::json!({"windows": windows_root, "file_index": root_ref})],
+            0u64,
+            vec![
+                serde_json::json!({"windows": windows_root, "file_index": root_ref, "file_index_high": 0}),
+            ],
+            Some(7),
+        ),
+        (
+            "a derived identity with no root chain",
+            inode.wrapping_sub(2),
+            0u64,
+            Vec::new(),
+            Some(7),
+        ),
+        (
+            "an identity carried in the high half, calibrated against a zero low half",
+            inode.wrapping_sub(root_inode),
+            0u64,
+            vec![
+                serde_json::json!({"windows": windows_root, "file_index": 0, "file_index_high": 5}),
+            ],
             Some(7),
         ),
         (
             "an identity for another directory",
             pinned.wrapping_add(1),
-            vec![serde_json::json!({"windows": windows_root, "file_index": root_ref})],
+            0u64,
+            vec![
+                serde_json::json!({"windows": windows_root, "file_index": root_ref, "file_index_high": 0}),
+            ],
             None,
         ),
         (
             "no identity at all",
             0,
-            vec![serde_json::json!({"windows": windows_root, "file_index": root_ref})],
+            0u64,
+            vec![
+                serde_json::json!({"windows": windows_root, "file_index": root_ref, "file_index_high": 0}),
+            ],
             None,
         ),
-        ("no root identity", pinned, Vec::new(), None),
     ] {
         let mut command = tokio::process::Command::from(install.meka(&["subshell-runner"]));
         let mut child = command
@@ -395,7 +422,7 @@ async fn guest_windows_mount_identity_is_verified_before_the_mount() {
         let request = serde_json::json!({
             "version": 3, "op": format!("{timeout_ms:032x}"),
             "access": "read",
-            "working_directory": {"windows": windows, "file_index": carried, "roots": roots},
+            "working_directory": {"windows": windows, "file_index": carried, "file_index_high": high, "roots": roots},
             "workspace": [], "readable": [], "timeout_ms": timeout_ms,
             "script": "test -d .; exit 7",
         });
@@ -2088,9 +2115,11 @@ fn windows_wsl_exports_from_the_admitted_scope_into_the_write_boundary() {
 
 /// A Windows-backed grant mounts at `read` as well: the granted directory is verified by its
 /// pinned file identity — nothing is written into it — and the mount is read-only there, so the
-/// command sees the tree and cannot touch it. Only a distro whose drive mount reports the Windows
-/// file ID as its inode verifies at all, so the positive case is also the check that the two
-/// platforms name the same object.
+/// command sees the tree and cannot touch it. Only a distro whose drive mount derives its guest
+/// inodes from the Windows file identity verifies at all, so the positive case is also the check
+/// that the two platforms name the same object. The scenario runs on NTFS always, and on ReFS
+/// when `MEKA_TEST_REFS_DIR` names a directory there: ReFS folds the wider file identity into the
+/// guest inode differently, and the mount must verify under that derivation too.
 #[cfg(windows)]
 #[test]
 #[ignore = "requires a compatible WSL 2 distro and an embedded Linux runner payload"]
@@ -2100,7 +2129,26 @@ fn windows_wsl_a_windows_backed_mount_is_read_only_and_verified_at_read_level() 
     // spelled and the runner finds its guest view from the kernel's own mount table.
     let source = tempfile::tempdir().expect("a temporary directory");
     std::fs::write(source.path().join("seen"), "here\n").expect("a file in the grant");
-    let grant = source.path().to_string_lossy().into_owned();
+    probe_verified_mount(&distro, source.path());
+    match std::env::var("MEKA_TEST_REFS_DIR") {
+        Ok(refs) => {
+            let at = std::path::PathBuf::from(refs)
+                .join(format!("meka-refs-probe-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&at);
+            std::fs::create_dir_all(&at).expect("a ReFS scratch directory");
+            std::fs::write(at.join("seen"), "here\n").expect("a file in the ReFS grant");
+            probe_verified_mount(&distro, &at);
+            std::fs::remove_dir_all(&at).expect("clean the ReFS scratch directory");
+        }
+        Err(_) => eprintln!("MEKA_TEST_REFS_DIR is not set; the ReFS mount case is skipped"),
+    }
+}
+
+/// The verified-mount scenario against one grant directory: open it, read from it, try a write,
+/// close, and confirm the grant holds exactly what it held before the handle opened.
+#[cfg(windows)]
+fn probe_verified_mount(distro: &str, grant_dir: &std::path::Path) {
+    let grant = grant_dir.to_string_lossy().into_owned();
 
     let install = Install::new();
     install.write_config(&format!(
@@ -2152,7 +2200,7 @@ fn windows_wsl_a_windows_backed_mount_is_read_only_and_verified_at_read_level() 
     );
     // Proving the mount wrote nothing into the grant, and the refused touch left nothing either:
     // the grant holds exactly what it held before the handle opened.
-    let names: Vec<String> = std::fs::read_dir(source.path())
+    let names: Vec<String> = std::fs::read_dir(grant_dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();

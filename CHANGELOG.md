@@ -56,10 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: a workspace directory the runner can resolve is also a Windows-backed guest view of
   the managed WSL target. The guest reads the kernel's own mount table to find the drive mount,
   opens beneath it without crossing symlinks or filesystems, and verifies the opened directory
-  against the file identity chain the host pinned for the request — calibrated through the drive
-  mount's own root, since the guest's inode view derives from the file identity rather than
-  reporting it — before the mount is trusted. A native directory that cannot name a
-  drive-absolute path keeps its native meaning alone.
+  against the file identity chain the host pinned for the request — the identity folded through
+  the derivations this platform's mounts turn file identity into guest inodes with, or
+  calibrated as a distance against the drive mount's own root — before the mount is trusted. A
+  native directory that cannot name a drive-absolute path keeps its native meaning alone.
 - Windows: `shell_execute` takes an optional `wsl` parameter that routes the command through the
   managed WSL target as a one-shot confined call, a call-bound channel created and destroyed
   within the call rather than a persistent endpoint. Raw `wsl.exe` in `shell_execute` keeps its
@@ -97,12 +97,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching Linux `meka` binary under the configured runner path, or remove it so the bundled
   runner deploys.
 - A Windows-backed mount is admitted at `read` too, not only at `workspace`: the host pins the
-  granted directory's file identity by holding it open, so proving a mount writes nothing into
-  the granted directory at either level. Mounts at `read` are read-only, as every `read` mount
-  is. A mount is admitted only on a local fixed NTFS volume — the one whose file identity the
-  guest's distance check can verify; ReFS publishes a packed identity the check cannot hold, and
-  anything else cannot promise stable identities at all — and a mount whose opened directory
-  does not carry the admitted identity fails closed before the command runs.
+  granted directory's file identity and every ancestor's by holding each open, so proving a mount
+  writes nothing into the granted directory at either level and nothing along the path can be
+  renamed or replaced while the call stands. Mounts at `read` are read-only, as every `read`
+  mount is. A mount is admitted on a local fixed NTFS or ReFS volume — the ones whose file
+  identity the guest's verification can hold, whether the identity derives the guest inode within
+  a constant offset (NTFS) or folds into it under a known packing (ReFS) — and a mount whose
+  opened directory does not carry the admitted identity, or whose name does not invert to the
+  admitted spelling in its pinned case, fails closed before the command runs.
 - The working directory counts as a derived Windows grant for the managed WSL target: a plain
   run launched from a directory gets the `subshell_*` tools without naming a directory flag. A
   working directory that is not a drive-absolute Windows directory, that lies inside Meka's

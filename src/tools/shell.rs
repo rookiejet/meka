@@ -9336,22 +9336,6 @@ mod tests {
                     "{refused:?} was accepted"
                 );
             }
-            // A mount's verification holds on NTFS alone: ReFS publishes a packed identity the
-            // guest's distance check cannot verify, so it is refused at the door.
-            assert!(crate::fs::mount_identity_provider_allows(
-                "NTFS",
-                DRIVE_FIXED
-            ));
-            for refused in [
-                ("ReFS", DRIVE_FIXED),
-                ("NTFS", DRIVE_REMOTE),
-                ("9p", DRIVE_FIXED),
-            ] {
-                assert!(
-                    !crate::fs::mount_identity_provider_allows(refused.0, refused.1),
-                    "{refused:?} was accepted for a mount"
-                );
-            }
         }
 
         /// A destination name that is already taken is refused while the plan is made, before a
