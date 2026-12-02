@@ -246,6 +246,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the remote command's state is reported unknown.
 - A sandboxed shell configured through a WSL or SSH route is admitted when the native sandbox is
   unavailable, since a native sandbox cannot apply to the route.
+- A `meka serve` session reaches the command targets `[serve].command_targets` names: the
+  `subshell_*` tools and `shell_execute`'s `wsl` and `ssh` routes appear where the list names a
+  target, and a served session holds no target the list does not name.
 
 ## [0.96.2] - 2026-11-22
 

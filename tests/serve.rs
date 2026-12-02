@@ -3831,6 +3831,104 @@ fn create_session_id(harness: &ServeTestHarness) -> String {
         .to_string()
 }
 
+/// Naming `wsl` in `[serve].command_targets` hands a served session the managed WSL target over
+/// its own working directory, and with it the `subshell_*` family. The reach is read from the
+/// shared config after the server resolves its own `[serve]` section, which is where a session's
+/// reach is lost when the section does not survive to the session build. Windows-only, like the
+/// target itself: elsewhere the managed WSL target does not exist and a config naming it is
+/// refused at startup.
+#[cfg(windows)]
+#[test]
+fn a_served_session_gets_the_subshell_tools_when_command_targets_names_wsl() {
+    let harness = ServeTestHarness::spawn_with_prelude(
+        "[shell.wsl]\ndistribution = \"Test Linux\"\n",
+        "command_targets = [\"wsl\"]\n",
+        serde_json::json!([]),
+    );
+    let id = create_session_id(&harness);
+    let tools: serde_json::Value = harness
+        .request(reqwest::Method::GET, &format!("/v1/sessions/{id}/tools"))
+        .send()
+        .expect("tools")
+        .json()
+        .expect("parse");
+    let names: Vec<&str> = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for name in [
+        "subshell_open",
+        "subshell_execute",
+        "subshell_export",
+        "subshell_close",
+    ] {
+        assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+}
+
+/// What `command_targets` does not name, a served session does not reach: the list is the whole
+/// reach, so an empty one leaves the `subshell_*` family out whatever `[shell.wsl]` configures.
+#[test]
+fn a_served_session_gets_no_subshell_tools_when_command_targets_names_nothing() {
+    let harness = ServeTestHarness::spawn_with_prelude(
+        "[shell.wsl]\ndistribution = \"Test Linux\"\n",
+        "command_targets = []\n",
+        serde_json::json!([]),
+    );
+    let id = create_session_id(&harness);
+    let tools: serde_json::Value = harness
+        .request(reqwest::Method::GET, &format!("/v1/sessions/{id}/tools"))
+        .send()
+        .expect("tools")
+        .json()
+        .expect("parse");
+    let names: Vec<&str> = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for name in [
+        "subshell_open",
+        "subshell_execute",
+        "subshell_export",
+        "subshell_close",
+    ] {
+        assert!(
+            !names.contains(&name),
+            "{name} reached a session naming no target"
+        );
+    }
+}
+
+/// `shell_execute` declares `read` when a route confines it, so a served session that reaches a
+/// named SSH target carries the route even with the native sandbox off: the catalog's level is
+/// the observable, and an unreachable target leaves the tool at `unrestricted`.
+#[test]
+fn a_served_session_reaches_the_ssh_targets_command_targets_names() {
+    let harness = ServeTestHarness::spawn_with_prelude(
+        "[shell]\nsandbox = false\n\n[shell.ssh.build]\nhost = \"build.example\"\nuser = \"dev\"\n\
+         key = \"C:\\\\key\"\nhost_key = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest\"\n",
+        "command_targets = [\"ssh:build\"]\n",
+        serde_json::json!([]),
+    );
+    let id = create_session_id(&harness);
+    let tools: serde_json::Value = harness
+        .request(reqwest::Method::GET, &format!("/v1/sessions/{id}/tools"))
+        .send()
+        .expect("tools")
+        .json()
+        .expect("parse");
+    let shell = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == "shell_execute")
+        .expect("shell_execute registered");
+    assert_eq!(shell["required_permission"], "read", "{shell}");
+}
 /// The directory a relative `[instructions].files` entry resolves against is the session's, which
 /// under `serve` the client chooses per session, not the one the server runs in: the server's own
 /// directory is the repository, whose `AGENTS.md` says nothing about haiku.

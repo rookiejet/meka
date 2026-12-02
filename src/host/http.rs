@@ -88,7 +88,10 @@ pub(crate) async fn run_serve(
     store: Store,
     mcp_manager: Option<Arc<mcp::McpClientManager>>,
 ) -> anyhow::Result<()> {
-    let mut serve = resolve_serve(config.serve.take()).map_err(|error| anyhow::anyhow!(error))?;
+    // Cloned, not taken: `config` becomes the shared config every session builds against, and
+    // `managed_wsl` and `session_ssh` read its `[serve]` for the command targets a served session
+    // may reach. A taken section leaves every session holding none.
+    let mut serve = resolve_serve(config.serve.clone()).map_err(|error| anyhow::anyhow!(error))?;
     if let Some(bind_override) = config.request.serve_bind_override.take() {
         serve.bind = bind_override;
     }
