@@ -53,6 +53,122 @@ pub(crate) fn resolve_symlink_target(path: &Path) -> std::path::PathBuf {
 /// `(device, inode)` on Unix, `(volume serial, file index)` on Windows: what makes "the thing I
 /// locked" and "the thing at this path" the same question.
 pub(crate) type FileIdentity = (u64, u64);
+
+/// The Windows providers whose file identity a caller may trust: a local fixed NTFS or ReFS
+/// volume, and nothing else. Those are the providers where an identity is stable, a no-replace
+/// rename fails on a name that exists, and a held open handle denies the deletion and rename of
+/// what it holds. A DrvFS or network-backed name, a FAT volume and anything unrecognized cannot
+/// promise those, so they are refused at the door rather than trusted to behave.
+#[cfg(windows)]
+pub(crate) fn file_identity_provider_allows(fs_name: &str, drive_type: u32) -> bool {
+    /// `GetDriveTypeW`'s fixed local volume.
+    const DRIVE_FIXED: u32 = 3;
+    drive_type == DRIVE_FIXED && matches!(fs_name, "NTFS" | "ReFS")
+}
+
+/// The Windows providers whose file identity a mount's verification can hold: local fixed NTFS,
+/// and nothing else. A guest's drive mount derives its inode from the Windows file identity
+/// within a constant offset on NTFS, which is what the runner's distance check verifies. ReFS
+/// publishes a packed 128-bit identity instead and documents its 64-bit index as not unique, so
+/// a mount there is refused at the door rather than failing at the guest.
+#[cfg(windows)]
+pub(crate) fn mount_identity_provider_allows(fs_name: &str, drive_type: u32) -> bool {
+    /// `GetDriveTypeW`'s fixed local volume.
+    const DRIVE_FIXED: u32 = 3;
+    drive_type == DRIVE_FIXED && fs_name == "NTFS"
+}
+
+/// Refuse a path whose volume cannot promise a stable file identity, naming what cannot be
+/// established there.
+#[cfg(windows)]
+pub(crate) fn require_file_identity_volume(
+    target: &std::path::Path,
+    purpose: &str,
+) -> std::result::Result<(), String> {
+    require_volume(
+        target,
+        purpose,
+        file_identity_provider_allows,
+        "a local fixed NTFS or ReFS volume",
+    )
+}
+
+/// Refuse a mount on a path whose volume cannot promise an identity the guest's verification can
+/// check.
+#[cfg(windows)]
+pub(crate) fn require_mount_volume(
+    target: &std::path::Path,
+    purpose: &str,
+) -> std::result::Result<(), String> {
+    require_volume(
+        target,
+        purpose,
+        mount_identity_provider_allows,
+        "a local fixed NTFS volume",
+    )
+}
+
+#[cfg(windows)]
+fn require_volume(
+    target: &std::path::Path,
+    purpose: &str,
+    allows: fn(&str, u32) -> bool,
+    promise: &str,
+) -> std::result::Result<(), String> {
+    use std::{os::windows::ffi::OsStrExt as _, path::Component};
+
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+    // The volume root is the prefix and root components, like `C:\`; the API classifies a root,
+    // not a deep path, so the target's own depth plays no part in the judgement.
+    let root: std::path::PathBuf = target
+        .components()
+        .take_while(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+        .collect();
+    if root.as_os_str().is_empty() {
+        return Err(format!("{} has no volume root to judge", target.display()));
+    }
+    let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
+    if !root.to_string_lossy().ends_with(['\\', '/']) {
+        wide.push(u16::from(b'\\'));
+    }
+    wide.push(0);
+    let mut fs_name = [0u16; 64];
+    let mut flags = 0u32;
+    // SAFETY: the buffers are writable for the lengths passed and the root is NUL-terminated.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut flags),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    let fs_name = if ok == 0 {
+        "unknown".to_string()
+    } else {
+        let length = fs_name
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(fs_name.len());
+        String::from_utf16_lossy(fs_name.get(..length).unwrap_or_default())
+    };
+    // SAFETY: the root is NUL-terminated; the call only classifies it.
+    let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+    if !allows(&fs_name, drive_type) {
+        return Err(format!(
+            "{} is not on {} ({}); {} cannot be established there",
+            target.display(),
+            promise,
+            fs_name,
+            purpose
+        ));
+    }
+    Ok(())
+}
 /// Read the identity of an already-open file, from the descriptor rather than the path.
 ///
 /// A platform that is neither Unix nor Windows gets a compile error here rather than a lock nothing

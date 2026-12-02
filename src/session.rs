@@ -246,12 +246,6 @@ pub(crate) struct SessionCells {
     /// Guest grants are supplied by this invocation, never restored from a session row.
     #[cfg(windows)]
     pub(crate) wsl: Option<Arc<crate::subshell::Target>>,
-    /// Whether every directory grant the managed WSL target admits is Windows-backed, so opening
-    /// it needs `workspace` rather than `read`: a Windows mount is proved by the host before the
-    /// guest resolves it, and `read` does not carry that proof. False when there is no target; the
-    /// two are set together from the configuration that resolved one.
-    #[cfg(windows)]
-    pub(crate) wsl_needs_workspace: bool,
     /// Named SSH targets from `[shell.ssh]`.
     pub(crate) ssh_targets: std::collections::BTreeMap<String, Arc<crate::subshell::SshTarget>>,
     pub(crate) cwd: crate::workspace::SharedCwd,
@@ -336,8 +330,6 @@ impl SessionCells {
             permission,
             #[cfg(windows)]
             wsl: None,
-            #[cfg(windows)]
-            wsl_needs_workspace: false,
             ssh_targets: std::collections::BTreeMap::new(),
             cwd,
             roots,
@@ -358,20 +350,13 @@ impl SessionCells {
         }
     }
 
-    /// Install the managed WSL target together with what its grants are made of.
+    /// Install the managed WSL target.
     ///
-    /// One fact in two pieces: a target whose every grant is Windows-backed can be opened only at
-    /// `workspace`, so a caller that set the target alone would leave
-    /// [`Self::active_memory_scopes`] claiming a route `Target::request` refuses. `None` with
-    /// `false` is no managed target, which is the default.
+    /// The target alone is the whole fact: every route it admits is reachable at `read` or above,
+    /// so nothing beyond its presence holds a target's configuration from the session.
     #[cfg(windows)]
-    pub(crate) fn set_managed_wsl(
-        &mut self,
-        target: Option<Arc<crate::subshell::Target>>,
-        needs_workspace: bool,
-    ) {
+    pub(crate) fn set_managed_wsl(&mut self, target: Option<Arc<crate::subshell::Target>>) {
         self.wsl = target;
-        self.wsl_needs_workspace = needs_workspace;
     }
 
     /// The scope keys this session can actually be on: `windows` on a Windows host,
@@ -404,21 +389,16 @@ impl SessionCells {
         let shell_reaches = shell.is_some_and(|required| level.allows(required));
         // The WSL cell exists only on Windows, where a guest can be opened; the Linux build has
         // no such target at all. A handle and a one-shot route both need `read` at least
-        // (`Target::request` turns anything below it away unconditionally), and a target whose
-        // only grants are Windows-backed needs `workspace` on top: proving a Windows mount's
-        // identity is what that level buys, and a `read` session can select no working directory
-        // from such a target at all.
+        // (`Target::request` turns anything below it away unconditionally); at `read` the target's
+        // mounts are read-only, which is a route all the same.
         #[cfg(windows)]
-        let wsl = (shell_reaches
-            && crate::permission::Permission::Read.is_within(level)
-            && (!self.wsl_needs_workspace
-                || crate::permission::Permission::Workspace.is_within(level)))
-        .then(|| {
-            self.wsl
-                .as_deref()
-                .map(crate::subshell::Target::distribution)
-        })
-        .flatten();
+        let wsl = (shell_reaches && crate::permission::Permission::Read.is_within(level))
+            .then(|| {
+                self.wsl
+                    .as_deref()
+                    .map(crate::subshell::Target::distribution)
+            })
+            .flatten();
         #[cfg(not(windows))]
         let wsl = None;
         // SSH is the one transport that runs at `unrestricted` alone, and only when the session
@@ -1904,9 +1884,9 @@ mod tests {
 
     /// The route set answers with the doors actual dispatch reads, over every level, tool floor
     /// and network setting: the tool gate is `crate::tools::admit_tool_call`'s own rule for a
-    /// confined built-in, the WSL route carries `Target::request`'s unconditional read floor and
-    /// its Windows-backed workspace floor, and SSH keeps its strict `unrestricted`/host rule
-    /// through each target's `SshTarget::minimum_permission`.
+    /// confined built-in, the WSL route carries `Target::request`'s unconditional read floor, and
+    /// SSH keeps its strict `unrestricted`/host rule through each target's
+    /// `SshTarget::minimum_permission`.
     #[test]
     fn the_route_set_matches_what_dispatch_would_admit() {
         use crate::permission::Permission;
@@ -1934,8 +1914,8 @@ mod tests {
         cells
             .ssh_targets
             .insert("build".to_string(), Arc::new(target));
-        // A managed target whose grants are all Windows-backed, the shape whose identity proof
-        // needs `workspace`.
+        // A managed target whose grants are all Windows-backed, whose mounts are read-only at
+        // `read`.
         #[cfg(windows)]
         let native = tempfile::tempdir().expect("a temporary directory");
         #[cfg(windows)]
@@ -1948,7 +1928,7 @@ mod tests {
                 &[native.path().to_string_lossy().into_owned()],
             )
             .expect("a target with a Windows grant");
-            cells.set_managed_wsl(Some(Arc::new(wsl_target)), true);
+            cells.set_managed_wsl(Some(Arc::new(wsl_target)));
             format!("wsl:{}", "Test Linux")
         };
 
@@ -1991,9 +1971,7 @@ mod tests {
                     );
                     #[cfg(windows)]
                     {
-                        let wsl_runs = tool_runs
-                            && Permission::Read.is_within(level)
-                            && Permission::Workspace.is_within(level);
+                        let wsl_runs = tool_runs && Permission::Read.is_within(level);
                         assert_eq!(
                             crate::memory::scope_applies(&wsl_scope, &active),
                             wsl_runs,
@@ -2007,15 +1985,15 @@ mod tests {
 
     /// The managed WSL target's own gates, which are neither the allowlist nor `read` alone.
     ///
-    /// A target made only of Windows-backed grants cannot be opened at `read`: proving a Windows
-    /// mount's identity is what `workspace` buys, and the tool refuses the request below it. The
-    /// same target made of a guest grant is reachable at `read`. And the operator's floor is read
-    /// from `shell_execute`'s live requirement: below `workspace` a raised floor closes the route,
-    /// while at `workspace` the dispatcher runs the confined built-in whatever it requires
-    /// (`Permission::allows`), so the route stays open where the call would still run.
+    /// A target is reachable at `read` or above whatever its grants are made of: Windows-backed
+    /// mounts are read-only there, which is a route all the same, and a guest grant behaves no
+    /// differently. And the operator's floor is read from `shell_execute`'s live requirement:
+    /// below `workspace` a raised floor closes the route, while at `workspace` the dispatcher
+    /// runs the confined built-in whatever it requires (`Permission::allows`), so the route stays
+    /// open where the call would still run.
     #[cfg(windows)]
     #[test]
-    fn a_wsl_target_applies_only_where_its_grants_and_floor_admit_the_session() {
+    fn a_wsl_target_applies_where_the_tool_floor_admits_the_session() {
         use crate::permission::Permission;
 
         const DISTRIBUTION: &str = "Test Linux";
@@ -2044,13 +2022,13 @@ mod tests {
         )
         .expect("a target with a Windows grant");
         let mut windows_only = cells.clone();
-        windows_only.set_managed_wsl(Some(Arc::new(windows_target)), true);
+        windows_only.set_managed_wsl(Some(Arc::new(windows_target)));
         assert!(
-            !crate::memory::scope_applies(
+            crate::memory::scope_applies(
                 &scope,
                 &at(&windows_only, Some(Permission::Read), Permission::Read)
             ),
-            "a Windows-backed mount needs `workspace` to be proved",
+            "a Windows-backed mount is read-only at `read`, which reaches the target",
         );
         assert!(crate::memory::scope_applies(
             &scope,
@@ -2064,7 +2042,7 @@ mod tests {
             "an operator's floor above the session's level refuses the tool that reaches it",
         );
 
-        // The same target with a guest grant: `read` can select it, so `read` reaches it.
+        // A guest grant behaves the same way: `read` reaches it as well.
         let guest = crate::paths::WslDirectory::from_run_directory(std::path::Path::new(&format!(
             r"\\wsl.localhost\{DISTRIBUTION}\home"
         )))
@@ -2079,7 +2057,7 @@ mod tests {
         )
         .expect("a target with a guest grant");
         let mut guest_only = cells;
-        guest_only.set_managed_wsl(Some(Arc::new(guest_target)), false);
+        guest_only.set_managed_wsl(Some(Arc::new(guest_target)));
         assert!(crate::memory::scope_applies(
             &scope,
             &at(&guest_only, Some(Permission::Read), Permission::Read)

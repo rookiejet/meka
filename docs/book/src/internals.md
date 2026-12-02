@@ -359,21 +359,30 @@ The Linux binary has two internal entry points, `subshell-runner` and `subshell-
 opens a session or a store. The guest enforces the grants it receives; it does not authorize them
 on behalf of the Windows session.
 
-The runner takes a single newline-terminated UTF-8 JSON request on a pipe. Protocol version 2
+The runner takes a single newline-terminated UTF-8 JSON request on a pipe. Protocol version 3
 has these fields: `version`, `op` (the operation identifier every later frame must echo),
 `access` (`read` or `workspace`), `working_directory`, `workspace` (an array of additional
 workspace paths), `readable` (an array of reference paths), `timeout_ms`, `script`, optionally
 `scratch` (`path`, `quota_bytes`, `create`), and optionally `transfer` (`stage` with one `source`,
-`upload`, `export` with `sources`, or `remove_scratch`). A version that is not exactly 7 is refused
+`upload`, `export` with `sources`, or `remove_scratch`). A version that is not exactly 3 is refused
 before
 any grant, command or transfer byte is read, and the refusal says how to replace a stale installed
 runner rather than falling back to a bundled one. A transfer request carries no script and runs in
 a guest directory. Each mount source is either a plain guest path string or a `WindowsRoot` object
-with `windows` (the operator's drive-absolute spelling), `proof` (a per-request identity proof
-file name), and `masks` (relative component paths of the private directories masked inside the
-root, carried as empty directories to the command). The guest resolves the Windows root from the kernel's own mount table and checks the
-proof is a regular file in exactly the resolved directory before the mount is trusted, so a wrong
-translation fails closed. An export source is typed on the wire: a root that is either the
+with `windows` (the operator's drive-absolute spelling), `file_index` (the file identity the host
+admitted the directory under), `roots` (the same identity for every strict ancestor of the
+spelling, the drive root included), and `masks` (relative component paths of the private
+directories masked inside the root, carried as empty directories to the command). The host pins
+the directory's identity by holding it open for the call, which denies its deletion and rename.
+The guest resolves the Windows root from the kernel's own mount table and verifies the opened
+directory before the mount is trusted, in two halves. A drive mount derives the inode from the
+Windows file identity rather than reporting it, so the identities are compared as distances: the
+opened directory minus the drive mount's root in the guest's view must equal the pinned directory
+minus the pinned root, the entry in `roots` that names the mount's `path=` root. And the opened
+descriptor's own path, read back through the kernel rather than trusted from the walk, must map
+through the same drive mount to the admitted spelling. A wrong translation, a swapped directory
+or a derivation outside a constant offset per volume fails closed. Nothing is written into the
+granted directory at either level. An export source is typed on the wire: a root that is either the
 request's own scratch workspace or one of its numbered mounts, plus validated relative components
 beneath it. No free-standing absolute path is accepted as an export source, and a component that
 is empty, `.`, `..`, or contains a separator or NUL is refused before anything is opened. The
@@ -409,7 +418,7 @@ done frame. The runner opens every source and every directory on the walk itself
 a symlink or a mount point, so a guest transfer never goes through a UNC view, and it holds each
 source's descriptor from the manifest through the last streamed byte. Files within exported
 directories are read through the descriptors the walk retained, never reopened by name, and
-proof and receipt artifacts are excluded from transfer data. What an export promises is per-file
+receipt artifacts are excluded from transfer data. What an export promises is per-file
 consistency: each file is what the plan admitted at the moment it was read; a source that changed
 while it was read publishes nothing. The controller writes each stream to a private temporary in
 the destination's own directory, checks the manifest and the arriving digest, and publishes every

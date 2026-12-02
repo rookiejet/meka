@@ -1098,7 +1098,9 @@ distribution = "Ubuntu"
 Use the name from `wsl --list --verbose`, including its exact spelling in the grant paths.
 `runner` overrides the absolute Linux path checked for an installed binary; it defaults to
 `/usr/local/bin/meka-runner`. An absent runner selects the bundled copy if available, but a runner
-that is present and fails the installation checks is an error. See
+that is present and fails the installation checks is an error. A session at `read` reaches the
+target too, with every selected directory mounted read-only; nothing is written into a granted
+directory to prove it. See
 the [`subshell_*` tools](../tools/shell.md#subshell_open--subshell_execute--subshell_export--subshell_close)
 for guest requirements and usage.
 

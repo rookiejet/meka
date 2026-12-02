@@ -23,11 +23,12 @@ use crate::permission::Permission;
 
 /// The wire version. One exact-version bump carries the coordinated wire changes: the
 /// READY/permit/ACK command handshake with its operation identifier, typed export sources,
-/// the shared budget table, and anything that changes what a request may carry. There is no
-/// legacy fallback: an installed runner that speaks any other version is refused before a
-/// request is written, never trusted to mix shapes with this one, so a provisioned runner that
-/// predates a change fails closed rather than executing under rules it does not know.
-pub(crate) const VERSION: u32 = 2;
+/// the shared budget table, mount roots that carry the file identity the guest verifies, and
+/// anything that changes what a request may carry. There is no legacy fallback: an installed
+/// runner that speaks any other version is refused before a request is written, never trusted
+/// to mix shapes with this one, so a provisioned runner that predates a change fails closed
+/// rather than executing under rules it does not know.
+pub(crate) const VERSION: u32 = 3;
 /// Hello precedes the request so an unrelated installed executable never receives it.
 pub(crate) fn hello() -> String {
     format!("MEKA-RUNNER {VERSION}\n")
@@ -176,11 +177,30 @@ pub(crate) enum MountRoot {
     Windows(WindowsRoot),
 }
 
-/// A Windows-backed mount: the directory as the operator's grant spelled it, the name of the
-/// proof file the host dropped into it for this request, and the private directories inside it
-/// that must stay unreachable. The runner resolves the guest view from its own mount table and
-/// refuses the mount unless the proof is a regular file in exactly that view, so a wrong
-/// translation fails closed instead of mounting some other directory.
+/// One entry of a Windows-backed mount's identity chain: a strict ancestor of the grant's
+/// spelling and the file identity the host read for it. The drive root is always one of these,
+/// which is what the guest calibrates its own view of file identity against.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WindowsIdentity {
+    pub(crate) windows: String,
+    pub(crate) file_index: u64,
+}
+
+/// A Windows-backed mount: the directory as the operator's grant spelled it, the file identity
+/// the host admitted it under, and the private directories inside it that must stay unreachable.
+/// The runner resolves the guest view from its own mount table and refuses the mount unless the
+/// opened directory carries that exact file identity, so a wrong translation fails closed instead
+/// of mounting some other directory. The host holds the directory open for the call, which denies
+/// its deletion and rename, so the identity cannot be recycled while the mount stands.
+///
+/// `roots` carries the same identity for every strict ancestor of the spelling. The runner's
+/// drive mounts do not report the Windows file identity as the inode — the guest's view is the
+/// host's identity plus a per-volume derivation — so the guest compares identity distances: the
+/// opened directory against the drive mount's own root, whose pinned identity is the entry in
+/// this list that names the mount's `path=` root. Whichever ancestor the guest resolves through
+/// is covered here; the comparison is exact whenever the platform derives inodes within a
+/// constant offset per volume, and fails closed when it does not.
 ///
 /// `masks` are relative component paths beneath the root: Meka's own configuration and credential
 /// store, which live under some grants (a root at `$HOME` contains them). The native sandboxes
@@ -191,42 +211,18 @@ pub(crate) enum MountRoot {
 #[serde(deny_unknown_fields)]
 pub(crate) struct WindowsRoot {
     pub(crate) windows: String,
-    pub(crate) proof: String,
+    pub(crate) file_index: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) roots: Vec<WindowsIdentity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) masks: Vec<Vec<String>>,
-}
-
-/// The proof file name's prefix, and how much lowercase hex follows it: a fresh name per request,
-/// so a file of that name inside a candidate directory is evidence that the host dropped it there
-/// for this request and no other.
-pub(crate) const PROOF_PREFIX: &str = ".meka-mount-proof-";
-pub(crate) const PROOF_HEX: usize = 32;
-
-/// A fresh proof file name.
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "only the Windows host drops proofs")
-)]
-pub(crate) fn proof_name() -> String {
-    format!("{PROOF_PREFIX}{}", uuid::Uuid::new_v4().simple())
-}
-
-/// Whether `name` is a proof file name this protocol may carry.
-pub(crate) fn is_proof_name(name: &str) -> bool {
-    let Some(hex) = name.strip_prefix(PROOF_PREFIX) else {
-        return false;
-    };
-    hex.len() == PROOF_HEX
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 /// Parse a Windows drive-absolute path into its drive letter and components. The host's shape
 /// check and the guest's resolution share this one parser, so what one accepts the other can
 /// resolve. Separators are `\` or `/`, but every component must be non-empty and neither `.` nor
 /// `..`: the spelling is the operator's grant, resolved as written. Components keep their case;
-/// what pins the directory down is the proof, not the spelling. The drive root `C:\` has no
+/// what pins the directory down is the identity, not the spelling. The drive root `C:\` has no
 /// components and is valid.
 pub(crate) fn windows_components(path: &str) -> Option<(char, Vec<&str>)> {
     let [first, colon, separator, rest @ ..] = path.as_bytes() else {
@@ -256,6 +252,35 @@ pub(crate) fn windows_components(path: &str) -> Option<(char, Vec<&str>)> {
     Some((*first as char, components))
 }
 
+/// Whether two Windows spellings name the same path: separators and case do not name different
+/// directories there, so the spelling one side canonicalized matches the other's even where the
+/// case differs.
+pub(crate) fn windows_spelling_eq(left: &str, right: &str) -> bool {
+    let normalize = |text: &str| text.replace('/', "\\").to_lowercase();
+    normalize(left) == normalize(right)
+}
+
+/// Whether `ancestor` is a strict ancestor of `path` in Windows spelling: the same drive and its
+/// components a strict prefix of the path's, compared case-insensitively the way Windows names a
+/// tree. The guest's verification shares this parser and this comparison with the host's shape
+/// check, so what one admits the other can verify.
+fn is_windows_ancestor(ancestor: &str, path: &str) -> bool {
+    let (drive_a, comps_a) = match windows_components(ancestor) {
+        Some(parts) => parts,
+        None => return false,
+    };
+    let (drive_p, comps_p) = match windows_components(path) {
+        Some(parts) => parts,
+        None => return false,
+    };
+    drive_a.eq_ignore_ascii_case(&drive_p)
+        && comps_a.len() < comps_p.len()
+        && comps_a
+            .iter()
+            .zip(&comps_p)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
 /// Whether `text` names a normalized absolute Linux path: no empty, `.` or `..` components. Only
 /// such a path has a spelling whose prefixes are its own ancestors, which is what makes a
 /// string-beneath grant check sound.
@@ -283,8 +308,8 @@ impl MountRoot {
     }
 
     /// The shape the wire may carry: a guest source is a normalized absolute Linux path, a Windows
-    /// source a normalized drive-absolute path with a well-formed proof name. The guest resolves
-    /// and proves the directory itself; this is only what may travel at all.
+    /// source a normalized drive-absolute path carrying the file identity the guest checks. The
+    /// guest resolves and verifies the directory itself; this is only what may travel at all.
     fn validate_shape(&self) -> Result<()> {
         match self {
             MountRoot::Guest(path) => {
@@ -300,7 +325,20 @@ impl MountRoot {
                     "invalid Windows subshell directory: {:?}",
                     root.windows
                 );
-                ensure!(is_proof_name(&root.proof), "invalid mount proof name");
+                ensure!(root.file_index != 0, "invalid Windows mount identity");
+                ensure!(
+                    root.roots.len() <= MAX_TRANSFER_DEPTH,
+                    "too many Windows mount root identities"
+                );
+                for entry in &root.roots {
+                    ensure!(
+                        entry.file_index != 0
+                            && !windows_spelling_eq(&entry.windows, &root.windows)
+                            && is_windows_ancestor(&entry.windows, &root.windows),
+                        "invalid Windows mount root identity: {:?}",
+                        entry.windows
+                    );
+                }
                 for mask in &root.masks {
                     ensure!(
                         !mask.is_empty() && mask.len() <= MAX_TRANSFER_DEPTH,
@@ -1476,52 +1514,105 @@ fn admit_windows_grant(
     Ok((canonical, masks))
 }
 
-/// One selected grant as a wire mount, dropping the identity proof a Windows-backed root needs
-/// into it. The proof is created here so what the request carries is exactly what the guest
-/// checks, and the caller holds the markers until the call is done.
+/// The file identity of one Windows path, read through a handle like the pin's. Every strict
+/// ancestor of a mount travels this way, so the guest can calibrate its own view of file identity
+/// against the one entry that names the drive mount it resolved through.
 #[cfg(windows)]
-fn mount_root(grant: &str, markers: &mut WindowsProofs) -> Result<MountRoot> {
+fn windows_file_identity(path: &str) -> Result<u64> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+        )
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|error| {
+            anyhow::anyhow!("cannot read the mount root identity {path:?}: {error}")
+        })?;
+    let (_, file_index) = crate::fs::file_identity(&handle)?;
+    ensure!(file_index != 0, "no stable file identity for {path:?}");
+    Ok(file_index)
+}
+
+/// One selected grant as a wire mount: a guest path travels as itself, while a Windows-backed
+/// root is pinned by the file identity captured from a handle the caller holds until the call
+/// is done. Holding that handle denies the directory's deletion and rename, so the identity
+/// stays the one the guest checks. Every strict ancestor's identity travels with it, which is
+/// what lets the guest calibrate its own view of file identity without trusting a spelling.
+#[cfg(windows)]
+fn mount_root(grant: &str, identities: &mut WindowsIdentities) -> Result<MountRoot> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
     if windows_components(grant).is_none() {
         return Ok(MountRoot::Guest(PathBuf::from(grant)));
     }
     let (_, masks) = admit_windows_grant(grant, &crate::fs::private_directories())?;
-    let proof = proof_name();
-    let marker = std::path::Path::new(grant).join(&proof);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
+    // A volume whose identity the guest's verification cannot check cannot prove a mount: the
+    // guest compares against the identities this chain carries, calibrated per volume.
+    crate::fs::require_mount_volume(std::path::Path::new(grant), "a mount's file identity")
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        // The handle denies deletion and rename of what it holds, so the identity stays the one
+        // the guest checks; sharing no `FILE_SHARE_DELETE` is the point.
+        .share_mode(
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+        )
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(grant)
         .map_err(|error| {
             anyhow::anyhow!("cannot prove the Windows-backed mount {grant:?}: {error}")
         })?;
-    markers.push(marker);
+    let (_, file_index) = crate::fs::file_identity(&directory)?;
+    ensure!(
+        file_index != 0,
+        "the Windows-backed mount {grant:?} has no stable file identity"
+    );
+    identities.push(directory);
+    // The identity chain the guest calibrates against: the drive root down to the parent, read
+    // through handles the same way. Whichever drive mount the guest resolves through, the entry
+    // naming its root is in this list.
+    let (drive, components) = windows_components(grant)
+        .ok_or_else(|| anyhow::anyhow!("invalid Windows path: {grant:?}"))?;
+    let mut ancestor = format!("{drive}:\\");
+    let mut roots = vec![WindowsIdentity {
+        file_index: windows_file_identity(&ancestor)?,
+        windows: ancestor.clone(),
+    }];
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        if !ancestor.ends_with('\\') {
+            ancestor.push('\\');
+        }
+        ancestor.push_str(component);
+        roots.push(WindowsIdentity {
+            file_index: windows_file_identity(&ancestor)?,
+            windows: ancestor.clone(),
+        });
+    }
     Ok(MountRoot::Windows(WindowsRoot {
         windows: grant.to_owned(),
-        proof,
+        file_index,
+        roots,
         masks,
     }))
 }
 
-/// The proof files one request dropped in its Windows-backed roots. They live from before the
-/// request is delivered until the call is done; the guest runner removes the one it verified, so
-/// each side tolerates the other having cleaned up first.
+/// The directory handles one request pinned its Windows-backed roots with. They live from before
+/// the request is delivered until the call is done; holding them is what keeps each root's file
+/// identity the one the guest verified, since Windows denies the deletion and rename of a
+/// directory a handle holds open.
 #[cfg(windows)]
 #[derive(Debug, Default)]
-pub(crate) struct WindowsProofs(Vec<std::path::PathBuf>);
+pub(crate) struct WindowsIdentities(Vec<std::fs::File>);
 
 #[cfg(windows)]
-impl WindowsProofs {
-    fn push(&mut self, marker: std::path::PathBuf) {
-        self.0.push(marker);
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WindowsProofs {
-    fn drop(&mut self) {
-        for marker in &self.0 {
-            let _ = std::fs::remove_file(marker);
-        }
+impl WindowsIdentities {
+    fn push(&mut self, directory: std::fs::File) {
+        self.0.push(directory);
     }
 }
 
@@ -1623,13 +1714,13 @@ impl Target {
 
     /// Select exact CLI grants. The guest sees Linux path spelling; Windows path comparison
     /// would otherwise conflate distinct names such as `Project` and `project`. A Windows-backed
-    /// selection carries a fresh identity proof into its root, which the caller holds until the
-    /// call is done.
+    /// selection is pinned by the file identity the host admitted it under, held alive by a
+    /// handle the caller keeps until the call is done.
     pub(crate) fn request(
         &self,
         selection: Selection,
         permission: Permission,
-    ) -> Result<(Request, WindowsProofs)> {
+    ) -> Result<(Request, WindowsIdentities)> {
         let Selection {
             working_directory,
             workspace,
@@ -1650,36 +1741,26 @@ impl Target {
             Permission::Read.is_within(permission),
             "managed WSL requires at least `read` permission"
         );
-        let selects_windows = windows_components(&working_directory).is_some()
-            || workspace
-                .iter()
-                .chain(&readable)
-                .any(|grant| windows_components(grant).is_some());
-        ensure!(
-            !selects_windows || Permission::Workspace.is_within(permission),
-            "a Windows-backed mount needs `workspace` access to prove its identity; at `read` only \
-             guest directories can be mounted"
-        );
         let access = if read_only || !writable_cwd {
             Permission::Read
         } else {
             permission.greatest_within_both(Permission::Workspace)
         };
-        // The guard owns the markers from the first one written, so a refusal while building a
-        // later mount removes what this request already dropped in a Windows root.
-        let mut proofs = WindowsProofs::default();
+        // The identities are held from the first root admitted, so a refusal while building a
+        // later mount still closes the handles this request already opened.
+        let mut identities = WindowsIdentities::default();
         let request = Request {
             version: VERSION,
             op: new_op(),
             access,
-            working_directory: mount_root(&working_directory, &mut proofs)?,
+            working_directory: mount_root(&working_directory, &mut identities)?,
             workspace: workspace
                 .iter()
-                .map(|grant| mount_root(grant, &mut proofs))
+                .map(|grant| mount_root(grant, &mut identities))
                 .collect::<Result<_>>()?,
             readable: readable
                 .iter()
-                .map(|grant| mount_root(grant, &mut proofs))
+                .map(|grant| mount_root(grant, &mut identities))
                 .collect::<Result<_>>()?,
             timeout_ms,
             script: command,
@@ -1691,7 +1772,7 @@ impl Target {
             transfer,
         };
         request.validate()?;
-        Ok((request, proofs))
+        Ok((request, identities))
     }
 
     /// Admit the mounts a scratch call adds on top of its own workspace. The staged copy is the
@@ -2043,13 +2124,13 @@ impl Handle {
 
     /// The wire request for one call, re-admitting the pinned scope against the CLI grants on the
     /// way: authority is checked when it is used, not when the handle was opened. The returned
-    /// proofs must be held until the call is done.
+    /// identities must be held until the call is done.
     pub(crate) fn request(
         &self,
         command: String,
         timeout_ms: u64,
         current: Permission,
-    ) -> Result<(Request, WindowsProofs)> {
+    ) -> Result<(Request, WindowsIdentities)> {
         self.target.request(
             Selection {
                 working_directory: self.working_directory.clone(),
@@ -2070,13 +2151,13 @@ impl Handle {
     }
 
     /// The wire request for one transfer over the pinned scope, with the same re-admission the
-    /// command path performs. The returned proofs must be held until the transfer is done.
+    /// command path performs. The returned identities must be held until the transfer is done.
     pub(crate) fn transfer_request(
         &self,
         timeout_ms: u64,
         transfer: Transfer,
         current: Permission,
-    ) -> Result<(Request, WindowsProofs)> {
+    ) -> Result<(Request, WindowsIdentities)> {
         let create = matches!(transfer, Transfer::Stage { .. });
         self.target.request(
             Selection {
@@ -3292,10 +3373,12 @@ mod tests {
         std::fs::remove_dir_all(&temp).unwrap();
     }
 
-    /// A request carrying a Windows-backed mount creates its identity proof in the root and the
-    /// guard removes it when the call is done.
+    /// A request carrying a Windows-backed mount pins the directory's file identity without
+    /// writing anything into it; the guard holds the pin and releases it when the call is done.
     #[test]
-    fn a_windows_mount_drops_its_proof_and_the_guard_removes_it() {
+    fn a_windows_mount_pins_the_identity_without_writing() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
         let temp =
             std::env::temp_dir().join(format!("meka-proof-test-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&temp).unwrap();
@@ -3308,7 +3391,7 @@ mod tests {
             std::slice::from_ref(&grant),
         )
         .unwrap();
-        let (request, proofs) = target
+        let (request, identities) = target
             .request(
                 Selection {
                     working_directory: grant.clone(),
@@ -3323,23 +3406,52 @@ mod tests {
                 Permission::Workspace,
             )
             .unwrap();
-        let mount_root = &request.working_directory;
-        let proof_name = match mount_root {
-            MountRoot::Windows(win) => &win.proof,
+        let (file_index, roots) = match &request.working_directory {
+            MountRoot::Windows(win) => {
+                assert!(
+                    !win.roots.is_empty() && win.roots.iter().all(|r| r.file_index != 0),
+                    "the mount travels its whole identity chain: {:?}",
+                    win.roots
+                );
+                (win.file_index, win.roots.clone())
+            }
             _ => panic!("expected a Windows mount"),
         };
-        assert!(is_proof_name(proof_name));
-        let marker = temp.join(proof_name);
-        assert!(marker.exists(), "the proof must be in the root");
-        drop(proofs);
-        assert!(!marker.exists(), "the guard must remove the proof");
+        let pinned = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&temp)
+            .expect("open the granted directory");
+        let (_, expected) = crate::fs::file_identity(&pinned).expect("the directory's identity");
+        assert_eq!(file_index, expected, "the wire carries the pinned identity");
+        let root_pinned = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&roots[0].windows)
+            .expect("open the chain's shallowest root");
+        let (_, root_expected) =
+            crate::fs::file_identity(&root_pinned).expect("the root's identity");
+        assert_eq!(
+            roots[0].file_index, root_expected,
+            "the chain carries the drive root's identity"
+        );
+        let names = std::fs::read_dir(&temp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            names.is_empty(),
+            "proving the mount must not write into the grant: {names:?}"
+        );
+        drop(identities);
+        assert!(temp.exists(), "the guard releases the pin, not the grant");
         std::fs::remove_dir_all(&temp).unwrap();
     }
 
-    /// A Windows-backed mount needs `workspace` access to prove its identity; at `read` only
-    /// guest directories may be mounted.
+    /// A Windows-backed mount is admitted at `read` too, pinned the same way; its mounts are
+    /// read-only there, which the runner's mount flags enforce rather than this request.
     #[test]
-    fn a_windows_mount_is_refused_at_read_level() {
+    fn a_windows_mount_is_admitted_at_read_level() {
         let temp =
             std::env::temp_dir().join(format!("meka-proof-read-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&temp).unwrap();
@@ -3352,7 +3464,7 @@ mod tests {
             std::slice::from_ref(&grant),
         )
         .unwrap();
-        let error = target
+        let (request, identities) = target
             .request(
                 Selection {
                     working_directory: grant.clone(),
@@ -3366,39 +3478,64 @@ mod tests {
                 },
                 Permission::Read,
             )
-            .expect_err("read-level Windows mount");
+            .expect("read-level Windows mount");
         assert!(
-            format!("{error:#}").contains("needs `workspace` access"),
-            "{error:#}"
+            matches!(
+                &request.working_directory,
+                MountRoot::Windows(win) if win.file_index != 0 && !win.roots.is_empty()
+            ),
+            "the mount travels with its pinned identity chain"
         );
+        drop(identities);
         std::fs::remove_dir_all(&temp).unwrap();
     }
 
-    /// The wire shape check refuses a bad proof name or a bad Windows path before the request
-    /// travels.
+    /// The wire shape check refuses a missing identity, a root chain that is not the target's
+    /// ancestors, or a bad Windows path before the request travels.
     #[test]
-    fn validate_shape_refuses_a_bad_proof_or_windows_path() {
-        let bad_proof = MountRoot::Windows(WindowsRoot {
+    fn validate_shape_refuses_a_bad_identity_or_windows_path() {
+        let chain = vec![WindowsIdentity {
+            windows: r"C:\".into(),
+            file_index: 2,
+        }];
+        let bad_identity = MountRoot::Windows(WindowsRoot {
             windows: r"C:\src".into(),
-            proof: "not-a-proof".into(),
+            file_index: 0,
+            roots: chain.clone(),
             masks: Vec::new(),
         });
-        assert!(bad_proof.validate_shape().is_err());
+        assert!(bad_identity.validate_shape().is_err());
+        let bad_root = MountRoot::Windows(WindowsRoot {
+            windows: r"C:\src".into(),
+            file_index: 1,
+            roots: vec![WindowsIdentity {
+                windows: r"C:\src".into(),
+                file_index: 2,
+            }],
+            masks: Vec::new(),
+        });
+        assert!(
+            bad_root.validate_shape().is_err(),
+            "a root identity naming the target itself is no ancestor"
+        );
         let bad_path = MountRoot::Windows(WindowsRoot {
             windows: r"C:\has\..\dot".into(),
-            proof: proof_name(),
+            file_index: 1,
+            roots: chain.clone(),
             masks: Vec::new(),
         });
         assert!(bad_path.validate_shape().is_err());
         let bad_mask = MountRoot::Windows(WindowsRoot {
             windows: r"C:\src".into(),
-            proof: proof_name(),
+            file_index: 1,
+            roots: chain.clone(),
             masks: vec![vec!["ok".into(), "..".into()]],
         });
         assert!(bad_mask.validate_shape().is_err());
         let good = MountRoot::Windows(WindowsRoot {
             windows: r"C:\src".into(),
-            proof: proof_name(),
+            file_index: 1,
+            roots: chain,
             masks: vec![vec!["AppData".into(), "Roaming".into(), "meka".into()]],
         });
         assert!(good.validate_shape().is_ok());

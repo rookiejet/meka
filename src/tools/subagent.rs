@@ -2233,10 +2233,6 @@ async fn build_subagent(
         } else {
             None
         },
-        // Carried with the target, not with the directories a worker was handed: the target's
-        // grants are the ones `request` proves, and a worker holding the target holds them.
-        #[cfg(windows)]
-        wsl_needs_workspace: inherits_targets && params.cells.wsl_needs_workspace,
         ssh_targets: if inherits_targets {
             params.cells.ssh_targets.clone()
         } else {

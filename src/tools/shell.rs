@@ -680,7 +680,7 @@ impl ExecuteCommandTool {
         let readable = string_or_list(wsl, "readable", "shell_execute")?.unwrap_or_default();
         let read_only = optional_bool(wsl, "read_only", "shell_execute")?.unwrap_or(false);
         let timeout_ms = timeout.as_millis() as u64;
-        let (request, proofs) = target
+        let (request, identities) = target
             .request(
                 crate::subshell::Selection {
                     working_directory,
@@ -703,8 +703,8 @@ impl ExecuteCommandTool {
         Ok(crate::tools::Started::running(
             None,
             move |context| async move {
-                // The proofs live as long as the request they mounted: until this call is done.
-                let _proofs = proofs;
+                // The identities are held until the call is done.
+                let _identities = identities;
                 let started = tokio::time::Instant::now();
                 // Bound delivery as well as execution, and let a stop interrupt the delivery.
                 // A request stopped here may already have reached the guest, so whether a command
@@ -1659,7 +1659,7 @@ impl SubshellOpenTool {
         };
         // One typed transfer creates the workspace and installs the snapshot in it: the runner
         // copies a guest source itself, and writes the host's fence-read bytes digest-checked for
-        // a Windows one. The request's reference-mount proofs are held until the transfer is done.
+        // a Windows one. The identities behind its mounts are held until the transfer is done.
         let selection = crate::subshell::Selection {
             working_directory: guest_path.clone(),
             workspace: Vec::new(),
@@ -1681,7 +1681,7 @@ impl SubshellOpenTool {
         };
         let mut manifest = crate::subshell::ManifestOnly::default();
         let staged = async {
-            let (request, _request_proofs) = self
+            let (request, _request_identities) = self
                 .target
                 .request(selection, lease.level)
                 .map_err(|error| format!("{error:#}"))?;
@@ -1821,7 +1821,7 @@ impl SubshellOpenTool {
             transfer: Some(crate::subshell::Transfer::RemoveScratch),
         };
         let removal = async {
-            let (request, _request_proofs) = self
+            let (request, _request_identities) = self
                 .target
                 .request(selection, level)
                 .map_err(|error| format!("{error:#}"))?;
@@ -1958,75 +1958,6 @@ fn file_link_count(file: &std::fs::File) -> std::io::Result<u32> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(info.NumberOfLinks)
-}
-
-/// The Windows providers an export may publish through: a local fixed NTFS or ReFS volume, and
-/// nothing else. Those are the providers where an identity is stable, a no-replace rename fails
-/// on a name that exists, and a held open handle denies the deletion and rename of what it holds.
-/// A DrvFS or network-backed name, a FAT volume and anything unrecognized cannot promise those,
-/// so they are refused at the door rather than trusted to behave.
-#[cfg(windows)]
-fn publication_provider_allows(fs_name: &str, drive_type: u32) -> bool {
-    /// `GetDriveTypeW`'s fixed local volume.
-    const DRIVE_FIXED: u32 = 3;
-    drive_type == DRIVE_FIXED && matches!(fs_name, "NTFS" | "ReFS")
-}
-
-/// Refuse a destination that is not on a supported publication provider.
-#[cfg(windows)]
-fn publication_provider(target: &std::path::Path) -> std::result::Result<(), String> {
-    use std::{os::windows::ffi::OsStrExt as _, path::Component};
-
-    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
-    // The volume root is the prefix and root components, like `C:\`; the API classifies a root,
-    // not a deep path, so the target's own depth plays no part in the judgement.
-    let root: std::path::PathBuf = target
-        .components()
-        .take_while(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
-        .collect();
-    if root.as_os_str().is_empty() {
-        return Err(format!("{} has no volume root to judge", target.display()));
-    }
-    let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
-    if !root.to_string_lossy().ends_with(['\\', '/']) {
-        wide.push(u16::from(b'\\'));
-    }
-    wide.push(0);
-    let mut fs_name = [0u16; 64];
-    let mut flags = 0u32;
-    // SAFETY: the buffers are writable for the lengths passed and the root is NUL-terminated.
-    let ok = unsafe {
-        GetVolumeInformationW(
-            wide.as_ptr(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::from_mut(&mut flags),
-            std::ptr::null_mut(),
-            fs_name.as_mut_ptr(),
-            fs_name.len() as u32,
-        )
-    };
-    let fs_name = if ok == 0 {
-        "unknown".to_string()
-    } else {
-        let length = fs_name
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(fs_name.len());
-        String::from_utf16_lossy(fs_name.get(..length).unwrap_or_default())
-    };
-    // SAFETY: the root is NUL-terminated; the call only classifies it.
-    let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
-    if !publication_provider_allows(&fs_name, drive_type) {
-        return Err(format!(
-            "{} is not on a local fixed NTFS or ReFS volume ({}); the export's identity checks \
-             and no-replace publication cannot be established there",
-            target.display(),
-            fs_name
-        ));
-    }
-    Ok(())
 }
 
 /// A destination directory pinned by an open handle that denies its deletion and rename for as
@@ -2632,10 +2563,6 @@ fn snapshot_directory(
                 name.to_string_lossy()
             ));
         };
-        // A name in the proof artifact namespace is internal bookkeeping, never transfer data.
-        if crate::subshell::is_proof_name(text) {
-            continue;
-        }
         if !crate::subshell::is_transfer_component(text) {
             return Err(format!("invalid source name: {text:?}"));
         }
@@ -3130,7 +3057,7 @@ impl crate::tools::Detachable for SubshellExecuteTool {
         }
         let timeout_ms = optional_u64(&input, "timeout_ms", SUBSHELL_EXECUTE)?
             .unwrap_or(DEFAULT_TIMEOUT.as_millis() as u64);
-        let (request, proofs) = handle
+        let (request, identities) = handle
             .request(
                 require_str(&input, "command", SUBSHELL_EXECUTE)?,
                 timeout_ms,
@@ -3152,8 +3079,8 @@ impl crate::tools::Detachable for SubshellExecuteTool {
         Ok(crate::tools::Started::running(
             None,
             move |context| async move {
-                // The proofs live as long as the request they mounted: until this call is done.
-                let _proofs = proofs;
+                // The identities are held until the call is done.
+                let _identities = identities;
                 let _outstanding = outstanding;
                 let started = tokio::time::Instant::now();
                 // Bound delivery as well as execution. The launcher may not consume its input if
@@ -3315,7 +3242,7 @@ impl Tool for SubshellExportTool {
             };
             let timeout_ms =
                 u64::try_from(crate::subshell::TRANSFER_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
-            let (request, _proofs) = handle
+            let (request, _identities) = handle
                 .transfer_request(timeout_ms, transfer, lease.level)
                 .map_err(|error| subshell_error(SUBSHELL_EXPORT, format!("{error:#}")))?;
             let frame = request
@@ -3553,7 +3480,7 @@ impl Tool for SubshellCloseTool {
             let removal = async {
                 let timeout_ms = u64::try_from(crate::subshell::TRANSFER_TIMEOUT.as_millis())
                     .unwrap_or(u64::MAX);
-                let (request, _proofs) = handle
+                let (request, _identities) = handle
                     .transfer_request(
                         timeout_ms,
                         crate::subshell::Transfer::RemoveScratch,
@@ -3659,8 +3586,11 @@ fn plan_export(
     // The door for the publication's guarantees: a destination that cannot offer stable
     // identities, a no-replace rename bound to a held directory, and a deletion that names one
     // object is refused before the plan, never trusted to behave at the commit.
-    publication_provider(&destination)
-        .map_err(|refusal| subshell_error(SUBSHELL_EXPORT, refusal))?;
+    crate::fs::require_file_identity_volume(
+        &destination,
+        "the export's identity checks and no-replace publication",
+    )
+    .map_err(|refusal| subshell_error(SUBSHELL_EXPORT, refusal))?;
     if paths.is_empty() {
         return Err(subshell_error(SUBSHELL_EXPORT, "no paths to export"));
     }
@@ -9385,8 +9315,14 @@ mod tests {
             const DRIVE_REMOTE: u32 = 4;
             const DRIVE_NO_ROOT_DIR: u32 = 1;
 
-            assert!(publication_provider_allows("NTFS", DRIVE_FIXED));
-            assert!(publication_provider_allows("ReFS", DRIVE_FIXED));
+            assert!(crate::fs::file_identity_provider_allows(
+                "NTFS",
+                DRIVE_FIXED
+            ));
+            assert!(crate::fs::file_identity_provider_allows(
+                "ReFS",
+                DRIVE_FIXED
+            ));
             for refused in [
                 ("NTFS", DRIVE_REMOTE),
                 ("ReFS", DRIVE_NO_ROOT_DIR),
@@ -9396,8 +9332,24 @@ mod tests {
                 ("NTFS", 0),
             ] {
                 assert!(
-                    !publication_provider_allows(refused.0, refused.1),
+                    !crate::fs::file_identity_provider_allows(refused.0, refused.1),
                     "{refused:?} was accepted"
+                );
+            }
+            // A mount's verification holds on NTFS alone: ReFS publishes a packed identity the
+            // guest's distance check cannot verify, so it is refused at the door.
+            assert!(crate::fs::mount_identity_provider_allows(
+                "NTFS",
+                DRIVE_FIXED
+            ));
+            for refused in [
+                ("ReFS", DRIVE_FIXED),
+                ("NTFS", DRIVE_REMOTE),
+                ("9p", DRIVE_FIXED),
+            ] {
+                assert!(
+                    !crate::fs::mount_identity_provider_allows(refused.0, refused.1),
+                    "{refused:?} was accepted for a mount"
                 );
             }
         }

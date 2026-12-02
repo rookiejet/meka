@@ -164,8 +164,7 @@ impl ReferenceTools {
             // derives, so the listing answers what that run would get.
             let cwd = std::env::current_dir().ok();
             let wsl = config.managed_wsl(cwd.as_deref())?;
-            let needs_workspace = wsl.is_some() && config.managed_wsl_needs_workspace();
-            cells.set_managed_wsl(wsl.map(std::sync::Arc::new), needs_workspace);
+            cells.set_managed_wsl(wsl.map(std::sync::Arc::new));
             cells
         };
         let cells = {

@@ -3903,20 +3903,6 @@ impl ResolvedConfig {
         warn_about_inert_profile_keys(&self.accounts, &self.profiles);
     }
 
-    /// Whether every grant the managed WSL target admits is Windows-backed, so a session needs
-    /// `workspace` to open it at all.
-    ///
-    /// A Windows mount is proved by the host before the guest resolves it, and what a `read`
-    /// session can prove is a guest path alone (`Target::request` refuses the rest). When this
-    /// run's grants are all Linux flags, some directory is selectable at `read`. When they are
-    /// empty and the target exists, every grant is one derived from a native workspace
-    /// directory or the working directory, so nothing is. Meaningful only alongside
-    /// [`Self::managed_wsl`], which is what decides whether a target exists.
-    #[cfg(windows)]
-    pub(crate) fn managed_wsl_needs_workspace(&self) -> bool {
-        self.request.wsl_directories.is_empty()
-    }
-
     /// The run's working directory as a derived Windows grant, when it can be one at all.
     ///
     /// A derived grant is convenience, never a reason to refuse a run: a working directory that
@@ -5926,51 +5912,6 @@ retention = "90d"
         assert_eq!(render(&request.wsl_directories.readable), [
             r"\\wsl.localhost\Test\home\reference"
         ]);
-    }
-
-    /// Whether the managed target's grants can be selected at `read` is read off the same
-    /// resolution that builds the target: a run with a Linux flag has a guest directory to select,
-    /// and a run whose only grants are native workspace directories has none.
-    #[cfg(windows)]
-    #[test]
-    fn a_managed_target_needs_workspace_exactly_when_it_holds_no_guest_grant() {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let native_workspace = directory.path().join("work");
-        std::fs::create_dir(&native_workspace).expect("native workspace");
-        let read = ConfigRead {
-            modified: None,
-            at: chrono::Utc::now(),
-            path: None,
-            text: Ok(None),
-        };
-
-        let native_only = ResolvedConfig::resolve_from(
-            CliOverrides {
-                additional_workspace_directories: vec![native_workspace],
-                ..CliOverrides::default()
-            },
-            &read,
-        );
-        assert!(native_only.request.wsl_directories.is_empty());
-        assert!(
-            native_only.managed_wsl_needs_workspace(),
-            "a run whose grants are all native workspace directories needs `workspace`",
-        );
-
-        let with_guest = ResolvedConfig::resolve_from(
-            CliOverrides {
-                additional_workspace_directories: vec![PathBuf::from(
-                    r"\\wsl.localhost\Test\home\Project",
-                )],
-                ..CliOverrides::default()
-            },
-            &read,
-        );
-        assert!(!with_guest.request.wsl_directories.is_empty());
-        assert!(
-            !with_guest.managed_wsl_needs_workspace(),
-            "a guest grant is selectable at `read`",
-        );
     }
 
     /// The working directory counts as a derived Windows grant: a plain run whose only directory

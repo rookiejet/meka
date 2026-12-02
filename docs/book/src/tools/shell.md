@@ -147,8 +147,10 @@ Linux home directory. It has a private 256 MiB `/tmp`, discarded when the handle
 written to a direct workspace persist. A grant not selected is not mounted; symlinks, mount
 crossings and overlapping grants are refused. A workspace directory the runner can resolve is
 also a Windows-backed guest view of the managed target: the guest reads the kernel's own mount
-table to find the drive mount and checks a per-request identity proof before the mount is
-trusted.
+table to find the drive mount and verifies the opened directory against the file identity the
+host pinned, calibrated through the drive mount's own root because the guest's inode view derives
+from the file identity rather than reporting it. Nothing is written into the granted directory to
+prove it, at `read` or at `workspace`.
 
 ### Scratch workspaces
 

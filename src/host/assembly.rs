@@ -906,10 +906,7 @@ pub(crate) async fn build_session_agent(
         // The session's own working directory is the derived grant's source, not the process's:
         // a client that names a directory per session (ACP) derives from what it named.
         let wsl = shared.config.managed_wsl(Some(&session_cwd))?;
-        // What a target's grants are made of decides whether `read` can open it at all, so it is
-        // recorded with the target rather than re-derived from the configuration later.
-        let needs_workspace = wsl.is_some() && shared.config.managed_wsl_needs_workspace();
-        cells.set_managed_wsl(wsl.map(Arc::new), needs_workspace);
+        cells.set_managed_wsl(wsl.map(Arc::new));
     }
     cells.ssh_targets = shared
         .config

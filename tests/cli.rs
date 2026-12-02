@@ -143,10 +143,10 @@ async fn guest_subshell_command_is_confined_to_its_lease() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(hello, "MEKA-RUNNER 2\n");
+        assert_eq!(hello, "MEKA-RUNNER 3\n");
         let timeout_ms = if status == Some(124) { 900 } else { 5_000 };
         let request = serde_json::json!({
-            "version": 2, "op": format!("{:032x}", timeout_ms),
+            "version": 3, "op": format!("{:032x}", timeout_ms),
             "access": access, "working_directory": workspace,
             "workspace": [], "readable": [reference], "timeout_ms": timeout_ms, "script": script,
         });
@@ -233,7 +233,7 @@ async fn guest_subshell_command_is_confined_to_its_lease() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(hello, "MEKA-RUNNER 2\n");
+    assert_eq!(hello, "MEKA-RUNNER 3\n");
     let stale = serde_json::json!({
         "version": 6, "op": "0123456789abcdef0123456789abcdef",
         "access": "workspace", "working_directory": workspace,
@@ -263,6 +263,204 @@ async fn guest_subshell_command_is_confined_to_its_lease() {
     tokio::time::sleep(Duration::from_millis(2100)).await;
     assert!(!workspace.join("survived").exists());
     assert!(!install.database().exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Bubblewrap with fd binds, Landlock and a WSL 2 drvfs drive mount"]
+async fn guest_windows_mount_identity_is_verified_before_the_mount() {
+    use std::{process::Stdio, time::Duration};
+
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    // The drive mounts this guest has, read the way the runner reads them: 9p mounts whose
+    // options carry `aname=drvfs` and `path=<windows root>`. None means there is nothing to
+    // verify here; the guest that has a drive mount is the one that runs these cases.
+    let mounts_text = std::fs::read_to_string("/proc/self/mounts").expect("mount table");
+    let mut drives: Vec<(String, String)> = Vec::new();
+    for line in mounts_text.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let _source = fields.next();
+        let Some(point) = fields.next() else {
+            continue;
+        };
+        let Some(filesystem) = fields.next() else {
+            continue;
+        };
+        let Some(options) = fields.next() else {
+            continue;
+        };
+        if filesystem != "9p"
+            || !options
+                .split([',', ';'])
+                .any(|option| option == "aname=drvfs")
+        {
+            continue;
+        }
+        let Some(root) = options
+            .split([',', ';'])
+            .find_map(|option| option.strip_prefix("path="))
+        else {
+            continue;
+        };
+        drives.push((root.to_owned(), point.to_owned()));
+    }
+    // The first drive mount that takes a scratch directory: a fstab mount may name a directory
+    // this user cannot write, and the case needs only one mount that does.
+    let mut chosen = None;
+    for (windows_root, point) in &drives {
+        let at = format!("{point}/meka-identity-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&at);
+        if std::fs::create_dir(&at).is_ok() {
+            chosen = Some((windows_root.clone(), point.clone(), at));
+            break;
+        }
+    }
+    let Some((windows_root, point, at)) = chosen else {
+        eprintln!("no writable drvfs drive mount in this guest; nothing to verify");
+        return;
+    };
+
+    // A directory on the drive mount, and what `stat` reports for it and for the mount root. The
+    // runner compares identity DISTANCES — the opened directory minus the mount root in the
+    // guest's view against the pinned directory minus the pinned root — so this test pins a
+    // fictional constant as the host's identity space and derives the target's number from the
+    // difference the guest will check. A guest whose drive mount derives inodes any other way
+    // turns the positive case here into the failure it should.
+    let stat = |path: &str| -> u64 {
+        let output = std::process::Command::new("/usr/bin/stat")
+            .args(["-c", "%i", path])
+            .output()
+            .expect("stat the drive mount directory");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .expect("a decimal inode")
+    };
+    let (inode, root_inode) = (stat(&at), stat(&point));
+    assert_ne!(inode, 0, "the drive mount reports no stable file identity");
+    let tail = at[point.len()..].trim_start_matches('/');
+    let windows = format!(
+        "{}\\{}",
+        windows_root.trim_end_matches(['\\', '/']),
+        tail.replace('/', "\\")
+    );
+    let root_ref = 0x1000_0000_0000_0001u64;
+    let pinned = root_ref.wrapping_add(inode.wrapping_sub(root_inode));
+
+    // Each case speaks the wire directly to the runner: the identity the host would have pinned
+    // runs the script, one that names any other directory is refused before anything runs, and
+    // no identity at all never travels. A request with no root identity is refused too: nothing
+    // calibrates without it.
+    let install = Install::new();
+    let timeout_ms = 5_000_u64;
+    for (name, carried, roots, expected) in [
+        (
+            "the pinned identity",
+            pinned,
+            vec![serde_json::json!({"windows": windows_root, "file_index": root_ref})],
+            Some(7),
+        ),
+        (
+            "an identity for another directory",
+            pinned.wrapping_add(1),
+            vec![serde_json::json!({"windows": windows_root, "file_index": root_ref})],
+            None,
+        ),
+        (
+            "no identity at all",
+            0,
+            vec![serde_json::json!({"windows": windows_root, "file_index": root_ref})],
+            None,
+        ),
+        ("no root identity", pinned, Vec::new(), None),
+    ] {
+        let mut command = tokio::process::Command::from(install.meka(&["subshell-runner"]));
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lease = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut hello = String::new();
+        tokio::time::timeout(Duration::from_secs(3), stdout.read_line(&mut hello))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello, "MEKA-RUNNER 3\n");
+        let request = serde_json::json!({
+            "version": 3, "op": format!("{timeout_ms:032x}"),
+            "access": "read",
+            "working_directory": {"windows": windows, "file_index": carried, "roots": roots},
+            "workspace": [], "readable": [], "timeout_ms": timeout_ms,
+            "script": "test -d .; exit 7",
+        });
+        lease
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        lease.flush().await.unwrap();
+        // A refusal ends the exchange at once; a start answers with frames and runs to `done`.
+        let mut started = false;
+        loop {
+            let mut line = String::new();
+            let read =
+                tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line)).await;
+            let read = match read {
+                Err(_) => break,
+                Ok(Err(_)) => break,
+                Ok(Ok(0)) => break,
+                Ok(Ok(read)) => read,
+            };
+            let frame: serde_json::Value =
+                serde_json::from_str(line.trim()).unwrap_or(serde_json::Value::Null);
+            match frame["frame"].as_str() {
+                Some("ready") => {
+                    lease
+                        .write_all(format!("{timeout_ms}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    lease.flush().await.unwrap();
+                }
+                Some("started") => started = true,
+                Some("output") => {
+                    let len = frame["len"].as_u64().unwrap_or(0) as usize;
+                    let mut bytes = vec![0u8; len];
+                    stdout.read_exact(&mut bytes).await.unwrap();
+                }
+                Some("stopped") => {}
+                Some("done") => break,
+                _ => {
+                    drop(lease);
+                    let output = child.wait_with_output().await.unwrap();
+                    panic!(
+                        "expected protocol frames, got {read:?} {line:?}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            }
+        }
+        drop(lease);
+        let output = tokio::time::timeout(Duration::from_secs(7), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        match expected {
+            Some(code) => {
+                assert_eq!(output.status.code(), Some(code), "{name}: {output:?}");
+                assert!(started, "{name} never started");
+            }
+            None => {
+                assert_ne!(output.status.code(), Some(0), "{name}: {output:?}");
+                assert!(!started, "{name} ran the script it must refuse");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&at).ok();
 }
 
 #[cfg(target_os = "linux")]
@@ -1887,6 +2085,84 @@ fn windows_wsl_exports_from_the_admitted_scope_into_the_write_boundary() {
         std::fs::read_to_string(exported.join("tree").join("leaf.txt")).expect("copied tree");
     assert_eq!(leaf, "leaf\n");
 }
+
+/// A Windows-backed grant mounts at `read` as well: the granted directory is verified by its
+/// pinned file identity — nothing is written into it — and the mount is read-only there, so the
+/// command sees the tree and cannot touch it. Only a distro whose drive mount reports the Windows
+/// file ID as its inode verifies at all, so the positive case is also the check that the two
+/// platforms name the same object.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a compatible WSL 2 distro and an embedded Linux runner payload"]
+fn windows_wsl_a_windows_backed_mount_is_read_only_and_verified_at_read_level() {
+    let distro = std::env::var("MEKA_TEST_WSL_DISTRO").expect("set a test distro");
+    // A native directory the guest resolves through its drive mount: the grant travels as
+    // spelled and the runner finds its guest view from the kernel's own mount table.
+    let source = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(source.path().join("seen"), "here\n").expect("a file in the grant");
+    let grant = source.path().to_string_lossy().into_owned();
+
+    let install = Install::new();
+    install.write_config(&format!(
+        "{CAPABLE_CONFIG}\n[shell.wsl]\ndistribution = {distro:?}\n"
+    ));
+    let script = serde_json::json!([
+        [
+            {"type":"tool_use_start", "id":"open", "name":"subshell_open"},
+            {"type":"tool_use_end", "input":{"handle":"work","working_directory":grant}},
+            {"type":"message_end", "stop_reason":"tool_use"}
+        ],
+        [
+            {"type":"tool_use_start", "id":"probe", "name":"subshell_execute"},
+            {"type":"tool_use_end", "input":{"handle":"work","command":"cat /workspace/seen; if touch /workspace/x 2>/dev/null; then echo WRITABLE; else echo READONLY; fi"}},
+            {"type":"message_end", "stop_reason":"tool_use"}
+        ],
+        [
+            {"type":"tool_use_start", "id":"close", "name":"subshell_close"},
+            {"type":"tool_use_end", "input":{"handle":"work"}},
+            {"type":"message_end", "stop_reason":"tool_use"}
+        ],
+        [{"type":"text", "text":"done"}, {"type":"message_end", "stop_reason":"end_turn"}]
+    ]);
+    let output = run_scripted_from(&install, install.root(), &script.to_string(), &[
+        "--additional-workspace-directory",
+        &grant,
+        "--permission",
+        "read",
+        "--oneshot",
+        "-p",
+        "Mount the grant and probe it",
+    ]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let results = tool_results(&install);
+    assert!(
+        results[0].contains("opened subshell handle \"work\""),
+        "{}",
+        results[0]
+    );
+    assert!(
+        results[1].contains("here") && results[1].contains("READONLY"),
+        "{}",
+        results[1]
+    );
+    assert!(
+        results[2].contains("closed subshell handle \"work\""),
+        "{}",
+        results[2]
+    );
+    // Proving the mount wrote nothing into the grant, and the refused touch left nothing either:
+    // the grant holds exactly what it held before the handle opened.
+    let names: Vec<String> = std::fs::read_dir(source.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["seen"],
+        "the grant must hold what it held: {names:?}"
+    );
+}
+
 /// The whole scratch lifecycle against a real distro: a snapshot of a Windows source is staged
 /// into a private guest workspace, commands run in it, and exports copy artifacts back into the
 /// write boundary under fresh names. An existing destination is refused, a source file edited

@@ -672,8 +672,12 @@ fn open_guest_directory(path: &Path) -> Result<File> {
 /// Resolve a Windows root to the guest path where the kernel has mounted it. The translation reads
 /// the kernel's own mount table: the most specific `aname=drvfs` mount whose `path=` is at or
 /// above the target wins, and the remaining components are joined beneath its mount point. A
-/// spelling the mount table does not cover is refused rather than guessed.
-fn resolve_windows_guest_path(mounts_text: &str, windows: &str) -> Result<(String, PathBuf)> {
+/// spelling the mount table does not cover is refused rather than guessed. Returns the winning
+/// mount's Windows root as the mount table spells it, its mount point, and the guest path.
+fn resolve_windows_guest_path(
+    mounts_text: &str,
+    windows: &str,
+) -> Result<(String, String, PathBuf)> {
     let (drive, components) = subshell::windows_components(windows)
         .ok_or_else(|| anyhow::anyhow!("invalid Windows path: {windows:?}"))?;
     let drives = parse_mounts(mounts_text);
@@ -714,24 +718,25 @@ fn resolve_windows_guest_path(mounts_text: &str, windows: &str) -> Result<(Strin
     for part in remaining {
         guest_path.push(part);
     }
-    Ok((drive_mount.point.clone(), guest_path))
+    Ok((
+        drive_mount.windows_root.clone(),
+        drive_mount.point.clone(),
+        guest_path,
+    ))
 }
 
 /// Open a Windows-backed mount: resolve the guest view from the kernel's mount table, open the
-/// directory without crossing symlinks or filesystems, and prove the directory holds this
-/// request's identity proof before the descriptor is trusted. The proof is removed once verified;
-/// the host removes it again when the call is done, so each side tolerates the other having
-/// cleaned up first.
+/// directory without crossing symlinks or filesystems, and verify the opened descriptor against
+/// the file identity the request carries before it is trusted. The verification reads the opened
+/// descriptor, not the path: the identity names the object, so a path that resolves to a
+/// different directory fails closed.
 fn open_windows_directory(root: &subshell::WindowsRoot) -> Result<(File, PathBuf)> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    ensure!(
-        subshell::is_proof_name(&root.proof),
-        "invalid Windows mount proof name"
-    );
     let mounts_text = std::fs::read_to_string("/proc/self/mounts")
         .context("cannot read the guest mount table")?;
-    let (point, guest_path) = resolve_windows_guest_path(&mounts_text, &root.windows)?;
+    let (mount_windows_root, point, guest_path) =
+        resolve_windows_guest_path(&mounts_text, &root.windows)?;
     let canonical: PathBuf = guest_path.components().collect();
     ensure!(
         !crate::workspace::is_system_root(&canonical),
@@ -764,36 +769,68 @@ fn open_windows_directory(root: &subshell::WindowsRoot) -> Result<(File, PathBuf
         openat2_beneath(&mount_fd, remainder, false)?
     };
 
-    // The proof: this request's marker, found by openat on the opened directory fd. A wrong
-    // translation fails closed: the marker is only in the root the host dropped it into.
-    let proof = CString::new(root.proof.as_bytes())?;
-    // SAFETY: openat takes the opened directory fd and a NUL-terminated name.
-    let marker = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            proof.as_ptr(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
+    // The verification, in two halves, on the opened descriptor. The host pinned the directory's
+    // file identity when it admitted the request and read the same identity for every ancestor of
+    // the spelling, so the drive mount's root is named in `roots`. This platform's drive mounts do
+    // not report the Windows file identity as the inode — the guest's view is the host's identity
+    // under a per-volume derivation — so the identities are compared as distances: the opened
+    // directory minus the mount root in the guest's view must equal the pinned directory minus
+    // the pinned mount root. A derivation outside a constant offset per volume fails this closed.
+    let Some(pinned_root) = root
+        .roots
+        .iter()
+        .find(|entry| subshell::windows_spelling_eq(&entry.windows, &mount_windows_root))
+    else {
+        bail!(
+            "the request carries no identity for the resolved mount root {:?}",
+            mount_windows_root
+        );
     };
-    if marker == -1 {
+    let mut opened: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the directory fd is open and the stat buffer is writable for the call.
+    if unsafe { libc::fstat(directory.as_raw_fd(), &raw mut opened) } != 0 {
         return Err(io::Error::last_os_error())
-            .context("the Windows-backed mount does not hold its identity proof");
+            .context("cannot read the Windows-backed mount's file identity");
     }
-    // SAFETY: a successful openat returns an unowned descriptor.
-    let marker = unsafe { File::from_raw_fd(marker) };
-    let metadata = marker.metadata()?;
+    let point_c = CString::new(point.as_bytes())?;
+    let mut mounted: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the mount point is a NUL-terminated path and the stat buffer is writable for the
+    // call.
+    if unsafe { libc::stat(point_c.as_ptr(), &raw mut mounted) } != 0 {
+        return Err(io::Error::last_os_error())
+            .context("cannot read the drive mount root's file identity");
+    }
     ensure!(
-        metadata.file_type().is_file(),
-        "the Windows mount proof is not a regular file"
+        (opened.st_ino as u64).wrapping_sub(mounted.st_ino as u64)
+            == root.file_index.wrapping_sub(pinned_root.file_index),
+        "the Windows-backed mount does not carry the identity the host admitted: {}",
+        guest_path.display()
     );
-    drop(marker);
-    // SAFETY: unlinkat takes the opened directory fd and a NUL-terminated name. The proof is
-    // consumed, not left for a later request to replay; a request whose proof cannot be removed
-    // fails here rather than trusting a cleanup to happen later.
-    if unsafe { libc::unlinkat(directory.as_raw_fd(), proof.as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error())
-            .context("cannot remove the consumed mount identity proof");
+    // And the opened object's own name must invert to the admitted spelling: the descriptor's
+    // true path, read back through the kernel rather than trusted from the walk, mapped through
+    // the same drive mount, is the spelling the host admitted or the resolution is not the one
+    // the request named.
+    let true_path = std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+        .context("cannot read the Windows-backed mount's own path")?;
+    let under = true_path.strip_prefix(&mount_point)?;
+    let mut spelled = if mount_windows_root.ends_with(['\\', '/']) {
+        mount_windows_root.clone()
+    } else {
+        format!("{mount_windows_root}\\")
+    };
+    for part in under.components() {
+        if let std::path::Component::Normal(part) = part {
+            if !spelled.ends_with('\\') {
+                spelled.push('\\');
+            }
+            spelled.push_str(&part.to_string_lossy());
+        }
     }
+    ensure!(
+        subshell::windows_spelling_eq(&spelled, &root.windows),
+        "the Windows-backed mount is not the directory the host admitted: {}",
+        guest_path.display()
+    );
 
     Ok((directory, canonical))
 }
@@ -1891,10 +1928,6 @@ impl StageWalk<'_> {
                 subshell::is_transfer_component(text),
                 "invalid source name: {text:?}"
             );
-            // A name in the proof artifact namespace is internal bookkeeping, never transfer data.
-            if subshell::is_proof_name(text) {
-                continue;
-            }
             relative.push(text.to_owned());
             let path = relative.join("/");
             ensure!(
@@ -2328,10 +2361,6 @@ fn collect_export_directory(
             subshell::is_transfer_component(text),
             "invalid source name: {text:?}"
         );
-        // A name in the proof artifact namespace is internal bookkeeping, never transfer data.
-        if subshell::is_proof_name(text) {
-            continue;
-        }
         relative.push(text.to_owned());
         let path = relative.join("/");
         ensure!(
@@ -2704,9 +2733,10 @@ fn prepare_mounts(request: &Request) -> Result<Vec<Mount>> {
     }))
     .collect();
     // Each root is opened before the mounts are assembled. A Windows root is opened through its
-    // proof: the descriptor is only trusted when the directory holds this request's marker, so a
-    // translation that lands on the wrong directory fails closed instead of being mounted. The
-    // canonical guest path the proof was found at is what overlap checks and the mount source use.
+    // verification: the descriptor is only trusted when the directory it opened carries the file
+    // identity the request pinned, so a translation that lands on the wrong directory fails closed
+    // instead of being mounted. The canonical guest path verified this way is what overlap checks
+    // and the mount source use.
     // One opened root as the mount assembly carries it: the directory handle, its source and
     // destination paths, whether it is writable, and the masks to install inside it.
     type ResolvedRoot<'a> = (File, PathBuf, PathBuf, bool, &'a [Vec<String>]);
@@ -3820,19 +3850,21 @@ sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n\
 
     #[test]
     fn resolve_windows_guest_path_picks_the_longest_match() {
-        let (point, path) =
+        let (root, point, path) =
             resolve_windows_guest_path(DRIVE_MOUNTS, "D:\\data\\src\\main.rs").unwrap();
+        assert_eq!(root, "D:\\data");
         assert_eq!(point, "/mnt/wsl/PHYSICALDRIVE0p1");
         assert_eq!(path, Path::new("/mnt/wsl/PHYSICALDRIVE0p1/src/main.rs"));
         // The drive root maps to the mount point itself.
-        let (point, path) = resolve_windows_guest_path(DRIVE_MOUNTS, "C:\\").unwrap();
+        let (root, point, path) = resolve_windows_guest_path(DRIVE_MOUNTS, "C:\\").unwrap();
+        assert_eq!(root, "C:\\");
         assert_eq!(point, "/mnt/c");
         assert_eq!(path, Path::new("/mnt/c"));
     }
 
     #[test]
     fn resolve_windows_guest_path_is_case_insensitive_on_components() {
-        let (_, path) = resolve_windows_guest_path(DRIVE_MOUNTS, "c:\\Users\\Test").unwrap();
+        let (_, _, path) = resolve_windows_guest_path(DRIVE_MOUNTS, "c:\\Users\\Test").unwrap();
         assert_eq!(path, Path::new("/mnt/c/Users/Test"));
     }
 
