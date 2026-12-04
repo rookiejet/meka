@@ -122,8 +122,15 @@ pub(crate) struct ImportInstallation<'a> {
     /// The rule every door that records a directory holds one to, answering its canonical
     /// spelling, or why it is not a directory here in words that follow the path; a directory it
     /// refuses is not recorded. Handed in because the module that defines it sits above the
-    /// store.
+    /// store. Judges the workspace roots, where a WSL spelling is refused outright: a root is a
+    /// grant, and portable history is not authority.
     pub(crate) accept_directory:
+        fn(&std::path::Path) -> std::result::Result<std::path::PathBuf, String>,
+    /// The rule the session's own directory is held to, which is the session acceptor rather than
+    /// the worker one: a WSL spelling is history here and is kept in its canonical form — never a
+    /// grant, re-admitted at activation — where [`Self::accept_directory`] would drop it along
+    /// with the record of where the session worked.
+    pub(crate) accept_session_directory:
         fn(&std::path::Path) -> std::result::Result<std::path::PathBuf, String>,
 }
 #[cfg(test)]
@@ -140,6 +147,7 @@ impl ImportInstallation<'static> {
             permission: crate::permission::Permission::Read,
             approvals: false,
             accept_directory: |directory| Ok(directory.to_path_buf()),
+            accept_session_directory: |directory| Ok(directory.to_path_buf()),
         }
     }
 }
@@ -751,22 +759,26 @@ pub(crate) fn plan_import(
             }
         };
         // A directory this installation would refuse from a client is left out rather than
-        // recorded: a row without a working directory opens where its host does.
-        let accepted = |noun: &str, directory: &std::path::Path| match (installation
-            .accept_directory)(
-            directory
-        ) {
-            Ok(canonical) => Some(canonical),
-            Err(reason) => {
-                tracing::info!(
-                    "session {id} in the archive is imported without its {noun} '{path}', \
+        // recorded: a row without a working directory opens where its host does. The session's
+        // own directory is judged by the session rule — a WSL spelling is kept as history in its
+        // canonical form, since portable history is not authority and activation re-admits —
+        // while the roots are judged by the worker rule, which refuses a WSL spelling rather than
+        // let an archive grant one.
+        let accepted =
+            |noun: &str,
+             judge: fn(&std::path::Path) -> std::result::Result<std::path::PathBuf, String>,
+             directory: &std::path::Path| match judge(directory) {
+                Ok(canonical) => Some(canonical),
+                Err(reason) => {
+                    tracing::info!(
+                        "session {id} in the archive is imported without its {noun} '{path}', \
                          which {reason}",
-                    id = session.id,
-                    path = directory.display()
-                );
-                None
-            }
-        };
+                        id = session.id,
+                        path = directory.display()
+                    );
+                    None
+                }
+            };
         // Refused rather than written, as a profile is: a row naming a project this installation
         // lacks is a session every resume refuses by name.
         if !session.project.is_empty() && !installation.projects.contains(&session.project) {
@@ -779,17 +791,22 @@ pub(crate) fn plan_import(
             new_id,
             new_parent_id,
             created_at: session.created_at,
-            cwd: session
-                .working_directory
-                .as_deref()
-                .and_then(|directory| accepted("working directory", directory)),
+            cwd: session.working_directory.as_deref().and_then(|directory| {
+                accepted(
+                    "working directory",
+                    installation.accept_session_directory,
+                    directory,
+                )
+            }),
             permission,
             approvals: installation.approvals,
             capabilities_json: session.capabilities_json,
             additional_roots: session
                 .additional_workspace_directories
                 .iter()
-                .filter_map(|root| accepted("workspace directory", root))
+                .filter_map(|root| {
+                    accepted("workspace directory", installation.accept_directory, root)
+                })
                 .collect(),
             subagent_spec_json: session.subagent_spec_json,
             profile,
@@ -1690,6 +1707,12 @@ mod tests {
                 }
                 Ok(directory.to_path_buf())
             },
+            accept_session_directory: |directory| {
+                if directory.starts_with("/refused") {
+                    return Err("is refused".to_string());
+                }
+                Ok(directory.to_path_buf())
+            },
             ..ImportInstallation::for_test()
         };
         use crate::permission::Permission;
@@ -1734,6 +1757,38 @@ mod tests {
         assert_eq!(
             plan.records[3].cwd,
             Some(std::path::PathBuf::from("/taken"))
+        );
+    }
+
+    /// Portable history is not authority: a WSL spelling the archive recorded as the session's
+    /// own directory is kept in its canonical form — the record of where the session worked,
+    /// re-admitted at activation rather than granted here — while one recorded as a workspace
+    /// root is dropped, since a root is a grant and importing grants nothing.
+    #[cfg(windows)]
+    #[test]
+    fn an_import_keeps_a_wsl_working_directory_as_history_and_refuses_a_wsl_root() {
+        let archive = archive_of(&[serde_json::json!({
+            "working_directory": r"\\wsl$\Ubuntu\home\dev\project",
+            "additional_workspace_directories": [r"\\wsl.localhost\Ubuntu\home\dev\reference"],
+        })]);
+        let plan = plan_import(archive, ImportInstallation {
+            accept_directory: crate::workspace::judge_directory,
+            accept_session_directory: crate::workspace::judge_session_directory,
+            ..ImportInstallation::for_test()
+        })
+        .expect("plans");
+        let root = &plan.records[0];
+        assert_eq!(
+            root.cwd.as_deref(),
+            Some(std::path::Path::new(
+                r"\\wsl.localhost\Ubuntu\home\dev\project"
+            )),
+            "the recorded directory is kept, in the one spelling"
+        );
+        assert!(
+            root.additional_roots.is_empty(),
+            "a root is a grant; importing grants nothing: {:?}",
+            root.additional_roots
         );
     }
 

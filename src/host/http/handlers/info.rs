@@ -39,6 +39,28 @@ pub(crate) struct InfoResponse {
     /// UTF-8.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) default_working_directory: Option<String>,
+    /// The managed execution targets a working directory may name — currently a managed WSL
+    /// distribution — so a client learns what `POST /v1/sessions` and the working-directory
+    /// setting will admit before naming a directory. Scoped like
+    /// [`Self::default_working_directory`], and omitted when the server admits none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) working_directory_targets: Option<WorkingDirectoryTargets>,
+}
+
+/// The managed execution targets a session's working directory can be admitted through. One arm
+/// per managed target; a server with none omits the whole map.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct WorkingDirectoryTargets {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wsl: Option<WslDirectoryTarget>,
+}
+
+/// The managed WSL target: a working directory is admitted only inside `distribution`, and only
+/// when the whole managed target is enabled (`[shell.wsl]`, the sandbox, and a served process's
+/// `[serve].command_targets`).
+#[derive(Serialize, ToSchema)]
+pub(crate) struct WslDirectoryTarget {
+    pub(crate) distribution: String,
 }
 
 /// The default directory as the answer states it: left out, and said in the log, when the server
@@ -109,6 +131,17 @@ pub(crate) async fn info(
     let default_working_directory = sees_session_directories(&scoped.principal)
         .then(super::sessions::default_working_directory)
         .and_then(stated_directory);
+    let working_directory_targets = if sees_session_directories(&scoped.principal) {
+        config
+            .admitted_wsl_distribution()
+            .map(|distribution| WorkingDirectoryTargets {
+                wsl: Some(WslDirectoryTarget {
+                    distribution: distribution.to_string(),
+                }),
+            })
+    } else {
+        None
+    };
     Ok(Json(InfoResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         default_permission: config.permission.to_string(),
@@ -119,6 +152,7 @@ pub(crate) async fn info(
             .collect(),
         scopes,
         default_working_directory,
+        working_directory_targets,
     }))
 }
 

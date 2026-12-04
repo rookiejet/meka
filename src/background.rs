@@ -83,6 +83,32 @@ impl TaskCompletion {
 }
 
 impl BackgroundTasks {
+    /// How many calls `session_id` has in flight, including ones a release left settling: what a
+    /// working-directory move refuses to overtake. Detached work outlives the turn that started
+    /// it and holds the scope it was admitted under, so the move asks the user to stop it first
+    /// rather than retiring a scope under running work.
+    pub(crate) async fn in_flight(&self, session_id: Uuid) -> usize {
+        let mut running = self
+            .inner
+            .lock()
+            .await
+            .values()
+            .filter(|handle| handle.session_id == session_id)
+            .count();
+        // The same registries `try_reserve` counts against the ceiling: work a release left
+        // settling is in flight here too.
+        for registry in released_registries(session_id) {
+            running += registry
+                .inner
+                .lock()
+                .await
+                .values()
+                .filter(|handle| handle.session_id == session_id)
+                .count();
+        }
+        running
+    }
+
     /// Claim a slot for `session_id`, or refuse because the ceiling is full. The cancellation
     /// token and the completion signal are both created here, so a stop or a wait works in the
     /// window before the work is spawned as well as after.

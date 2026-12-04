@@ -76,6 +76,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `[serve].command_targets` names the command targets a `meka serve` session may reach: `wsl`, the
   managed WSL target, or `ssh:<name>` from `[shell.ssh]`. Default empty: a served session reaches
   no command target. An entry naming no configured target is refused at startup.
+- Windows: a session may open in a managed WSL directory. `POST /v1/sessions`, the ACP
+  `session/new` and `session/fork`, the working-directory setting and `/cd` accept a
+  `\\wsl.localhost\<distro>\…` spelling (or its aliases) when the managed WSL target is enabled —
+  the sandbox on, and a served process holding `wsl` in `[serve].command_targets`. The directory
+  is recorded in one spelling, resolves to the one Linux-native grant the session runs under, and
+  is admitted by the runner's own directory admission before any door commits it: a bounded
+  preflight, asked as the narrow typed request and never as a shell, that a cold distribution
+  cannot hold open. `GET /v1/info` names the distribution such a directory must be in. A move
+  commits atomically — work still running under the old scope refuses the move and asks to be
+  stopped first, and a failed write leaves the old directory, its scope and its handles intact —
+  and a stored spelling the effective configuration no longer admits keeps its place in the row
+  with its history readable, its execution refused, and repair left to the working-directory
+  setting. A resume or reattach re-admits the recorded directory against the effective
+  configuration, and an imported archive keeps a recorded WSL directory as history in its
+  canonical form while granting nothing; a bare POSIX path never means WSL implicitly.
+- The agent is told when its working directory is a managed WSL directory, and the tools agree
+  with the prompt: the scope states the POSIX spelling the managed routes take and the contract,
+  a native `shell_execute` and a native file call whose path would resolve against the working
+  directory are refused with the remedy named (absolute native paths still work), and the managed
+  routes — `shell_execute`'s `wsl` selector and the `subshell_*` tools — run unchanged. A
+  scheduled gate's probe never runs against a WSL directory: it reports that the probe could not
+  run rather than falling back to a native one.
+- `GET /v1/sessions/{id}/tools` reports the command routes `shell_execute` offers, from the same
+  registry the model's tool schema comes from: each route's selector and configured alias — the
+  managed WSL distribution, or the SSH target's name — beside what a call through it requires.
+  Configuration facts alone: no credentials, no addresses, and nothing about whether a target
+  answers.
 - Memory facts record where they apply separately from where they were observed: `scope` names a
   Windows host, a particular WSL distro, a configured SSH target, or is empty for portable. The
   scope is emitted in exports only when set. Target-specific notes are searchable by target and
@@ -88,13 +115,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The managed WSL runner speaks protocol version 3: a command's start is authorized by a permit
+- An export whose sources are all guest paths and whose destination resolves beneath the handle's
+  own working-directory grant is copied by the runner itself instead of staged and published on
+  the host: one new transfer request per file, on wire protocol version 5, published exclusively
+  where it lands and refused there on identity, symlink, mount, and change grounds. The host
+  still plans and refuses the manifest before the first file and prints its usual summary from
+  the sizes and digests the copy answers report. Such an export works at `workspace`, since the
+  host publishes nothing; an export to a host path keeps its volume-identity rule and its
+  no-replace rename.
+- A subshell handle's mounts follow the session's permission for as long as it is open: a session
+  raised to `workspace` after a read-only open mounts the next command writable, and a lowered
+  session narrows an open handle at once. Only `read_only` holds the mounts below the session.
+- The managed WSL runner speaks protocol version 5: a command's start is authorized by a permit
   exchange, every control frame names the operation it belongs to, snapshot staging and export
   travel on runner-owned typed transfers behind a start gate before the sandbox forks a command,
   no raw command byte can be read as a teardown acknowledgement, and a Windows-backed mount
-  carries the file identity chain the guest verifies the opened directory against. A runner of
-  another version is refused at the first exchange with both versions named; install the
-  matching Linux `meka` binary under the configured runner path, or remove it so the bundled
+  carries the file identity chain the guest verifies the opened directory against. A directory
+  admission travels the same wire as its own shape — one candidate directory, no script, no
+  mounts, no transfer, no scratch — answered `Admitted` before a door commits the directory. A
+  runner of another version is refused at the first exchange with both versions named; install
+  the matching Linux `meka` binary under the configured runner path, or remove it so the bundled
   runner deploys.
 - A Windows-backed mount is admitted at `read` too, not only at `workspace`: the host pins the
   granted directory's file identity and every ancestor's by holding each open, so proving a mount
@@ -156,6 +196,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `subshell_export` sent the caller to a destination inside the workspace before refusing it for
+  having no publishable volume. One refusal now states both rules and the one remedy for the
+  level the call runs at.
 - Builds on FreeBSD.
 - Adaptive thinking no longer fails with "Invalid signature in thinking block" after the request
   prefix changes: the Messages provider sends `block_binding` under its beta header, so the

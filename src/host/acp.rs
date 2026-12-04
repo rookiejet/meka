@@ -339,7 +339,15 @@ pub(crate) async fn run_acp(
             {
                 let state = Arc::clone(&state);
                 async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
-                    let cwd = match crate::workspace::accept_cwd(&request.cwd) {
+                    // A creation door: the one acceptor's spelling, the managed WSL rules, and for
+                    // a WSL directory the bounded runner preflight — before the row exists, so a
+                    // refused directory is a refused request rather than a session to clean up.
+                    let cwd = match crate::host::prepare_working_directory(
+                        &state.shared.config,
+                        &request.cwd,
+                    )
+                    .await
+                    {
                         Ok(cwd) => cwd,
                         Err(error) => {
                             return responder.respond_with_error(acp_error_for(&error, false));

@@ -159,7 +159,6 @@ impl ReferenceTools {
         );
         #[cfg(windows)]
         let cells = {
-            let mut cells = cells;
             // The process's own working directory, the same grant a plain run from this directory
             // derives, so the listing answers what that run would get.
             let cwd = std::env::current_dir().ok();

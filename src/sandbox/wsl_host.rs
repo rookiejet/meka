@@ -22,6 +22,9 @@ use crate::{
 const INSTALLED: u8 = 1;
 const DEPLOY: u8 = 2;
 const DIAGNOSTIC_BYTES: usize = 8 * KIB;
+/// The runner's whole directory-admission answer is two control frames; anything near this is
+/// noise or a protocol failure, and the bound keeps a confused runner from flooding the capture.
+const ADMISSION_STDOUT: usize = 4 * KIB;
 const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_millis(250);
 /// Chunks the transfer parser may owe the drain before the runner is held back.
 const TRANSFER_CHANNELS: usize = 8;
@@ -149,12 +152,15 @@ impl process::Sink for TransferSink {
 
 /// Read one transfer response from a launched runner to its end, feeding `visitor` as frames and
 /// file bytes complete. A protocol error or a visitor refusal is returned at once, dropping the run
-/// future and with it the runner's tree.
+/// future and with it the runner's tree. `streamed` says whether the response streams each file's
+/// bytes after its manifest; a copy's answer reports its file instead and is read to the end the
+/// same way.
 pub(crate) async fn collect_transfer(
     tree: Tree,
     op: &str,
     timeout: Duration,
     stop: Option<process::Stop<'_>>,
+    streamed: bool,
     visitor: &mut dyn subshell::TransferVisitor,
 ) -> Result<Collected> {
     let (chunks, mut receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(TRANSFER_CHANNELS);
@@ -165,7 +171,11 @@ pub(crate) async fn collect_transfer(
     };
     let run = process::run(tree, capture, Some(timeout), stop, TRANSFER_DRAIN);
     tokio::pin!(run);
-    let mut reader = subshell::TransferReader::new(op);
+    let mut reader = if streamed {
+        subshell::TransferReader::new(op)
+    } else {
+        subshell::TransferReader::report(op)
+    };
     let finished = loop {
         tokio::select! {
             biased;
@@ -224,6 +234,52 @@ pub(crate) async fn collect_transfer(
         .await
         .map_err(|error| anyhow::anyhow!("{error:#}"))?;
     Ok(Collected::Done)
+}
+
+/// Ask the runner to admit one candidate guest directory before a session commits to it: the
+/// typed directory-admission request, answered by `Admitted` or a refusal. What the check every
+/// mount of a real request runs says about the candidate, without executing anything.
+///
+/// The answer is terminal and small — two control frames — so the response is read after the run
+/// ends rather than streamed. Bounded by the request's own budget for the runner's work; a caller
+/// that must also bound a cold distro boot wraps the whole call in its own deadline.
+pub(crate) async fn admit_directory(target: &Target, path: &str, budget: Duration) -> Result<()> {
+    let request = target.admission_request(path, budget)?;
+    let op = request.op.clone();
+    let tree = launch(target, &request.encode()?).await?;
+    let capture = Capture {
+        stdout: Keep::Head(ADMISSION_STDOUT),
+        stderr: Keep::Head(DIAGNOSTIC_BYTES),
+        sink: None,
+    };
+    let finished = process::run(tree, capture, Some(budget), None, TRANSFER_DRAIN).await?;
+    let stderr = String::from_utf8_lossy(&finished.drained.stderr.bytes);
+    let stderr = stderr.trim();
+    let admitted = String::from_utf8_lossy(&finished.drained.stdout.bytes)
+        .lines()
+        .filter_map(|line| subshell::Frame::decode(line.as_bytes()).ok())
+        .any(|frame| matches!(frame, subshell::Frame::Admitted { op: echoed } if echoed == op));
+    match finished.ended {
+        Ended::Exited(status) if status.success() && admitted => Ok(()),
+        Ended::Exited(status) if status.success() => Err(anyhow::anyhow!(
+            "the runner did not admit the directory {path:?} (no admission answer)"
+        )),
+        Ended::Exited(status) => Err(if stderr.is_empty() {
+            anyhow::anyhow!("the runner refused the directory {path:?} ({status})")
+        } else {
+            anyhow::anyhow!("the runner refused the directory {path:?}: {stderr}")
+        }),
+        Ended::TimedOut => Err(anyhow::anyhow!(
+            "the directory admission for {path:?} timed out after {}ms",
+            budget.as_millis()
+        )),
+        Ended::OutputBound => Err(anyhow::anyhow!(
+            "the directory admission for {path:?} reached its diagnostic bound"
+        )),
+        Ended::Stopped => Err(anyhow::anyhow!(
+            "the directory admission for {path:?} was stopped"
+        )),
+    }
 }
 
 async fn send_payloads(

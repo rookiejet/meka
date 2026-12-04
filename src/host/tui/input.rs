@@ -1282,7 +1282,11 @@ fn expand_cd_target(launch_cwd: &std::path::Path, target: &str) -> Option<PathBu
     crate::paths::expand_user_path(target)
 }
 
-/// Move the session's working directory, returning where it landed or the failure to report.
+/// Resolve and validate what a `/cd` argument names, returning the one spelling to commit or the
+/// failure to report. Nothing moves here: the caller commits the directory through the authority
+/// change (`host::commit_working_directory`), because a refusal must leave the old directory, its
+/// scope and its handles intact — and a move into a managed WSL directory is not this acceptor's
+/// to approve alone.
 pub(crate) fn handle_cd(
     cwd: &crate::workspace::SharedCwd,
     launch_cwd: &std::path::Path,
@@ -1295,10 +1299,8 @@ pub(crate) fn handle_cd(
     // the agent's current view; the acceptor then puts the result in the one spelling every door
     // records.
     let resolved = crate::workspace::resolve_against_cwd(cwd, &raw);
-    let canonical = crate::workspace::accept_cwd(&resolved)
-        .map_err(|error| format!("Cannot change the working directory: {error}"))?;
-    cwd.set(canonical.clone());
-    Ok(canonical)
+    crate::workspace::accept_cwd(&resolved)
+        .map_err(|error| format!("Cannot change the working directory: {error}"))
 }
 
 /// Rows `line` takes at `width` under the composer's wrap: a row breaks at a word boundary
@@ -2112,21 +2114,25 @@ mod tests {
     }
 
     #[test]
-    fn cd_moves_the_session_directory_and_not_the_process() {
+    fn cd_resolves_the_move_and_leaves_the_commit_to_the_caller() {
         let temp = tempfile::tempdir().expect("tempdir");
         let target = crate::workspace::canonical_for_test(temp.path());
         let process_cwd = std::env::current_dir().expect("cwd");
         let cwd = crate::workspace::SharedCwd::new(PathBuf::from("/this/path/does/not/exist"));
         let landed = handle_cd(&cwd, &process_cwd, target.to_str().expect("utf-8"));
         assert_eq!(landed.as_deref(), Ok(target.as_path()));
-        assert_eq!(cwd.get(), target);
+        assert_eq!(
+            cwd.get(),
+            PathBuf::from("/this/path/does/not/exist"),
+            "resolution alone never moves the session; the authority change commits"
+        );
         assert_eq!(std::env::current_dir().expect("cwd"), process_cwd);
         let file = temp.path().join("not-a-directory");
         std::fs::write(&file, b"x").expect("file");
         assert!(handle_cd(&cwd, &process_cwd, file.to_str().expect("utf-8")).is_err());
         assert_eq!(
             cwd.get(),
-            target,
+            PathBuf::from("/this/path/does/not/exist"),
             "a refused move leaves the directory where it was"
         );
     }

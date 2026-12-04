@@ -18,6 +18,99 @@ pub(super) fn approval_input(input: &serde_json::Value, detach: bool) -> serde_j
     shown
 }
 
+/// The built-in native file tools a WSL working directory constrains, each with the input
+/// arguments its schema resolves against the session's working directory — the only arguments a
+/// WSL cwd can break. One table, kept beside its only reader [`wsl_dispatch_refusal`], so a new
+/// path-valued built-in has one place to join; the names and arguments mirror each tool's schema
+/// and `host::acp`'s `tool_locations`. There is no `file_delete` tool, so there is none here.
+const NATIVE_FILE_PATH_ARGUMENTS: &[(&str, &[&str])] = &[
+    ("file_edit", &["path"]),
+    ("file_find", &["path"]),
+    ("file_read", &["path"]),
+    ("file_search", &["path"]),
+    ("file_write", &["path"]),
+    ("scratchpad_load_file", &["path"]),
+    ("scratchpad_save_file", &["path"]),
+];
+
+/// What a `shell_execute` on its native route meets in a WSL working directory. A call carrying a
+/// `wsl` or `ssh` selector is a managed route, which confines itself, and is never refused here.
+const NATIVE_SHELL_IN_WSL_REFUSAL: &str = "this session's working directory is a WSL directory; \
+    POSIX commands run through `shell_execute`'s `wsl` route or the `subshell_*` tools, and the \
+    native shell cannot run here";
+
+/// What a cwd-relative native file path meets in a WSL working directory: it would be resolved
+/// against a directory the native tools cannot resolve against.
+const RELATIVE_FILE_IN_WSL_REFUSAL: &str = "this session's working directory is a WSL directory; \
+    native file tools cannot resolve relative paths here — use absolute native paths, or the \
+    `subshell_*` tools for the WSL directory";
+
+/// The refusal a call meets while the session's working directory is a WSL directory (managed
+/// POSIX execution), or `None` when the call runs unchanged. The one place the contract is
+/// enforced: the prompt states it, this decides it, and only at command/file dispatch.
+///
+/// A `shell_execute` carrying a `wsl` or `ssh` selector is a managed route and is never refused
+/// here, whether or not the working directory classifies; a native-route `shell_execute` is. Among
+/// the native file tools, a relative path argument is refused (it would resolve against the WSL
+/// spelling), an absolute one runs. Everything else runs unchanged: MCP tools, checklist and
+/// scratchpad listings, memory, `subshell_*`, and inputs that hold no path argument at all.
+///
+/// A WSL-looking spelling that classifies as an error is never a native path: there, the native
+/// shell and every native file call are refused outright, absolute arguments included.
+fn wsl_dispatch_refusal(
+    cwd: &std::path::Path,
+    name: &str,
+    input: &serde_json::Value,
+) -> Option<String> {
+    // `Ok(None)` is an ordinary native directory: every rule below is inert.
+    let malformed = match crate::paths::WslDirectory::from_run_directory(cwd) {
+        Ok(None) => return None,
+        Ok(Some(_)) => None,
+        Err(reason) => Some(reason),
+    };
+    if name == "shell_execute" {
+        // A selector that is present but null selects nothing and falls through to the native
+        // shell, exactly as the tool's own route parsing reads it.
+        let routed = ["wsl", "ssh"]
+            .iter()
+            .any(|route| input.get(*route).is_some_and(|value| !value.is_null()));
+        if routed {
+            return None;
+        }
+        return Some(match malformed {
+            None => NATIVE_SHELL_IN_WSL_REFUSAL.to_string(),
+            Some(reason) => format!(
+                "this session's working directory ({}) is a WSL-looking path that is not a valid \
+                 WSL directory: {reason}. A WSL-looking path is never a native directory, so the \
+                 native shell cannot run here; fix the working directory, or run POSIX commands \
+                 through `shell_execute`'s `wsl` route or the `subshell_*` tools",
+                cwd.display()
+            ),
+        });
+    }
+    let (_, path_arguments) = NATIVE_FILE_PATH_ARGUMENTS
+        .iter()
+        .find(|(tool, _)| *tool == name)?;
+    match malformed {
+        Some(reason) => Some(format!(
+            "this session's working directory ({}) is a WSL-looking path that is not a valid WSL \
+             directory: {reason}. A WSL-looking path is never a native directory, so native file \
+             tools cannot run here at all; fix the working directory, or use the `subshell_*` tools",
+            cwd.display()
+        )),
+        // The same test `workspace::resolve_against_cwd` applies, so "would resolve against the
+        // session cwd" means here exactly what it means there. A value that is not a path string
+        // is the tool's own refusal to make, not this one's.
+        None => path_arguments.iter().find_map(|argument| {
+            let relative = input
+                .get(*argument)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| !std::path::Path::new(path).is_absolute());
+            relative.then(|| RELATIVE_FILE_IN_WSL_REFUSAL.to_string())
+        }),
+    }
+}
+
 /// What the loop resolved: the call's id, its tool's name and its arguments as the model sent
 /// them.
 pub(super) struct ResolvedCall<'a> {
@@ -336,6 +429,12 @@ impl Agent {
         cancellation: CancellationToken,
         door: CallDoor,
     ) -> crate::tools::ToolOutput {
+        // The very first door: while a working-directory move is mid-flight, no tool start of any
+        // kind (inline, checkpoint, detached) may begin against the scope the move is retiring. A
+        // detached start is caught here too, since this is the door every start passes.
+        if let Some(refusal) = self.cells.scope_switch.start_refusal() {
+            return crate::tools::ToolOutput::text(refusal, true);
+        }
         let ResolvedCall {
             tool_call_id,
             name,
@@ -348,6 +447,12 @@ impl Agent {
         // compaction writes as text and never lists.
         if !matches!(door, CallDoor::CheckpointSubmission) {
             self.note_tool_called(name);
+        }
+        // The managed-POSIX contract, decided here at dispatch and nowhere else: a WSL working
+        // directory leaves the native shell and cwd-relative native file paths with nothing honest
+        // to resolve against. See [`wsl_dispatch_refusal`] for the rules it enforces.
+        if let Some(refusal) = wsl_dispatch_refusal(&self.cells.cwd.get(), name, input) {
+            return crate::tools::ToolOutput::text(refusal, true);
         }
         // Read at the enforcement site, so a level cycled or a switch toggled during dispatch
         // means the next call rather than a snapshot captured earlier in the loop.
@@ -2965,5 +3070,237 @@ mod tests {
             ("build-log", "built")
         );
         assert!(outcome.contains("'build-log'"), "{outcome}");
+    }
+
+    /// A stand-in for a built-in the managed-POSIX rules name. The refusal decides from the tool's
+    /// name and its arguments alone, so a fixture registered under the real name exercises the
+    /// same door the built-in does, and `ran` records what got past it.
+    struct NamedFixture {
+        name: &'static str,
+        ran: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for NamedFixture {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.name.to_string(),
+                description: "fixture".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "wsl": {"type": "object"},
+                        "ssh": {"type": "object"},
+                        "path": {"type": "string"},
+                        "name": {"type": "string"},
+                    },
+                }),
+                ..Default::default()
+            }
+        }
+
+        fn required_permission(&self) -> crate::permission::Permission {
+            crate::permission::Permission::Read
+        }
+
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _context: crate::tools::ToolContext,
+        ) -> crate::error::Result<crate::tools::ToolOutput> {
+            self.ran.lock().expect("lock").push(self.name.to_string());
+            Ok(crate::tools::ToolOutput::text(
+                format!("ran {}", self.name),
+                false,
+            ))
+        }
+    }
+
+    /// The agent these tests dispatch against: `names` registered under their real names, and the
+    /// record of what ran.
+    async fn named_tools_agent(
+        names: &[&'static str],
+    ) -> (Agent, Arc<std::sync::Mutex<Vec<String>>>) {
+        use crate::provider::mock::MockProvider;
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = crate::tools::ToolRegistry::new();
+        for name in names {
+            registry
+                .register(Arc::new(NamedFixture {
+                    name,
+                    ran: Arc::clone(&ran),
+                }))
+                .expect("registration");
+        }
+        let (agent, _store) =
+            agent_with_registry_for_test(Arc::new(MockProvider::from_rounds(vec![])), registry)
+                .await;
+        (agent, ran)
+    }
+
+    /// One call through the dispatch door these rules live behind.
+    async fn dispatch_call(
+        agent: &Agent,
+        name: &str,
+        input: serde_json::Value,
+    ) -> crate::tools::ToolOutput {
+        agent
+            .resolve_and_execute_tool(
+                ResolvedCall {
+                    tool_call_id: "call-1",
+                    name,
+                    input: &input,
+                    unparsed: None,
+                },
+                &[],
+                &crate::provider::Attribution::default(),
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    /// The bar a working-directory move raises refuses every tool start while it is up — the
+    /// window between the claim and the published replacement scope — and work starts again once
+    /// the move finishes or unwinds.
+    #[tokio::test]
+    async fn a_tool_start_is_refused_while_a_working_directory_move_is_mid_flight() {
+        let (agent, ran) = named_tools_agent(&["read_thing"]).await;
+        agent.cells.scope_switch.bar();
+        let refused = dispatch_call(&agent, "read_thing", serde_json::json!({})).await;
+        let body = refused.text_content();
+        assert!(refused.is_error, "{body}");
+        assert!(
+            body.contains("working directory is being changed"),
+            "{body}"
+        );
+        assert!(ran.lock().expect("lock").is_empty(), "the tool never ran");
+
+        agent.cells.scope_switch.release();
+        let started = dispatch_call(&agent, "read_thing", serde_json::json!({})).await;
+        assert!(!started.is_error, "{}", started.text_content());
+        assert_eq!(*ran.lock().expect("lock"), vec!["read_thing".to_string()]);
+    }
+
+    /// Managed POSIX execution: with a WSL working directory the native `shell_execute` route is
+    /// refused — no raw `wsl.exe`, no unconfined retry — while the managed `wsl` and `ssh` routes,
+    /// which confine themselves, are not refused by this rule.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_native_shell_route_is_refused_in_a_wsl_directory_but_the_managed_routes_run() {
+        let (agent, ran) = named_tools_agent(&["shell_execute"]).await;
+        agent.cells.cwd.set(std::path::PathBuf::from(
+            r"\\wsl.localhost\Ubuntu 24.04\home\dev\project",
+        ));
+
+        let refused = dispatch_call(
+            &agent,
+            "shell_execute",
+            serde_json::json!({"command": "ls"}),
+        )
+        .await;
+        let body = refused.text_content();
+        assert!(refused.is_error, "{body}");
+        assert!(
+            body.contains("`wsl` route or the `subshell_*` tools"),
+            "{body}"
+        );
+        assert!(ran.lock().expect("lock").is_empty(), "the tool never ran");
+
+        for route in [
+            serde_json::json!({"command": "ls", "wsl": {}}),
+            serde_json::json!({"command": "ls", "ssh": {"target": "box"}}),
+        ] {
+            let routed = dispatch_call(&agent, "shell_execute", route).await;
+            assert!(!routed.is_error, "{}", routed.text_content());
+        }
+        assert_eq!(
+            *ran.lock().expect("lock"),
+            vec!["shell_execute".to_string(), "shell_execute".to_string()],
+            "only the managed routes ran"
+        );
+    }
+
+    /// A cwd-relative native file path in a WSL working directory would be resolved against the
+    /// WSL spelling and is refused; an absolute native path still runs, and so does a tool whose
+    /// input holds no path argument at all.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn relative_native_file_paths_are_refused_in_a_wsl_directory_but_absolute_ones_run() {
+        let (agent, ran) = named_tools_agent(&["file_read", "scratchpad_list"]).await;
+        agent.cells.cwd.set(std::path::PathBuf::from(
+            r"\\wsl.localhost\Ubuntu 24.04\home\dev\project",
+        ));
+
+        let refused = dispatch_call(
+            &agent,
+            "file_read",
+            serde_json::json!({"path": "notes.txt"}),
+        )
+        .await;
+        let body = refused.text_content();
+        assert!(refused.is_error, "{body}");
+        assert!(body.contains("cannot resolve relative paths"), "{body}");
+        assert!(body.contains("absolute native paths"), "{body}");
+        assert!(ran.lock().expect("lock").is_empty(), "the tool never ran");
+
+        let absolute = dispatch_call(
+            &agent,
+            "file_read",
+            serde_json::json!({"path": r"C:\work\notes.txt"}),
+        )
+        .await;
+        assert!(!absolute.is_error, "{}", absolute.text_content());
+
+        let no_path = dispatch_call(&agent, "scratchpad_list", serde_json::json!({})).await;
+        assert!(!no_path.is_error, "{}", no_path.text_content());
+        assert_eq!(*ran.lock().expect("lock"), vec![
+            "file_read".to_string(),
+            "scratchpad_list".to_string()
+        ],);
+    }
+
+    /// A WSL-looking spelling that classifies as an error is never a native path: the native shell
+    /// and every native file call are refused outright, absolute arguments included, while the
+    /// managed shell routes — which do not resolve against the working directory — still run.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_malformed_wsl_directory_refuses_native_dispatch_outright() {
+        let (agent, ran) = named_tools_agent(&["shell_execute", "file_read"]).await;
+        agent.cells.cwd.set(std::path::PathBuf::from(
+            r"\\wsl.localhost\Ubuntu\home\..\etc",
+        ));
+
+        let shell = dispatch_call(
+            &agent,
+            "shell_execute",
+            serde_json::json!({"command": "ls"}),
+        )
+        .await;
+        let body = shell.text_content();
+        assert!(shell.is_error, "{body}");
+        assert!(body.contains("not a valid WSL directory"), "{body}");
+        assert!(body.contains("`..` components"), "{body}");
+
+        let routed = dispatch_call(
+            &agent,
+            "shell_execute",
+            serde_json::json!({"command": "ls", "wsl": {}}),
+        )
+        .await;
+        assert!(!routed.is_error, "{}", routed.text_content());
+
+        for path in ["notes.txt", r"C:\work\notes.txt"] {
+            let refused =
+                dispatch_call(&agent, "file_read", serde_json::json!({"path": path})).await;
+            let body = refused.text_content();
+            assert!(refused.is_error, "{path}: {body}");
+            assert!(body.contains("cannot run here at all"), "{path}: {body}");
+        }
+        assert_eq!(
+            *ran.lock().expect("lock"),
+            vec!["shell_execute".to_string()],
+            "only the managed route ran; nothing native did"
+        );
     }
 }

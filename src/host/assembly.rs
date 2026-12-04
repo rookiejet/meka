@@ -1066,16 +1066,17 @@ pub(crate) async fn resolve_project_switch(
 /// failed write costs.
 ///
 /// The persist-failure policy, applied once for every host; [`Store::update_session`] states it.
-/// The level, the approvals switch, the working directory and the roots have moved in this process
-/// by the time this runs, so failing the user's command over the write would be worse than a stale
-/// row: the failure is warned about, loudly, because another process may still read the old value
-/// (a scheduled gate is re-checked against the row, and the next resume opens from it), and the
-/// caller continues. The profile is different: the row is the billing record, and a session running
-/// on a profile its row does not name bills an account no reader can see. The project is different
-/// for a like reason: the row says which tier the session's memories are filed in, and every
-/// other process reads it there. The title and the pin are different for the opposite reason: they
-/// live on the row and nowhere else, so a write that failed is the whole command failing. A patch
-/// carrying any of the four returns the failure, so the door refuses.
+/// The level and the approvals switch have moved in this process by the time this runs, so
+/// failing the user's command over the write would be worse than a stale row: the failure is
+/// warned about, loudly, because another process may still read the old value, and the caller
+/// continues. The working directory is different: a move publishes its replacement scope only
+/// after the write landed, so a write that failed fails the request with the old scope and its
+/// handles intact. The profile is different: the row is the billing record, and a session running
+/// on a profile its row does not name bills an account no reader can see. The project is
+/// different for a like reason: the row says which tier the session's memories are filed in, and
+/// every other process reads it there. The title and the pin are different for the opposite
+/// reason: they live on the row and nowhere else, so a write that failed is the whole command
+/// failing. A patch carrying any of those returns the failure, so the door refuses.
 ///
 /// Every door handles the result the same way, surfacing whatever comes back; which patches can
 /// fail is this function's to know, not theirs.
@@ -1086,6 +1087,7 @@ pub(crate) async fn record_session_change(
 ) -> crate::error::Result<()> {
     let must_land = patch.profile.is_some()
         || patch.project.is_some()
+        || patch.cwd.is_some()
         || patch.title.is_some()
         || patch.pinned.is_some();
     let described = patch.to_string();
@@ -1327,33 +1329,30 @@ pub(crate) async fn resolve_session_resume(
         announce: config.show_session_id_on_resume.then_some(id),
     })
 }
-/// Record where `/cd` moved the session, so the row keeps saying where the session is.
+/// Record where a committed move put the session, so the row keeps saying where the session is.
 ///
 /// A free function rather than a block inside the host loop because the loop is reachable from a
 /// test only through a pseudo-terminal: the screen refuses a piped stdin outright, so what is
 /// inline there is verified through `tests/tui_pty.rs` alone.
 ///
-/// The directory has already moved in this process, so a failed write is warned about and the
-/// screen continues; [`record_session_change`] states the policy. The consequence is real: this
-/// session's next resume, and any scheduled gate it holds, still read the old directory.
+/// The move publishes its replacement scope only after this landed (`record_session_change`
+/// states the policy), so a failed write is the move refused, not a stale row: the old cwd, its
+/// scope and its handles stay where they were and the user is told.
 pub(crate) async fn record_session_cwd(
     store: &Store,
     session_id: Option<uuid::Uuid>,
     path: &std::path::Path,
-) {
-    // No row yet: the directory the first turn creates the session with is read from the same cell
-    // `/cd` has already written, so there is nothing to correct.
+) -> crate::error::Result<()> {
+    // No row yet: the directory the first turn creates the session with is read from the same
+    // cell the move has already published, so there is nothing to correct.
     let Some(id) = session_id else {
-        return;
+        return Ok(());
     };
-    if let Err(error) = record_session_change(store, id, crate::store::SessionPatch {
+    record_session_change(store, id, crate::store::SessionPatch {
         cwd: Some(path.to_path_buf()),
         ..Default::default()
     })
     .await
-    {
-        tracing::warn!("{error}");
-    }
 }
 /// The directory a run opens in: the one its session recorded, or where Meka was launched.
 ///
@@ -1365,8 +1364,12 @@ pub(crate) async fn record_session_cwd(
 ///
 /// The launch directory is the fallback for two cases, both of which have to keep the run going:
 /// a row that carries no directory (`meka session import` records none where the archive's is not
-/// a directory here, and an archive may omit it) and one naming a directory that has since been
-/// removed.
+/// a directory here, and an archive may omit it) and one naming a native directory that has since
+/// been removed. A recorded WSL directory never falls back: history is not authority, so a
+/// spelling the effective configuration no longer admits — or one whose share is simply gone —
+/// keeps its place in the row with execution refused at use and repair left to the
+/// working-directory setting. Falling back would move the session to a directory it never named,
+/// and a home directory beside it would hand a WSL session native reach it was never granted.
 pub(crate) fn resume_working_directory(
     recorded: Option<std::path::PathBuf>,
     launch_cwd: &std::path::Path,
@@ -1375,6 +1378,24 @@ pub(crate) fn resume_working_directory(
     let Some(recorded) = recorded else {
         return launch_cwd.to_path_buf();
     };
+    // Classified before anything resolves it: an older stored spelling is re-validated here and
+    // recorded in the one form, and a WSL-looking path that classifies as an error is never
+    // treated as a native one.
+    match crate::paths::WslDirectory::from_run_directory(&recorded) {
+        Ok(Some(directory)) => {
+            return crate::workspace::wsl_spelling(&directory);
+        }
+        Err(reason) => {
+            tracing::warn!(
+                "session {} records working directory '{}', which is not a valid WSL spelling \
+                 ({reason}); keeping it as recorded, with execution refused",
+                session_id.map_or_else(|| "?".to_string(), |id| id.to_string()),
+                recorded.display()
+            );
+            return recorded;
+        }
+        Ok(None) => {}
+    }
     if recorded.is_dir() {
         return recorded;
     }
@@ -1389,6 +1410,181 @@ pub(crate) fn resume_working_directory(
          opening in '{launch}' instead"
     );
     launch_cwd.to_path_buf()
+}
+
+/// What a door commits only after this approves: the one acceptor's spelling of the working
+/// directory, the managed WSL rules, and — for a WSL directory — the bounded runner preflight.
+/// Every surface that sets or changes a session's working directory runs this before it writes a
+/// row or a cell: listing the share proves nothing about what the runner admits, and the question
+/// is asked of the runner's own directory admission as the narrow typed request, never as a
+/// shell.
+///
+/// Policy, not existence: a bare POSIX path never means WSL implicitly, and a refusal is worded
+/// as a usage error the door answers with. The two halves live beside each other here because the
+/// acceptor is the workspace's and the policy is the configuration's.
+#[cfg_attr(
+    not(windows),
+    allow(
+        unused_variables,
+        clippy::unused_async,
+        reason = "the managed WSL check is windows-only, and only it uses the configuration \
+                  and awaits"
+    )
+)]
+pub(crate) async fn prepare_working_directory(
+    config: &crate::config::ResolvedConfig,
+    path: &std::path::Path,
+) -> crate::error::Result<std::path::PathBuf> {
+    let spelling = crate::workspace::accept_cwd(path)?;
+    #[cfg(windows)]
+    if let Ok(Some(directory)) = crate::paths::WslDirectory::from_run_directory(&spelling) {
+        config
+            .check_wsl_working_directory(&directory)
+            .map_err(|reason| {
+                crate::error::MekaError::Usage(format!(
+                    "working directory '{}' {reason}",
+                    path.display()
+                ))
+            })?;
+        preflight_wsl_directory(config, path, &directory).await?;
+    }
+    Ok(spelling)
+}
+
+/// The bounded runner preflight of one WSL working directory. The whole call is bounded, the
+/// launch included, so a cold distro cannot hold a request open; a refusal and a silence are one
+/// answer to the caller: the directory is not committed.
+#[cfg(windows)]
+async fn preflight_wsl_directory(
+    config: &crate::config::ResolvedConfig,
+    path: &std::path::Path,
+    directory: &crate::paths::WslDirectory,
+) -> crate::error::Result<()> {
+    use crate::error::MekaError;
+
+    /// The runner's own budget for one directory admission.
+    const ADMISSION_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+    /// The whole preflight: launch, cold boot and the admission itself.
+    const PREFLIGHT_TOTAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+    let spelling = crate::workspace::wsl_spelling(directory);
+    let target = config.managed_wsl(Some(&spelling))?.ok_or_else(|| {
+        MekaError::Usage(format!(
+            "working directory '{}' is not admitted by this server's managed WSL target",
+            path.display()
+        ))
+    })?;
+    let admitted = tokio::time::timeout(
+        PREFLIGHT_TOTAL,
+        crate::sandbox::wsl_host::admit_directory(
+            &target,
+            directory.guest_path(),
+            ADMISSION_BUDGET,
+        ),
+    )
+    .await;
+    match admitted {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(MekaError::Usage(format!(
+            "working directory '{}' cannot be admitted: {error:#}",
+            path.display()
+        ))),
+        Err(_) => Err(MekaError::Usage(format!(
+            "working directory '{}' cannot be admitted: the runner did not answer in time",
+            path.display()
+        ))),
+    }
+}
+
+/// Publish a committed working directory and its derived tool reach together: the in-memory half
+/// of a working-directory move, run after the durable write and before work is admitted again.
+/// The managed target is re-resolved from the committed path, the registry republished around it
+/// with a fresh handle generation (the old one invalidated), and the cwd cell set last, so the
+/// live catalog and dispatch observe one scope and never a half-moved pair.
+///
+/// Non-failing by construction: what cannot resolve warns and publishes no WSL reach at all
+/// rather than leaving the move half-applied. Reached only for a real move — a no-op never comes
+/// here, which is what keeps its handles.
+#[cfg_attr(
+    not(windows),
+    allow(
+        unused_variables,
+        reason = "the republished scope is the managed WSL one, which is windows-only"
+    )
+)]
+pub(crate) fn publish_working_directory(
+    shared: &SharedDeps,
+    cells: &crate::session::SessionCells,
+    registry: &crate::tools::ToolRegistry,
+    path: std::path::PathBuf,
+) {
+    #[cfg(windows)]
+    {
+        let wsl = match shared.config.managed_wsl(Some(&path)) {
+            Ok(wsl) => wsl,
+            Err(error) => {
+                tracing::warn!(
+                    "the committed working directory {path:?} resolves no managed WSL target \
+                     ({error}); its WSL reach is taken out"
+                );
+                None
+            }
+        };
+        cells.set_managed_wsl(wsl.map(Arc::new));
+        registry.republish_managed_scope(
+            &shared.core_materials(),
+            cells.site(),
+            cells.wsl.get(),
+            cells.ssh_targets.clone(),
+        );
+    }
+    cells.cwd.set(path);
+}
+
+/// Commit a working-directory move on a session this process holds, in the one order every door
+/// commits one: bar new starts (a detached one included, since the bar sits at the one door all
+/// starts pass), refuse to overtake work still holding the old scope, take the durable write, and
+/// only then publish the replacement scope and admit work again. The caller has prepared the
+/// replacement ([`prepare_working_directory`]) and knows no turn is in flight. A refusal leaves
+/// the old cwd, its scope and its handles intact.
+pub(crate) async fn commit_working_directory(
+    shared: &SharedDeps,
+    session_id: Option<uuid::Uuid>,
+    cells: &crate::session::SessionCells,
+    registry: &crate::tools::ToolRegistry,
+    path: std::path::PathBuf,
+) -> Result<std::path::PathBuf, String> {
+    cells.scope_switch.bar();
+    #[cfg_attr(
+        not(windows),
+        allow(
+            unused_mut,
+            reason = "only the managed WSL handles add to the count, and they are windows-only"
+        )
+    )]
+    let mut holders = match session_id {
+        Some(id) => cells.background_tasks.in_flight(id).await,
+        None => 0,
+    };
+    #[cfg(windows)]
+    if let Some(handles) = registry.subshell_handles() {
+        holders += handles.outstanding();
+    }
+    if holders > 0 {
+        cells.scope_switch.release();
+        return Err(
+            "work is still running under this session's scope; stop it first, then change the \
+             working directory"
+                .to_string(),
+        );
+    }
+    if let Err(error) = record_session_cwd(&shared.store, session_id, &path).await {
+        cells.scope_switch.release();
+        return Err(format!("cannot record the working directory: {error}"));
+    }
+    publish_working_directory(shared, cells, registry, path.clone());
+    cells.scope_switch.release();
+    Ok(path)
 }
 /// Commit a resume's `--profile` repin, ahead of building the agent, which resolves the row.
 ///
@@ -1495,21 +1691,24 @@ impl SharedDeps {
     }
 }
 impl SharedDeps {
+    /// The process-wide half of [`Self::materials`], for a caller that rebuilds one tool around
+    /// the same core a session's registry was built from: the scope republish of a
+    /// working-directory move.
+    pub(crate) fn core_materials(&self) -> CoreMaterials {
+        CoreMaterials {
+            write_locks: self.write_locks.clone(),
+            running_subagents: self.running_subagents.clone(),
+            ..CoreMaterials::from_config(&self.config, self.builtin_filter.clone(), &self.sandbox)
+        }
+    }
+
     /// What every session this host builds is made of, around the one session's own counters.
     pub(crate) fn materials(
         &self,
         session_stats: Arc<crate::stats::SessionStats>,
     ) -> SessionMaterials {
         SessionMaterials {
-            core: CoreMaterials {
-                write_locks: self.write_locks.clone(),
-                running_subagents: self.running_subagents.clone(),
-                ..CoreMaterials::from_config(
-                    &self.config,
-                    self.builtin_filter.clone(),
-                    &self.sandbox,
-                )
-            },
+            core: self.core_materials(),
             skills: self.skills.clone(),
             skills_agent_managed: self.config.skills_agent_managed,
             memories: self.memories.clone(),
@@ -1677,7 +1876,9 @@ mod tests {
             .await
             .expect("create");
 
-        record_session_cwd(&manager, Some(id), &moved).await;
+        record_session_cwd(&manager, Some(id), &moved)
+            .await
+            .expect("the move's write lands");
 
         let recorded = manager
             .session_info(id)
@@ -1707,7 +1908,9 @@ mod tests {
             .await
             .expect("create");
 
-        record_session_cwd(&manager, None, temp.path()).await;
+        record_session_cwd(&manager, None, temp.path())
+            .await
+            .expect("no row, nothing to correct");
 
         let untouched = manager
             .session_info(bystander)

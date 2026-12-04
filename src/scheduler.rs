@@ -734,6 +734,28 @@ pub(crate) async fn evaluate_gate(
     let probe = run_probe(&gate.probe, timeout, cwd, tools, session_id).await?;
     apply_predicate(&gate.predicate, &probe, gate.last_output.as_deref())
 }
+/// The refusal a gate's probe meets when the session's working directory is a WSL directory, or a
+/// WSL-looking spelling that does not classify as one: the probe is not run and the caller is told
+/// why. A WSL path must not silently become a native directory for a gate — no fallback to the
+/// process directory, no `current_dir`, and no tool call against it — so the refusal is the
+/// probe-error shape (`Err`), which reads as "the probe could not run", never as the condition
+/// passing or failing.
+fn wsl_probe_refusal(cwd: Option<&std::path::Path>) -> Option<String> {
+    let cwd = cwd?;
+    match crate::paths::WslDirectory::from_run_directory(cwd) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(format!(
+            "the gate's session directory '{}' is a WSL directory; gate probes run only against a \
+             native directory and cannot run there",
+            cwd.display()
+        )),
+        Err(reason) => Some(format!(
+            "the gate's session directory '{}' is not a valid WSL directory ({reason}); gate probes \
+             cannot run there",
+            cwd.display()
+        )),
+    }
+}
 /// Obtain the value a gate judges, without judging it.
 pub(crate) async fn run_probe(
     probe: &GateProbe,
@@ -742,6 +764,12 @@ pub(crate) async fn run_probe(
     tools: Option<&dyn GateTools>,
     session_id: Option<uuid::Uuid>,
 ) -> Result<ProbeOutcome, String> {
+    // One choke point for both probes: a gate's session directory that is a WSL directory (or a
+    // malformed WSL spelling) never becomes a native directory for a probe. See
+    // [`wsl_probe_refusal`].
+    if let Some(refusal) = wsl_probe_refusal(cwd) {
+        return Err(refusal);
+    }
     match probe {
         GateProbe::Shell { command } => run_shell_probe(command, timeout, cwd).await,
         GateProbe::Tool { name, arguments } => {
@@ -772,6 +800,14 @@ pub(crate) async fn run_shell_probe(
     /// How long a probe's output is waited for once its command has ended: a process it started
     /// and left behind can hold the pipe open, and the probe is not held for it.
     const GATE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+    // Before the directory check and its fallback: a WSL session directory (or a malformed WSL
+    // spelling) is refused rather than skipped past into the process's own directory, and nothing
+    // is spawned at all. `run_probe` refuses this first for gate evaluation; the spawn site
+    // repeats it for its direct callers.
+    if let Some(refusal) = wsl_probe_refusal(cwd) {
+        return Err(refusal);
+    }
 
     let mut builder = gate_command_builder(command);
     // The creating session's directory, not the host process's. A gate is almost always written by
@@ -1050,5 +1086,160 @@ pub(crate) fn gate_command_builder(command: &str) -> tokio::process::Command {
         let mut builder = tokio::process::Command::new("sh");
         builder.arg("-c").arg(command);
         builder
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// A dispatcher that records whether a gate's tool probe reached it.
+    #[derive(Debug, Default)]
+    struct RecordingTools(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl GateTools for RecordingTools {
+        fn resolve(&self, _name: &str) -> Option<crate::permission::Permission> {
+            Some(crate::permission::Permission::Read)
+        }
+
+        async fn call(
+            &self,
+            _name: &str,
+            _arguments: &serde_json::Value,
+            _timeout: Duration,
+            _cwd: Option<&Path>,
+            _session_id: Option<uuid::Uuid>,
+        ) -> Result<ProbeOutcome, String> {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(ProbeOutcome::new("{}", None, true))
+        }
+    }
+
+    /// A gate's WSL session directory never becomes a native directory for its probes: the shell
+    /// probe is not spawned (so it cannot fall back to the process directory either) and the tool
+    /// probe is not dispatched. The refusal is the probe-error shape, which reads as "the probe
+    /// could not run", never as the condition passing or failing.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn both_gate_probes_are_refused_for_a_wsl_working_directory() {
+        let wsl = Path::new(r"\\wsl.localhost\Ubuntu 24.04\home\dev\project");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let marker = temp.path().join("the-probe-ran.txt");
+        let shell = GateProbe::Shell {
+            command: format!("Set-Content -Path '{}' -Value ran", marker.display()),
+        };
+        let reason = run_probe(&shell, Duration::from_secs(30), Some(wsl), None, None)
+            .await
+            .expect_err("the shell probe is refused");
+        assert!(reason.contains("is a WSL directory"), "{reason}");
+        assert!(!marker.exists(), "the shell probe was never spawned");
+
+        let tools = RecordingTools::default();
+        let call = GateProbe::Tool {
+            name: "probe".to_string(),
+            arguments: serde_json::json!({}),
+        };
+        let reason = run_probe(
+            &call,
+            Duration::from_secs(30),
+            Some(wsl),
+            Some(&tools),
+            None,
+        )
+        .await
+        .expect_err("the tool probe is refused");
+        assert!(reason.contains("is a WSL directory"), "{reason}");
+        assert!(
+            !tools.0.load(std::sync::atomic::Ordering::SeqCst),
+            "the tool probe was never dispatched"
+        );
+
+        // A refusal must not read as a passing or a failing condition: the gate's evaluation
+        // reports the probe as one that could not run.
+        let gate = Gate {
+            probe: shell,
+            predicate: GatePredicate::Changed,
+            last_output: None,
+            permission: crate::permission::Permission::Unrestricted,
+        };
+        let outcome = evaluate_gate(&gate, Duration::from_secs(30), Some(wsl), None, None).await;
+        assert!(outcome.is_err(), "a refused probe neither passes nor fails");
+    }
+
+    /// A WSL-looking spelling that does not classify is never a native directory either: both
+    /// probes are refused there, with the classification's reason.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn both_gate_probes_are_refused_for_a_malformed_wsl_working_directory() {
+        let malformed = Path::new(r"\\wsl.localhost\Ubuntu\home\..\etc");
+        let shell = GateProbe::Shell {
+            command: "echo ok".to_string(),
+        };
+        let reason = run_probe(&shell, Duration::from_secs(30), Some(malformed), None, None)
+            .await
+            .expect_err("the shell probe is refused");
+        assert!(reason.contains("not a valid WSL directory"), "{reason}");
+        assert!(reason.contains("`..` components"), "{reason}");
+
+        let tools = RecordingTools::default();
+        let call = GateProbe::Tool {
+            name: "probe".to_string(),
+            arguments: serde_json::json!({}),
+        };
+        let reason = run_probe(
+            &call,
+            Duration::from_secs(30),
+            Some(malformed),
+            Some(&tools),
+            None,
+        )
+        .await
+        .expect_err("the tool probe is refused");
+        assert!(reason.contains("not a valid WSL directory"), "{reason}");
+        assert!(!tools.0.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A native session directory keeps today's behavior exactly: the shell probe runs there and
+    /// the tool probe is dispatched.
+    #[tokio::test]
+    async fn both_gate_probes_still_run_for_a_native_working_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let outcome = run_shell_probe("echo ok", Duration::from_secs(30), Some(temp.path()))
+            .await
+            .expect("the shell probe runs");
+        assert_eq!(outcome.text, "ok");
+        assert!(outcome.succeeded);
+
+        let tools = RecordingTools::default();
+        let call = GateProbe::Tool {
+            name: "probe".to_string(),
+            arguments: serde_json::json!({}),
+        };
+        let outcome = run_probe(
+            &call,
+            Duration::from_secs(30),
+            Some(temp.path()),
+            Some(&tools),
+            None,
+        )
+        .await
+        .expect("the tool probe runs");
+        assert!(outcome.succeeded);
+        assert!(tools.0.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The missing-directory fallback stands for a native directory: the probe runs in the current
+    /// directory with a warning, exactly as it always has.
+    #[tokio::test]
+    async fn a_missing_native_directory_still_falls_back_to_the_current_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let gone = temp.path().join("was-never-created");
+        let outcome = run_shell_probe("echo ok", Duration::from_secs(30), Some(&gone))
+            .await
+            .expect("the probe falls back and runs");
+        assert_eq!(outcome.text, "ok");
     }
 }

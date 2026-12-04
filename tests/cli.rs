@@ -143,10 +143,10 @@ async fn guest_subshell_command_is_confined_to_its_lease() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(hello, "MEKA-RUNNER 3\n");
+        assert_eq!(hello, "MEKA-RUNNER 5\n");
         let timeout_ms = if status == Some(124) { 900 } else { 5_000 };
         let request = serde_json::json!({
-            "version": 3, "op": format!("{:032x}", timeout_ms),
+            "version": 5, "op": format!("{:032x}", timeout_ms),
             "access": access, "working_directory": workspace,
             "workspace": [], "readable": [reference], "timeout_ms": timeout_ms, "script": script,
         });
@@ -233,7 +233,7 @@ async fn guest_subshell_command_is_confined_to_its_lease() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(hello, "MEKA-RUNNER 3\n");
+    assert_eq!(hello, "MEKA-RUNNER 5\n");
     let stale = serde_json::json!({
         "version": 6, "op": "0123456789abcdef0123456789abcdef",
         "access": "workspace", "working_directory": workspace,
@@ -418,9 +418,9 @@ async fn guest_windows_mount_identity_is_verified_before_the_mount() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(hello, "MEKA-RUNNER 3\n");
+        assert_eq!(hello, "MEKA-RUNNER 5\n");
         let request = serde_json::json!({
-            "version": 3, "op": format!("{timeout_ms:032x}"),
+            "version": 5, "op": format!("{timeout_ms:032x}"),
             "access": "read",
             "working_directory": {"windows": windows, "file_index": carried, "file_index_high": high, "roots": roots},
             "workspace": [], "readable": [], "timeout_ms": timeout_ms,

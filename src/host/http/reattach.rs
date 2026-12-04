@@ -383,7 +383,24 @@ pub(crate) async fn ensure_session_loaded_holding(
     // here, and an archive may omit it. Default to the server's process working directory, and
     // propagate `current_dir()` failure as 500 so the operator can fix it.
     let cwd_path = match summary.cwd.clone() {
-        Some(path) => path,
+        // Re-admitted as on resume: a recorded WSL spelling is put in the one form before the
+        // scope is rebuilt from it (`resume_working_directory` states the rules), so the effective
+        // configuration is asked about the directory the row means rather than whatever older
+        // form it happens to hold.
+        Some(path) => match crate::paths::WslDirectory::from_run_directory(&path) {
+            Ok(Some(directory)) => crate::workspace::wsl_spelling(&directory),
+            Ok(None) => path,
+            Err(reason) => {
+                tracing::warn!(
+                    session_id = %id,
+                    path = %path.display(),
+                    %reason,
+                    "session records a working directory that is not a valid WSL spelling; \
+                     keeping it as recorded, with execution refused"
+                );
+                path
+            }
+        },
         None => super::handlers::sessions::default_working_directory().map_err(|error| {
             ProblemDetail::new(
                 ErrorKind::Internal,

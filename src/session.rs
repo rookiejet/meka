@@ -238,17 +238,52 @@ impl SharedProject {
     }
 }
 
+/// The managed WSL target a session may reach now: one cell the working-directory move stores its
+/// replacement into and the republished registry reads beside it, so target and tools never
+/// disagree. A plain field would make the move need `&mut` on cells every holder shares; the cell
+/// keeps the switch one store, as the profile and the project are. `None` on any but a Windows
+/// host, and on a session whose configuration resolves no managed target.
+#[cfg(windows)]
+#[derive(Clone, Default)]
+pub(crate) struct SharedManagedWsl(Arc<std::sync::RwLock<Option<Arc<crate::subshell::Target>>>>);
+
+#[cfg(windows)]
+impl SharedManagedWsl {
+    /// A cell seeded with `target`: the builders' form, and a sub-agent's snapshot of its
+    /// parent's reach at spawn.
+    pub(crate) fn new(target: Option<Arc<crate::subshell::Target>>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(target)))
+    }
+
+    /// The target now, if the session has one. Read per use rather than held.
+    pub(crate) fn get(&self) -> Option<Arc<crate::subshell::Target>> {
+        crate::sync::read(&self.0).clone()
+    }
+
+    /// Store the target this session reaches from now on.
+    pub(crate) fn set(&self, target: Option<Arc<crate::subshell::Target>>) {
+        *crate::sync::write(&self.0) = target;
+    }
+}
+
 /// The live state of one session: the cells that change as it runs, read by every tool and by the
 /// agent through the same handles, so a change made through any one of them reaches all of them.
 #[derive(Clone)]
 pub(crate) struct SessionCells {
     pub(crate) permission: crate::permission::SharedPermission,
-    /// Guest grants are supplied by this invocation, never restored from a session row.
+    /// The managed WSL target this session may reach now, shared by handle as the cwd is: a
+    /// working-directory move stores its replacement here and republishes the registry beside it,
+    /// so both change together and every reader sees the same one. Guest grants are supplied by
+    /// this invocation and its moves, never restored from a session row.
     #[cfg(windows)]
-    pub(crate) wsl: Option<Arc<crate::subshell::Target>>,
+    pub(crate) wsl: SharedManagedWsl,
     /// Named SSH targets from `[shell.ssh]`.
     pub(crate) ssh_targets: std::collections::BTreeMap<String, Arc<crate::subshell::SshTarget>>,
     pub(crate) cwd: crate::workspace::SharedCwd,
+    /// Set while a working-directory move publishes its replacement scope: new tool starts wait
+    /// for it to clear, so nothing begins against the scope the move is retiring. See
+    /// [`ScopeSwitch`].
+    pub(crate) scope_switch: ScopeSwitch,
     pub(crate) roots: crate::workspace::SharedRoots,
     /// Directories the session may read but not write, beyond its roots: what a parent's
     /// `additional_readable_directories` handed a sub-agent, or each
@@ -292,6 +327,38 @@ pub(crate) struct SessionCells {
     pub(crate) pending_compaction: PendingCompaction,
 }
 
+/// Whether a working-directory move is mid-flight for one session, shared by the cells every tool
+/// start reads through. A move bars new work for the window between its claim and its published
+/// replacement scope, so a call cannot begin against the scope the move is retiring — a detached
+/// start included, since the bar is consulted at the same door every start passes.
+///
+/// The bar is not the claim: the idle/conversation claim decides whether a move may happen at all,
+/// this decides what may start while one is committing. A move that fails releases the bar with
+/// the old cwd and handles intact.
+#[derive(Clone, Default)]
+pub(crate) struct ScopeSwitch(Arc<std::sync::atomic::AtomicBool>);
+
+impl ScopeSwitch {
+    /// Bar new tool starts, as a move begins committing.
+    pub(crate) fn bar(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Admit work again, as a move finishes or unwinds.
+    pub(crate) fn release(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The refusal a new start takes while the bar is up, or `None` when work may start.
+    pub(crate) fn start_refusal(&self) -> Option<String> {
+        self.0.load(std::sync::atomic::Ordering::Acquire).then(|| {
+            "this session's working directory is being changed; retry once the move has \
+                 finished"
+                .to_string()
+        })
+    }
+}
+
 /// The memory scope keys a session with these targets can satisfy, in this order:
 /// [`crate::memory::SCOPE_WINDOWS`] on a Windows host, `wsl:<distro>` when a WSL target is
 /// configured, then one `ssh:<name>` per SSH target.
@@ -329,9 +396,10 @@ impl SessionCells {
         Self {
             permission,
             #[cfg(windows)]
-            wsl: None,
+            wsl: SharedManagedWsl::default(),
             ssh_targets: std::collections::BTreeMap::new(),
             cwd,
+            scope_switch: ScopeSwitch::default(),
             roots,
             read_only_roots: crate::workspace::SharedRoots::default(),
             read_boundary: crate::workspace::ReadBoundary::unconfined(),
@@ -355,8 +423,8 @@ impl SessionCells {
     /// The target alone is the whole fact: every route it admits is reachable at `read` or above,
     /// so nothing beyond its presence holds a target's configuration from the session.
     #[cfg(windows)]
-    pub(crate) fn set_managed_wsl(&mut self, target: Option<Arc<crate::subshell::Target>>) {
-        self.wsl = target;
+    pub(crate) fn set_managed_wsl(&self, target: Option<Arc<crate::subshell::Target>>) {
+        self.wsl.set(target);
     }
 
     /// The scope keys this session can actually be on: `windows` on a Windows host,
@@ -395,12 +463,12 @@ impl SessionCells {
         let wsl = (shell_reaches && crate::permission::Permission::Read.is_within(level))
             .then(|| {
                 self.wsl
-                    .as_deref()
-                    .map(crate::subshell::Target::distribution)
+                    .get()
+                    .map(|target| target.distribution().to_string())
             })
             .flatten();
         #[cfg(not(windows))]
-        let wsl = None;
+        let wsl: Option<String> = None;
         // SSH is the one transport that runs at `unrestricted` alone, and only when the session
         // admits a host network: the client dials the target's own address, which a remote-only
         // setting cannot constrain. The level floor is each target's own
@@ -416,7 +484,7 @@ impl SessionCells {
         } else {
             Vec::new()
         };
-        scope_keys(wsl, ssh.into_iter())
+        scope_keys(wsl.as_deref(), ssh.into_iter())
     }
 
     /// What is in context as far as Meka knows: the last measurement plus what tools have reserved
@@ -2021,7 +2089,7 @@ mod tests {
             &[native.path().to_string_lossy().into_owned()],
         )
         .expect("a target with a Windows grant");
-        let mut windows_only = cells.clone();
+        let windows_only = cells.clone();
         windows_only.set_managed_wsl(Some(Arc::new(windows_target)));
         assert!(
             crate::memory::scope_applies(
@@ -2056,7 +2124,7 @@ mod tests {
             &[],
         )
         .expect("a target with a guest grant");
-        let mut guest_only = cells;
+        let guest_only = cells;
         guest_only.set_managed_wsl(Some(Arc::new(guest_target)));
         assert!(crate::memory::scope_applies(
             &scope,

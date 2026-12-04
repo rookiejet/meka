@@ -305,12 +305,6 @@ pub(crate) fn default_working_directory() -> std::io::Result<std::path::PathBuf>
     Ok(directory)
 }
 
-/// A caller's `cwd` through the one acceptor, refused as a 422 like every other field of the body.
-fn accepted_cwd(path: &std::path::Path) -> Result<std::path::PathBuf, ProblemDetail> {
-    // A cwd refusal carries no provider text, so the relay flag has nothing to decide.
-    crate::workspace::accept_cwd(path).map_err(|error| ProblemDetail::for_error(&error, false))
-}
-
 /// POST /v1/sessions: create a session.
 ///
 /// Requires scope `sessions:w`. The created session's runtime (Agent, ToolRegistry,
@@ -339,7 +333,12 @@ pub(crate) async fn create_session(
         .map_err(|error| ProblemDetail::invalid_body("session creation", error))?;
 
     let cwd_path = match body.working_directory {
-        Some(path) => accepted_cwd(&path)?,
+        // Validated before the row is written: the one acceptor's spelling, the managed WSL
+        // rules, and — for a WSL directory — the bounded runner preflight. A refusal leaves no
+        // row and no runtime behind.
+        Some(path) => crate::host::assembly::prepare_working_directory(&state.shared.config, &path)
+            .await
+            .map_err(|error| ProblemDetail::for_error(&error, false))?,
         // Propagate `current_dir()` failure as 500 rather than falling back to a relative
         // path, which would surprise tools that resolve paths absolutely.
         None => default_working_directory().map_err(|error| {
@@ -579,11 +578,36 @@ pub(crate) async fn fork_session(
         serde_json::from_slice(&raw_body)
             .map_err(|error| ProblemDetail::invalid_body("session fork", error))?
     };
-    let cwd = body
-        .working_directory
-        .as_deref()
-        .map(accepted_cwd)
-        .transpose()?;
+    // Validated before the copy: an override is prepared like any new directory, and an inherited
+    // one is re-validated too — the copy is a new session committing to that directory, and what
+    // a portable history or another row records is not authority. A refusal leaves the source and
+    // every row alone.
+    let cwd = match body.working_directory.as_deref() {
+        Some(path) => Some(
+            crate::host::assembly::prepare_working_directory(&state.shared.config, path)
+                .await
+                .map_err(|error| ProblemDetail::for_error(&error, false))?,
+        ),
+        None => {
+            let recorded = state
+                .shared
+                .store
+                .session_info(id)
+                .await
+                .map_err(|error| {
+                    ProblemDetail::internal_sanitized("failed to read session", error)
+                })?
+                .and_then(|summary| summary.cwd);
+            match recorded {
+                Some(path) => Some(
+                    crate::host::assembly::prepare_working_directory(&state.shared.config, &path)
+                        .await
+                        .map_err(|error| ProblemDetail::for_error(&error, false))?,
+                ),
+                None => None,
+            }
+        }
+    };
 
     // Before the copy, not after it. A fork of a sub-agent is a sibling under the same parent
     // (`Store::fork_session_locked`), so the copy is a sub-agent too and `ensure_session_loaded`
@@ -1504,8 +1528,16 @@ pub(crate) async fn patch_session(
         }
         None => None,
     };
+    // The replacement directory is prepared and validated before anything is claimed or written:
+    // the one acceptor's spelling, the managed WSL rules, and — for a WSL directory — the bounded
+    // runner preflight. A refusal here leaves the row, the cells and the handles exactly as they
+    // were.
     let new_cwd = match body.working_directory.clone() {
-        Some(path) => Some(accepted_cwd(&path)?),
+        Some(path) => Some(
+            crate::host::assembly::prepare_working_directory(&state.shared.config, &path)
+                .await
+                .map_err(|error| ProblemDetail::for_error(&error, false))?,
+        ),
         None => None,
     };
     // Built before the DB write for the same reason the other two are validated first: a profile
@@ -1658,15 +1690,49 @@ pub(crate) async fn patch_session(
     let moves_updated_at = patch.moves_updated_at();
     let mutated = !patch.is_empty();
     if mutated {
+        // A working-directory move is an authority change: bar every new start — a detached one
+        // included, since the bar sits at the one door all starts pass — and refuse to overtake
+        // work still holding the old scope. The claim above already refused a running turn; what
+        // it cannot see is detached work outliving the turn that started it.
+        let moving = cwd_change.is_some();
+        if moving {
+            entry.cells().scope_switch.bar();
+            if scope_holds_work(&entry, id).await {
+                entry.cells().scope_switch.release();
+                return Err(scope_held_conflict(id));
+            }
+        }
         // One write for every column, and one policy for a write that fails: a profile that could
-        // not be recorded fails the request, since the row is the billing record; the other three
-        // are applied to the live cells below regardless and the failure is logged, because the
-        // cells are what this session's next call reads. `record_session_change` decides which.
-        crate::host::record_session_change(&state.shared.store, id, patch)
-            .await
-            .map_err(|error| {
-                ProblemDetail::internal_sanitized("failed to record the session change", error)
-            })?;
+        // not be recorded, or a working directory whose durable write did not land, fails the
+        // request — the profile because the row is the billing record, the directory because a
+        // scope change publishes only after its write landed; the other two are applied to the
+        // live cells below regardless and the failure is logged, because the cells are what this
+        // session's next call reads. `record_session_change` decides which.
+        if let Err(error) = crate::host::record_session_change(&state.shared.store, id, patch).await
+        {
+            if moving {
+                // The gate opens again with the old cwd and the old handles intact: nothing was
+                // published, so nothing was half-moved.
+                entry.cells().scope_switch.release();
+            }
+            return Err(ProblemDetail::internal_sanitized(
+                "failed to record the session change",
+                error,
+            ));
+        }
+        if let Some(path) = cwd_change {
+            // The in-memory commit: the replacement scope and registry publish together with the
+            // committed path and the old handle generation is invalidated, non-failing by
+            // construction, and only then is work admitted again. A no-op never reached here,
+            // which is what keeps its handles.
+            crate::host::assembly::publish_working_directory(
+                &state.shared,
+                entry.cells(),
+                entry.tool_registry(),
+                path,
+            );
+            entry.cells().scope_switch.release();
+        }
         // Apply the in-memory mirror. `try_set` re-validates against the enabled set as
         // belt-and-braces; a failure here would indicate a config reload race (not currently
         // supported) and is treated as a 500.
@@ -1681,9 +1747,6 @@ pub(crate) async fn patch_session(
         }
         if let Some(approvals) = approvals_change {
             entry.cells().permission.set_approvals(approvals);
-        }
-        if let Some(path) = cwd_change {
-            entry.cells().cwd.set(path);
         }
     }
 
@@ -1777,6 +1840,38 @@ pub(crate) struct PatchSessionRequest {
 pub(crate) fn turn_in_flight_conflict(id: Uuid, doing: &'static str) -> ProblemDetail {
     ProblemDetail::for_error(&crate::error::MekaError::TurnInFlight { doing }, false)
         .with("session_id", id.to_string())
+}
+
+/// Whether work still holds the scope a working-directory move is about to retire: detached calls
+/// in flight, or calls running under the session's subshell handles. Idle handles are not holders
+/// — the move retires their generation when it publishes — and a running turn is not one either:
+/// the move's claim already refused it.
+async fn scope_holds_work(entry: &SessionEntry, id: Uuid) -> bool {
+    #[cfg_attr(
+        not(windows),
+        allow(
+            unused_mut,
+            reason = "only the managed WSL handles add to the count, and they are windows-only"
+        )
+    )]
+    let mut holders = entry.cells().background_tasks.in_flight(id).await;
+    #[cfg(windows)]
+    if let Some(handles) = entry.tool_registry().subshell_handles() {
+        holders += handles.outstanding();
+    }
+    holders > 0
+}
+
+/// The 409 of a working-directory move that found work still holding the old scope: the move
+/// refuses to retire a scope under running work and asks the user to stop it first.
+fn scope_held_conflict(id: Uuid) -> ProblemDetail {
+    ProblemDetail::new(
+        ErrorKind::TurnInFlight,
+        StatusCode::CONFLICT,
+        "work is still running under this session's scope; stop it first, then change the \
+         working directory",
+    )
+    .with("session_id", id.to_string())
 }
 
 /// DELETE /v1/sessions/{id}: drop the in-memory entry and (optionally) the DB row.

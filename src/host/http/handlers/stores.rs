@@ -23,7 +23,7 @@ use crate::{
         scope::{self},
         state::ServerState,
     },
-    view::{MemoryDetail, SkillDetail, ToolView},
+    view::{CommandRouteView, MemoryDetail, SkillDetail, ToolView},
 };
 
 /// Turn a store-layer `Err(String)` into a 422. Every one of them is a statement about the caller's
@@ -749,11 +749,31 @@ pub(crate) async fn list_tools(
     // the sessions a client is most likely to ask about. The registry is `Arc`-backed, so this
     // observes the same one the agent dispatches through, live MCP updates included.
     let catalog = entry.tool_registry().tool_catalog();
+    // The routes from the same registry the model's tool schema comes from, so what a call may
+    // route through is what this agent's `shell_execute` was built with.
+    let routes = entry.tool_registry().command_routes();
     Ok(Json(ToolsResponse {
         tools: catalog
             .into_iter()
             .map(|(name, description, permission, deferred)| {
-                ToolView::new(name, description, permission, deferred)
+                let view = ToolView::new(name.clone(), description, permission, deferred);
+                if name == "shell_execute" && !routes.is_empty() {
+                    view.with_routes(
+                        routes
+                            .iter()
+                            .map(|route| {
+                                CommandRouteView::new(
+                                    route.route,
+                                    route.alias.clone(),
+                                    route.required_permission,
+                                    route.required_network,
+                                )
+                            })
+                            .collect(),
+                    )
+                } else {
+                    view
+                }
             })
             .collect(),
     }))

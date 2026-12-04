@@ -132,6 +132,8 @@ pub(crate) struct AppendLaunch {
     /// The slash-command completer the screen uses, so Tab offers the same names.
     pub(crate) completer: super::input::Completer,
     pub(crate) store: crate::store::Store,
+    /// The process's own dependencies: what a `/cd` move prepares and commits against.
+    pub(crate) shared: std::sync::Arc<crate::host::SharedDeps>,
     /// The session on screen, rebuilt under this handle by `/resume`; read fresh at each use.
     pub(crate) agent: super::SharedAgent,
     pub(crate) cancel: crate::host::CancelCell,
@@ -1985,20 +1987,45 @@ impl AppendState {
                 }
             },
             SlashCommand::Cd(argument) => {
-                match super::input::handle_cd(
-                    &self.launch.cwd,
-                    &self.launch.launch_cwd,
-                    argument.as_deref().unwrap_or(""),
-                ) {
+                let agent = self.launch.agent.get();
+                // The whole authority change, in one order: resolve, prepare (the managed WSL
+                // rules and the runner preflight included), then commit — bar, holders, durable
+                // write, publish. A turn in flight holds this scope and is refused first, as the
+                // HTTP `PATCH` refuses it.
+                let outcome = async {
+                    if self.launch.cancel.live().is_some() {
+                        return Err(
+                            "a turn is running; stop it first, then change the working directory"
+                                .to_string(),
+                        );
+                    }
+                    let resolved = super::input::handle_cd(
+                        &self.launch.cwd,
+                        &self.launch.launch_cwd,
+                        argument.as_deref().unwrap_or(""),
+                    )?;
+                    let prepared = crate::host::prepare_working_directory(
+                        &self.launch.shared.config,
+                        &resolved,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    crate::host::commit_working_directory(
+                        &self.launch.shared,
+                        agent.cells().session_id.get(),
+                        agent.cells(),
+                        agent.tool_registry(),
+                        prepared,
+                    )
+                    .await
+                }
+                .await;
+                match outcome {
                     Ok(moved) => {
                         self.note(format!(
                             "Working directory set to: {}",
                             super::input::shorten_path_with_tilde(&moved)
                         ));
-                        self.send_host(HostEvent::CwdChanged {
-                            session: self.launch.agent.get().cells().session_id.clone(),
-                            path: moved,
-                        });
                     }
                     Err(message) => self.reply(message),
                 }

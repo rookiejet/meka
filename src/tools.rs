@@ -1090,6 +1090,23 @@ pub(crate) fn builtin_code_param(name: &str) -> Option<(&'static str, &'static s
     }
 }
 
+/// One command route `shell_execute` offers, kept beside the tool built with it and from the
+/// same values: the selector a call names, the alias it is configured under, and what a call
+/// through it requires. Configuration facts alone — no credentials, no addresses, and nothing
+/// about whether a target answers.
+#[derive(Debug, Clone)]
+pub(crate) struct CommandRoute {
+    /// The selector a call names on `shell_execute`: `wsl`, or `ssh` with its `target` value.
+    pub(crate) route: &'static str,
+    /// The configured alias: the managed WSL distribution, or the SSH target's name from
+    /// `[shell.ssh]`.
+    pub(crate) alias: String,
+    /// The least permission a call through this route takes.
+    pub(crate) required_permission: Permission,
+    /// The network setting a call through this route requires; `None` where any setting serves.
+    pub(crate) required_network: Option<crate::config::Network>,
+}
+
 /// The arguments of a built-in that its reported change already shows: the text a write puts in
 /// a file, the strings an edit swaps, the fields of a memory or a skill its rendering carries. A
 /// screen drawing the change leaves these out of the argument block, where they would say the

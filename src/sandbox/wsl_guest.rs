@@ -116,6 +116,9 @@ async fn serve() -> Result<i32> {
         std::task::Poll::Ready(Err(error)) => return Err(error.into()),
         std::task::Poll::Pending => {}
     }
+    if request.admit {
+        return serve_admission(&request);
+    }
     // The workspace stays held for the whole command: the descriptors are this run's active lease
     // on it, so the reaper and any removal see it as in use instead of as an expired directory.
     let workspace = match &request.scratch {
@@ -1354,6 +1357,32 @@ impl TransferGuard {
     }
 }
 
+/// The typed directory-admission request: the candidate goes through the same admission every
+/// mount of a real request runs ([`open_guest_directory`]), and the answer is `Admitted` or a
+/// refusal. No shell runs and nothing is mounted: listing the directory from Windows proves
+/// nothing about what this runner will admit, so the preflight asks here instead.
+fn serve_admission(request: &Request) -> Result<i32> {
+    let MountRoot::Guest(path) = &request.working_directory else {
+        // `Request::validate` has already refused any other shape.
+        return Ok(RUNNER_ERROR);
+    };
+    match open_guest_directory(path) {
+        Ok(_directory) => {
+            write_frame(&subshell::Frame::Admitted {
+                op: request.op.clone(),
+            })?;
+            write_frame(&subshell::Frame::Done {
+                op: request.op.clone(),
+            })?;
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("meka subshell-runner: directory admission refused: {error:#}");
+            Ok(RUNNER_ERROR)
+        }
+    }
+}
+
 /// Serve one transfer request: no shell, no mounts, only the files the request names. A response
 /// is newline-delimited frames with exactly the bytes each `File` frame announced following it.
 /// An upload is read instead of walked: its manifest line and the announced bytes follow the
@@ -1390,6 +1419,22 @@ async fn serve_transfer(
                 .map(|scratch| prepare_scratch_workspace(scratch, ScratchUse::Recovery))
                 .transpose()?;
             let result = export_transfer(request, sources, workspace.as_ref(), &guard);
+            drop(workspace);
+            result
+        }
+        subshell::Transfer::Copy {
+            source,
+            destination,
+        } => {
+            // A copy beside export is one of the bounded recovery paths: an over-quota workspace
+            // must still open for it, so its descriptors are held for the transfer and the
+            // execution quota gate is not applied here.
+            let workspace = request
+                .scratch
+                .as_ref()
+                .map(|scratch| prepare_scratch_workspace(scratch, ScratchUse::Recovery))
+                .transpose()?;
+            let result = copy_transfer(request, source, destination, workspace.as_ref(), &guard);
             drop(workspace);
             result
         }
@@ -2351,6 +2396,209 @@ fn open_export_source(
         .cloned()
         .context("an export source has no file name")?;
     Ok((file, name, is_dir))
+}
+
+/// Copy one file the request named to one destination the request named and answer with what it
+/// wrote. Both ends resolve beneath roots the runner opened itself: no free-standing absolute
+/// path travels, no link is followed and no mount is crossed on either side. The answer reports
+/// the digest and size of the bytes actually written in the manifest shape an export answers
+/// with, so a host that planned the copy can print its usual summary from what was published.
+fn copy_transfer(
+    request: &Request,
+    source: &subshell::ExportSource,
+    destination: &subshell::ExportSource,
+    workspace: Option<&ScratchWorkspace>,
+    guard: &TransferGuard,
+) -> Result<()> {
+    let entry = copy_entry(request, source, destination, workspace, guard)?;
+    write_frame(&subshell::Frame::Manifest {
+        op: request.op.clone(),
+        roots: vec![subshell::TransferRoot {
+            source: source.clone(),
+            name: entry.path.clone(),
+            directory: false,
+        }],
+        entries: vec![entry],
+    })?;
+    write_frame(&subshell::Frame::Done {
+        op: request.op.clone(),
+    })?;
+    Ok(())
+}
+
+/// The manifest entry one copy reports: the digest and size of the bytes it actually wrote. The
+/// source opens the way an export source opens, and must be a regular file; the destination's
+/// parent resolves beneath the root the request named under the same rules, and the destination's
+/// final name is created exclusive and fsynced before this reports anything.
+fn copy_entry(
+    request: &Request,
+    source: &subshell::ExportSource,
+    destination: &subshell::ExportSource,
+    workspace: Option<&ScratchWorkspace>,
+    guard: &TransferGuard,
+) -> Result<subshell::TransferEntry> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    guard.check()?;
+    let (opened, name, is_dir) = open_export_source(request, source, workspace)?;
+    ensure!(
+        !is_dir,
+        "{name} is not a regular file; a copy moves one file"
+    );
+    let before = opened.metadata()?;
+    ensure!(
+        before.is_file() && before.nlink() == 1,
+        "{name} changed while it was copied"
+    );
+    let len = before.len();
+    ensure!(
+        len <= subshell::MAX_TRANSFER_FILE_BYTES,
+        "{name} is larger than one transferred file may be"
+    );
+    let (last, parents) = destination
+        .relative
+        .split_last()
+        .context("a copy destination has no file name")?;
+    // The destination's parent resolves the way the source opened: an empty relative names the
+    // root itself, and anything beneath it passes the same no-link, no-mount walk.
+    let (parent, _parent_name, parent_is_dir) = open_export_source(
+        request,
+        &subshell::ExportSource {
+            root: destination.root.clone(),
+            relative: parents.to_vec(),
+        },
+        workspace,
+    )?;
+    ensure!(parent_is_dir, "a copy's destination is not a directory");
+    let created = CString::new(last.as_bytes()).context("invalid copy destination name")?;
+    let digest = copy_published_file(&opened, &parent, &created, len, &before, guard)?;
+    Ok(subshell::TransferEntry {
+        root: 0,
+        path: name,
+        len,
+        modified_secs: before.mtime(),
+        modified_nanos: before.mtime_nsec() as u32,
+        digest: subshell::digest_hex(&digest),
+        directory: false,
+    })
+}
+
+/// Copy one opened source file into one opened destination directory under `name`, hashing and
+/// fsyncing what it writes. The name is created exclusive, so the copy can never write through an
+/// entry already at the destination, and a destination that is already taken refuses the copy the
+/// way the host-side planner refuses it. Any failure removes the partial again: the name holds
+/// exactly the source's bytes or nothing at all.
+fn copy_published_file(
+    source: &File,
+    destination: &File,
+    name: &CString,
+    expected_len: u64,
+    before: &std::fs::Metadata,
+    guard: &TransferGuard,
+) -> Result<[u8; 32]> {
+    let mut writer = match open_child(
+        destination,
+        name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    ) {
+        Ok(writer) => writer,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::AlreadyExists) =>
+        {
+            bail!(
+                "{} already exists at the destination; export to a new name",
+                name.to_string_lossy()
+            );
+        }
+        Err(error) => return Err(error),
+    };
+    let result = write_published_bytes(&mut writer, source, expected_len, before, guard);
+    drop(writer);
+    if result.is_err() {
+        // SAFETY: the directory descriptor and the NUL-terminated name are valid for the call.
+        if unsafe { libc::unlinkat(destination.as_raw_fd(), name.as_ptr(), 0) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::NotFound {
+                eprintln!(
+                    "meka subshell-runner: cannot remove the partial copy of {}: {error}",
+                    name.to_string_lossy()
+                );
+            }
+        }
+    }
+    result
+}
+
+/// The writing half of [`copy_published_file`]: exactly the source's length is read and written,
+/// hashed as it lands, and the file is fsynced before the digest is reported. A source that ends
+/// early, grew, or changed while it was copied is refused, never a shorter or altered
+/// publication.
+fn write_published_bytes(
+    writer: &mut File,
+    source: &File,
+    expected_len: u64,
+    before: &std::fs::Metadata,
+    guard: &TransferGuard,
+) -> Result<[u8; 32]> {
+    use std::{io::Read as _, os::unix::fs::MetadataExt as _};
+
+    use sha2::Digest as _;
+
+    let mut reader = source.try_clone().context("cannot read the copy source")?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 64 * crate::text::KIB];
+    let mut copied = 0u64;
+    while copied < expected_len {
+        guard.check()?;
+        let room = usize::try_from(expected_len - copied).unwrap_or(buffer.len());
+        let take = room.min(buffer.len());
+        let read = reader
+            .read(buffer.get_mut(..take).unwrap_or_default())
+            .context("cannot read the copy source")?;
+        if read == 0 {
+            break;
+        }
+        let chunk = buffer.get(..read).unwrap_or_default();
+        hasher.update(chunk);
+        writer
+            .write_all(chunk)
+            .context("cannot write the copy's destination")?;
+        copied = copied.saturating_add(read as u64);
+    }
+    ensure!(
+        copied == expected_len,
+        "the copy source ended early while it was copied"
+    );
+    // The source's length is the whole copy. One byte more arriving now means the file grew while
+    // it was copied, and growth is a change, not more data to publish.
+    let mut extra = [0u8];
+    let grew = reader
+        .read(&mut extra)
+        .context("cannot read the copy source")?;
+    ensure!(grew == 0, "the copy source grew while it was copied");
+    writer
+        .flush()
+        .context("cannot write the copy's destination")?;
+    writer
+        .sync_all()
+        .context("cannot sync the copy's destination")?;
+    let after = source
+        .metadata()
+        .context("cannot re-inspect the copy source")?;
+    ensure!(
+        after.is_file()
+            && after.nlink() == 1
+            && after.len() == before.len()
+            && after.mtime() == before.mtime()
+            && after.mtime_nsec() == before.mtime_nsec()
+            && after.dev() == before.dev()
+            && after.ino() == before.ino(),
+        "the copy source changed while it was copied"
+    );
+    Ok(hasher.finalize().into())
 }
 
 /// Walk one source directory, hashing every file and recording every directory the host must
@@ -3479,16 +3727,6 @@ mod tests {
             (request_frame(), "missing or oversized"),
             (too_large, "missing or oversized"),
             (
-                format!(
-                    "{}\n",
-                    request_frame().replace(
-                        &format!("\"version\":{}", subshell::VERSION),
-                        "\"version\":4"
-                    )
-                ),
-                "version 4",
-            ),
-            (
                 format!("{}\n", request_frame().replace(":50,", ":0,")),
                 "invalid subshell timeout",
             ),
@@ -3523,6 +3761,24 @@ mod tests {
                 "expected {detail:?}: {error:#}"
             );
         }
+        // A request of another version than this wire speaks is refused before it is read, and the
+        // refusal names the version it found.
+        let stale = format!(
+            "{}\n",
+            request_frame().replace(
+                &format!("\"version\":{}", subshell::VERSION),
+                &format!("\"version\":{}", subshell::VERSION + 1)
+            )
+        );
+        let outcome = read_request(&mut stale.as_bytes()).await;
+        let error = outcome
+            .err()
+            .unwrap_or_else(|| panic!("a request of another version is refused"));
+        let expected = format!("version {}", subshell::VERSION + 1);
+        assert!(
+            format!("{error:#}").contains(&expected),
+            "expected {expected:?}: {error:#}"
+        );
     }
 
     const MOUNT_TABLE: &str = "\
@@ -4168,6 +4424,254 @@ sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n\
                 .next()
                 .is_none(),
             "a refused upload writes nothing"
+        );
+        std::fs::remove_dir_all(base.path()).expect("cleanup");
+    }
+
+    /// One copy request over one opened root, as the tests judge it.
+    fn copy_request(root: &std::path::Path) -> Request {
+        Request {
+            version: subshell::VERSION,
+            op: subshell::new_op(),
+            access: Permission::Workspace,
+            working_directory: MountRoot::Guest(root.to_path_buf()),
+            workspace: Vec::new(),
+            readable: Vec::new(),
+            timeout_ms: 5_000,
+            script: String::new(),
+            scratch: None,
+            transfer: None,
+            admit: false,
+        }
+    }
+
+    /// One typed path beneath the request's mounted root at `index`.
+    fn typed(root: usize, relative: &[&str]) -> subshell::ExportSource {
+        subshell::ExportSource {
+            root: subshell::ExportRoot::Mounted(root),
+            relative: relative.iter().map(|part| (*part).to_owned()).collect(),
+        }
+    }
+
+    /// A copy writes exactly the source's bytes under its destination name, and reports the digest
+    /// and size of the bytes it actually wrote.
+    #[test]
+    fn a_copy_writes_the_bytes_it_reports() {
+        use sha2::Digest as _;
+
+        let base = tempfile::tempdir_in("/var/tmp").expect("a test directory on the guest root");
+        std::fs::create_dir(base.path().join("src")).expect("source directory");
+        std::fs::create_dir(base.path().join("out")).expect("destination directory");
+        std::fs::write(base.path().join("src/a.txt"), b"alpha").expect("source file");
+        let guard = TransferGuard::without_lease(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        );
+        let entry = copy_entry(
+            &copy_request(base.path()),
+            &typed(0, &["src", "a.txt"]),
+            &typed(0, &["out", "a.txt"]),
+            None,
+            &guard,
+        )
+        .expect("the copy");
+        assert_eq!(entry.path, "a.txt");
+        assert_eq!(entry.len, 5);
+        assert!(!entry.directory);
+        assert_eq!(
+            entry.digest,
+            subshell::digest_hex(&sha2::Sha256::digest(b"alpha").into()),
+            "the report holds the digest of the bytes actually written"
+        );
+        assert_eq!(
+            std::fs::read(base.path().join("out/a.txt")).expect("the copy"),
+            b"alpha"
+        );
+        std::fs::remove_dir_all(base.path()).expect("cleanup");
+    }
+
+    /// A copy refuses a destination name that is already taken and writes nothing: the entry that
+    /// was there keeps its bytes, and the refusal names the way out the host-side planner names.
+    #[test]
+    fn a_copy_refuses_a_destination_name_already_taken() {
+        let base = tempfile::tempdir_in("/var/tmp").expect("a test directory on the guest root");
+        std::fs::create_dir(base.path().join("src")).expect("source directory");
+        std::fs::create_dir(base.path().join("out")).expect("destination directory");
+        std::fs::write(base.path().join("src/a.txt"), b"alpha").expect("source file");
+        std::fs::write(base.path().join("out/a.txt"), b"original").expect("the taken name");
+        let guard = TransferGuard::without_lease(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        );
+        let error = copy_entry(
+            &copy_request(base.path()),
+            &typed(0, &["src", "a.txt"]),
+            &typed(0, &["out", "a.txt"]),
+            None,
+            &guard,
+        )
+        .expect_err("a taken name is refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("already exists"), "{message}");
+        assert!(message.contains("new name"), "{message}");
+        assert_eq!(
+            std::fs::read(base.path().join("out/a.txt")).expect("the taken name"),
+            b"original",
+            "the entry that was already there keeps its bytes"
+        );
+        assert_eq!(
+            std::fs::read_dir(base.path().join("out"))
+                .expect("the destination")
+                .count(),
+            1,
+            "the refusal writes nothing beside the name it found"
+        );
+        std::fs::remove_dir_all(base.path()).expect("cleanup");
+    }
+
+    /// A copy refuses a symlink at any component of either path: no link is followed on the way to
+    /// the name it creates, and nothing is read through one on the way to the bytes it copies.
+    #[test]
+    fn a_copy_refuses_a_symlink_component() {
+        let base = tempfile::tempdir_in("/var/tmp").expect("a test directory on the guest root");
+        std::fs::create_dir(base.path().join("src")).expect("source directory");
+        std::fs::create_dir(base.path().join("out")).expect("destination directory");
+        std::fs::create_dir(base.path().join("elsewhere")).expect("the link's target");
+        std::fs::write(base.path().join("src/a.txt"), b"alpha").expect("source file");
+        std::os::unix::fs::symlink(base.path().join("elsewhere"), base.path().join("out/link"))
+            .expect("symlink");
+        std::os::unix::fs::symlink(base.path().join("src"), base.path().join("srclink"))
+            .expect("symlink");
+        let guard = TransferGuard::without_lease(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        );
+        let error = copy_entry(
+            &copy_request(base.path()),
+            &typed(0, &["src", "a.txt"]),
+            &typed(0, &["out", "link", "a.txt"]),
+            None,
+            &guard,
+        )
+        .expect_err("a symlink on the way to the destination is refused");
+        assert!(
+            format!("{error:#}").contains("not a regular file"),
+            "{error:#}"
+        );
+        assert!(
+            std::fs::read_dir(base.path().join("elsewhere"))
+                .expect("the link's target")
+                .next()
+                .is_none(),
+            "nothing is written through the link"
+        );
+        let error = copy_entry(
+            &copy_request(base.path()),
+            &typed(0, &["srclink", "a.txt"]),
+            &typed(0, &["out", "a.txt"]),
+            None,
+            &guard,
+        )
+        .expect_err("a symlink on the way to the source is refused");
+        assert!(
+            format!("{error:#}").contains("not a regular file"),
+            "{error:#}"
+        );
+        assert!(
+            !base.path().join("out/a.txt").exists(),
+            "nothing is written from a source behind a link"
+        );
+        std::fs::remove_dir_all(base.path()).expect("cleanup");
+    }
+
+    /// A copy whose source is missing leaves no destination behind: the name it would have taken
+    /// stays absent.
+    #[test]
+    fn a_missing_copy_source_leaves_no_destination() {
+        let base = tempfile::tempdir_in("/var/tmp").expect("a test directory on the guest root");
+        std::fs::create_dir(base.path().join("src")).expect("source directory");
+        std::fs::create_dir(base.path().join("out")).expect("destination directory");
+        let guard = TransferGuard::without_lease(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        );
+        copy_entry(
+            &copy_request(base.path()),
+            &typed(0, &["src", "gone.txt"]),
+            &typed(0, &["out", "gone.txt"]),
+            None,
+            &guard,
+        )
+        .expect_err("a missing source is refused");
+        assert!(
+            std::fs::read_dir(base.path().join("out"))
+                .expect("the destination")
+                .next()
+                .is_none(),
+            "a missing source leaves no destination"
+        );
+        std::fs::remove_dir_all(base.path()).expect("cleanup");
+    }
+
+    /// A copy that cannot finish removes the partial destination again: a source that ends before
+    /// the length it held, one that grew, and one that changed under the copy each fail it, and
+    /// the name is left exactly as the copy found it.
+    #[test]
+    fn a_failed_copy_removes_the_partial_destination() {
+        use std::io::Seek as _;
+
+        let base = tempfile::tempdir_in("/var/tmp").expect("a test directory on the guest root");
+        std::fs::create_dir(base.path().join("out")).expect("destination directory");
+        let source_path = base.path().join("source.bin");
+        std::fs::write(&source_path, b"alpha").expect("source file");
+        let mut source = std::fs::File::open(&source_path).expect("the source file");
+        let destination = std::fs::File::open(base.path().join("out")).expect("the destination");
+        let name = CString::new("copy.bin").expect("a destination name");
+        let before = source.metadata().expect("the source's metadata");
+        let guard = TransferGuard::without_lease(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        );
+        source
+            .seek(std::io::SeekFrom::Start(0))
+            .expect("the source rewinds");
+        let short = copy_published_file(
+            &source,
+            &destination,
+            &name,
+            before.len() + 1,
+            &before,
+            &guard,
+        )
+        .expect_err("a short source fails the copy");
+        assert!(format!("{short:#}").contains("ended early"), "{short:#}");
+        assert!(
+            !base.path().join("out/copy.bin").exists(),
+            "the partial destination is removed"
+        );
+        source
+            .seek(std::io::SeekFrom::Start(0))
+            .expect("the source rewinds");
+        let grew = copy_published_file(
+            &source,
+            &destination,
+            &name,
+            before.len() - 1,
+            &before,
+            &guard,
+        )
+        .expect_err("a grown source fails the copy");
+        assert!(format!("{grew:#}").contains("grew"), "{grew:#}");
+        assert!(
+            !base.path().join("out/copy.bin").exists(),
+            "the partial destination is removed"
+        );
+        std::fs::write(&source_path, b"beta!").expect("a rewritten source");
+        source
+            .seek(std::io::SeekFrom::Start(0))
+            .expect("the source rewinds");
+        let changed =
+            copy_published_file(&source, &destination, &name, before.len(), &before, &guard)
+                .expect_err("a changed source fails the copy");
+        assert!(format!("{changed:#}").contains("changed"), "{changed:#}");
+        assert!(
+            !base.path().join("out/copy.bin").exists(),
+            "the partial destination is removed"
         );
         std::fs::remove_dir_all(base.path()).expect("cleanup");
     }

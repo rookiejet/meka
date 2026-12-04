@@ -147,6 +147,8 @@ pub(crate) struct ScreenLaunch {
     pub(crate) configured_profiles: Vec<crate::config::ProfileSummary>,
     pub(crate) schedule: crate::config::ResolvedScheduleConfig,
     pub(crate) store: crate::store::Store,
+    /// The process's own dependencies: what a `/cd` move prepares and commits against.
+    pub(crate) shared: std::sync::Arc<crate::host::SharedDeps>,
     /// The session on screen, whose cells the status row, the pickers and the commands the screen
     /// answers read and move.
     pub(crate) agent: super::SharedAgent,
@@ -2353,20 +2355,44 @@ impl Screen {
             },
             SlashCommand::Cd(argument) => {
                 let agent = self.launch.agent.get();
-                match handle_cd(
-                    &agent.cells().cwd,
-                    &self.launch.launch_cwd,
-                    argument.as_deref().unwrap_or(""),
-                ) {
+                // The whole authority change, in one order: resolve, prepare (the managed WSL
+                // rules and the runner preflight included), then commit — bar, holders, durable
+                // write, publish. A turn in flight holds this scope and is refused first, as the
+                // HTTP `PATCH` refuses it.
+                let outcome = async {
+                    if self.launch.cancel.live().is_some() {
+                        return Err(
+                            "a turn is running; stop it first, then change the working directory"
+                                .to_string(),
+                        );
+                    }
+                    let resolved = handle_cd(
+                        &agent.cells().cwd,
+                        &self.launch.launch_cwd,
+                        argument.as_deref().unwrap_or(""),
+                    )?;
+                    let prepared = crate::host::prepare_working_directory(
+                        &self.launch.shared.config,
+                        &resolved,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    crate::host::commit_working_directory(
+                        &self.launch.shared,
+                        agent.cells().session_id.get(),
+                        agent.cells(),
+                        agent.tool_registry(),
+                        prepared,
+                    )
+                    .await
+                }
+                .await;
+                match outcome {
                     Ok(moved) => {
                         self.push(Item::note(format!(
                             "Working directory set to: {}",
                             shorten_path_with_tilde(&moved)
                         )));
-                        self.send_host(HostEvent::CwdChanged {
-                            session: agent.cells().session_id.clone(),
-                            path: moved,
-                        });
                     }
                     Err(message) => self.reply(message),
                 }

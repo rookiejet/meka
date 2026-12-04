@@ -1499,7 +1499,6 @@ impl Tool for SubshellOpenTool {
             workspace,
             readable,
             read_only,
-            lease.level,
         );
         let handle = self
             .handles
@@ -1697,6 +1696,7 @@ impl SubshellOpenTool {
                 &frame,
                 &lease,
                 &context,
+                true,
                 &mut manifest,
             )
             .await
@@ -1764,7 +1764,6 @@ impl SubshellOpenTool {
             Vec::new(),
             readable.to_vec(),
             false,
-            lease.level,
         )
         .with_scratch(crate::subshell::ScratchState {
             path: guest_path,
@@ -1840,6 +1839,7 @@ impl SubshellOpenTool {
                 &request.op,
                 timeout,
                 None,
+                true,
                 &mut visitor,
             )
             .await
@@ -3046,7 +3046,7 @@ impl crate::tools::Detachable for SubshellExecuteTool {
         let lease = self.permission.lease();
         admit_subshell(SUBSHELL_EXECUTE, lease.level, self.required)?;
         let handle = addressed_handle(&self.handles, context.session_id, &input, SUBSHELL_EXECUTE)?;
-        let effective = handle.effective_level(lease.level);
+        let effective = lease.level;
         if handle.scratch().is_some() && !Permission::Workspace.is_within(effective) {
             return Err(subshell_error(
                 SUBSHELL_EXECUTE,
@@ -3119,7 +3119,7 @@ impl crate::tools::Detachable for SubshellExecuteTool {
                 run_wsl_command_tree(
                     child,
                     &request.op,
-                    handle.effective_level(lease.level),
+                    lease.level,
                     timeout.saturating_sub(started.elapsed()),
                     &context,
                     &lease,
@@ -3216,10 +3216,14 @@ impl Tool for SubshellExportTool {
             .begin()
             .map_err(|error| subshell_error(SUBSHELL_EXPORT, error))?;
         let closed = handle.cancelled();
-        if !Permission::Workspace.is_within(handle.effective_level(lease.level)) {
+        if !Permission::Workspace.is_within(lease.level) {
+            let level = lease.level;
             return Err(subshell_error(
                 SUBSHELL_EXPORT,
-                "a read-only subshell handle cannot export to disk; reopen it at `workspace`",
+                format!(
+                    "an export publishes files to disk and needs `workspace`; this call runs at \
+                     {level}"
+                ),
             ));
         }
         let paths = string_or_list(&input, "paths", SUBSHELL_EXPORT)?.unwrap_or_default();
@@ -3232,10 +3236,161 @@ impl Tool for SubshellExportTool {
             &paths,
             &destination,
         )?;
-        // Guest sources are read by the runner, not by a host walk: the request carries the exact
-        // paths the handle admitted, and the response's manifest is planned and refused before the
-        // first byte arrives.
-        if !copies.guest_sources.is_empty() {
+        // Every target is re-admitted against the level in force *now*, not the one the call was
+        // admitted at, and its destination chain is created one verified component at a time. A
+        // downgrade or a revocation stops the export between files.
+        let admit = |target: &std::path::Path| -> Result<()> {
+            let live = self.permission.get();
+            let resolved = crate::workspace::resolve_existing_prefix(target);
+            self.scope
+                .admit_shown_at(live, &self.site.cwd, target, &resolved)
+                .map_err(|refusal| {
+                    subshell_error(
+                        SUBSHELL_EXPORT,
+                        format!("the export stopped at {}: {refusal}", target.display()),
+                    )
+                })
+        };
+        let mut copied = Vec::new();
+        let mut copied_bytes = 0u64;
+        if let Some(destination) = copies.runner_destination.clone() {
+            // Every source maps to a guest path under the request mounts and the destination
+            // resolves beneath the handle's own working-directory grant: the runner copies the
+            // files itself, one request per file, and the host publishes nothing on this machine.
+            // The request a host-side export would stream plans the manifest first, so every name
+            // is claimed, refused, and admitted before the first copy runs.
+            let sources = copies.guest_sources.clone();
+            let transfer = crate::subshell::Transfer::Export {
+                sources: sources.clone(),
+            };
+            let timeout_ms =
+                u64::try_from(crate::subshell::TRANSFER_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+            let (request, _identities) = handle
+                .transfer_request(timeout_ms, transfer, lease.level)
+                .map_err(|error| subshell_error(SUBSHELL_EXPORT, format!("{error:#}")))?;
+            let frame = request
+                .encode()
+                .map_err(|error| subshell_error(SUBSHELL_EXPORT, format!("{error:#}")))?;
+            let planned = {
+                let mut planner = RunnerCopyPlanner {
+                    site: &self.site,
+                    scope: &self.scope,
+                    permission: &self.permission,
+                    handle: &handle,
+                    plan: &mut copies,
+                    sources: &sources,
+                    scratch: handle.scratch(),
+                    destination,
+                    copies: Vec::new(),
+                };
+                let run = drive_transfer(
+                    &self.target,
+                    &request.op,
+                    &frame,
+                    &lease,
+                    &context,
+                    true,
+                    &mut planner,
+                )
+                .await
+                .map_err(|detail| subshell_error(SUBSHELL_EXPORT, detail))?;
+                match run {
+                    TransferRun::Done => {}
+                    TransferRun::Lowered => {
+                        return Err(subshell_error(
+                            SUBSHELL_EXPORT,
+                            "permission was lowered during the export; the export ended",
+                        ));
+                    }
+                    TransferRun::Cancelled | TransferRun::Stopped => {
+                        return Err(MekaError::Interrupted);
+                    }
+                }
+                std::mem::take(&mut planner.copies)
+            };
+            for copy in &planned {
+                if let Err(stop) = commit_gate(&closed, &context.cancellation, &lease) {
+                    return match stop {
+                        CommitStop::Canceled => Err(MekaError::Interrupted),
+                        other => Err(subshell_error(SUBSHELL_EXPORT, other.report(copied.len()))),
+                    };
+                }
+                admit(&copy.target)?;
+                if let Some(parent) = copy.target.parent() {
+                    create_verified_directories(&copies.root, parent)
+                        .map_err(|refusal| subshell_error(SUBSHELL_EXPORT, refusal))?;
+                }
+                let transfer = crate::subshell::Transfer::Copy {
+                    source: copy.source.clone(),
+                    destination: copy.destination.clone(),
+                };
+                let (request, _identities) = handle
+                    .transfer_request(timeout_ms, transfer, lease.level)
+                    .map_err(|error| subshell_error(SUBSHELL_EXPORT, format!("{error:#}")))?;
+                let frame = request
+                    .encode()
+                    .map_err(|error| subshell_error(SUBSHELL_EXPORT, format!("{error:#}")))?;
+                let mut report = crate::subshell::ManifestOnly::default();
+                let run = drive_transfer(
+                    &self.target,
+                    &request.op,
+                    &frame,
+                    &lease,
+                    &context,
+                    false,
+                    &mut report,
+                )
+                .await
+                .map_err(|refusal| {
+                    subshell_error(
+                        SUBSHELL_EXPORT,
+                        format!(
+                            "{refusal}; {} file(s) were published before it and remain",
+                            copied.len()
+                        ),
+                    )
+                })?;
+                match run {
+                    TransferRun::Done => {}
+                    TransferRun::Lowered => {
+                        return Err(subshell_error(
+                            SUBSHELL_EXPORT,
+                            "permission was lowered during the export; the export ended",
+                        ));
+                    }
+                    TransferRun::Cancelled | TransferRun::Stopped => {
+                        return Err(MekaError::Interrupted);
+                    }
+                }
+                // The answer is the file's own account of what it wrote: the runner published the
+                // bytes under its own identity, admission, and change checks, and the summary
+                // counts the digest and size the answer reports. A source that changed since the
+                // planning manifest refused the plan; one that changes again is refused here.
+                let [entry] = report.entries.as_slice() else {
+                    return Err(subshell_error(
+                        SUBSHELL_EXPORT,
+                        format!(
+                            "the runner reported {} file(s) for one copy; the export is incomplete",
+                            report.entries.len()
+                        ),
+                    ));
+                };
+                if entry.len != copy.len || entry.digest != copy.digest {
+                    return Err(subshell_error(
+                        SUBSHELL_EXPORT,
+                        format!(
+                            "{} changed between the export's manifest and its bytes",
+                            copy.target.display()
+                        ),
+                    ));
+                }
+                copied_bytes = copied_bytes.saturating_add(entry.len);
+                copied.push(copy.target.display().to_string());
+            }
+        } else if !copies.guest_sources.is_empty() {
+            // Guest sources are read by the runner, not by a host walk: the request carries the
+            // exact paths the handle admitted, and the response's manifest is planned and refused
+            // before the first byte arrives.
             let sources = copies.guest_sources.clone();
             let transfer = crate::subshell::Transfer::Export {
                 sources: sources.clone(),
@@ -3267,6 +3422,7 @@ impl Tool for SubshellExportTool {
                     &frame,
                     &lease,
                     &context,
+                    true,
                     &mut visitor,
                 )
                 .await
@@ -3294,30 +3450,13 @@ impl Tool for SubshellExportTool {
                     ),
                 ));
             }
-        }
-        // Every target is re-admitted against the level in force *now*, not the one the call was
-        // admitted at, and its destination chain is created one verified component at a time. A
-        // downgrade or a revocation stops the export between files.
-        let mut copied = Vec::new();
-        let mut copied_bytes = 0u64;
-        for (source, target) in &copies.files {
-            if let PlannedSource::Guest { len, .. } = source {
-                copied_bytes = copied_bytes.saturating_add(*len);
-                copied.push(target.display().to_string());
+            for (source, target) in &copies.files {
+                if let PlannedSource::Guest { len, .. } = source {
+                    copied_bytes = copied_bytes.saturating_add(*len);
+                    copied.push(target.display().to_string());
+                }
             }
         }
-        let admit = |target: &std::path::Path| -> Result<()> {
-            let live = self.permission.get();
-            let resolved = crate::workspace::resolve_existing_prefix(target);
-            self.scope
-                .admit_shown_at(live, &self.site.cwd, target, &resolved)
-                .map_err(|refusal| {
-                    subshell_error(
-                        SUBSHELL_EXPORT,
-                        format!("the export stopped at {}: {refusal}", target.display()),
-                    )
-                })
-        };
         for (source, target) in &copies.files {
             let PlannedSource::Native(source) = source else {
                 continue;
@@ -3495,6 +3634,7 @@ impl Tool for SubshellCloseTool {
                     &frame,
                     &lease,
                     &context,
+                    true,
                     &mut visitor,
                 )
                 .await
@@ -3535,6 +3675,10 @@ struct ExportPlan {
     seen: std::collections::HashSet<String>,
     /// The typed guest sources the runner reads, in the order its manifest's root indices name.
     guest_sources: Vec<crate::subshell::ExportSource>,
+    /// Where a runner-side copy publishes, when the export routes its files through the runner:
+    /// the typed destination beneath the handle's own working-directory grant. A destination
+    /// anywhere else keeps the export on the host path.
+    runner_destination: Option<crate::subshell::ExportSource>,
 }
 
 /// Where one planned file's bytes will come from: the host reads a native source itself, while a
@@ -3544,6 +3688,74 @@ struct ExportPlan {
 enum PlannedSource {
     Native(std::path::PathBuf),
     Guest { root: usize, path: String, len: u64 },
+}
+
+#[cfg(windows)]
+/// The remedy an identity refusal adds beside the volume's own answer, so one refusal carries
+/// both rules an export meets: where a publication may land at the level the call runs at. Inside
+/// the workspace the bound has nothing better to offer, so the way out is the level; outside it,
+/// the way out is the path.
+fn export_identity_remedy(level: Permission, inside_workspace: bool) -> &'static str {
+    if Permission::Unrestricted.is_within(level) {
+        "name a local fixed NTFS or ReFS path instead"
+    } else if inside_workspace {
+        "this workspace cannot take a publication either, so the export needs `unrestricted` and \
+         a local fixed NTFS or ReFS path"
+    } else {
+        "export to a local fixed NTFS or ReFS path instead: one inside the workspace, or any at \
+         `unrestricted`"
+    }
+}
+
+/// Where one export destination resolves beneath the handle's own working-directory grant, as the
+/// typed destination a runner-side copy writes under. The spelling must name this handle's
+/// distribution in one of the WSL share forms; a destination anywhere else keeps the export on the
+/// host path. The scratch workspace counts as the grant when the handle has one: it is the working
+/// directory its request mounted.
+#[cfg(windows)]
+fn runner_copy_destination(
+    handle: &crate::subshell::Handle,
+    destination: &str,
+) -> Option<crate::subshell::ExportSource> {
+    let directory =
+        crate::paths::WslDirectory::from_run_directory(std::path::Path::new(destination))
+            .ok()??;
+    if !directory
+        .distribution()
+        .eq_ignore_ascii_case(handle.target().distribution())
+    {
+        return None;
+    }
+    let source = handle.export_source(directory.guest_path())?;
+    match source.root {
+        crate::subshell::ExportRoot::Scratch if handle.scratch().is_some() => Some(source),
+        crate::subshell::ExportRoot::Mounted(0) if handle.scratch().is_none() => Some(source),
+        _ => None,
+    }
+}
+
+/// The destination one runner-side copy publishes under, or `None` when the export keeps its
+/// current host path: every source must map to a guest path under the request mounts, and the
+/// destination must resolve beneath the handle's own working-directory grant. That is the whole
+/// routing rule; anything outside it is a host publication, with the host's identity checks and
+/// its no-replace rename.
+#[cfg(windows)]
+fn runner_copy_route(
+    handle: &crate::subshell::Handle,
+    paths: &[String],
+    spelled: &str,
+    resolved: &str,
+) -> Option<crate::subshell::ExportSource> {
+    if paths.is_empty()
+        || !paths.iter().all(|path| {
+            let path = scratch_workspace_alias(handle, path);
+            crate::subshell::windows_components(&path).is_none()
+                && guest_export_source(handle, &path).is_ok()
+        })
+    {
+        return None;
+    }
+    runner_copy_destination(handle, spelled).or_else(|| runner_copy_destination(handle, resolved))
 }
 
 #[cfg(windows)]
@@ -3557,9 +3769,6 @@ fn plan_export(
 ) -> Result<ExportPlan> {
     let spelled = crate::workspace::resolve_against_cwd(cwd, destination);
     let resolved = crate::workspace::resolve_existing_prefix(&spelled);
-    scope
-        .admit_shown_at(level, cwd, &spelled, &resolved)
-        .map_err(|refusal| subshell_error(SUBSHELL_EXPORT, refusal))?;
     let destination = std::fs::metadata(&resolved)
         .map_err(|error| {
             subshell_error(
@@ -3583,14 +3792,39 @@ fn plan_export(
                 ))
             }
         })?;
-    // The door for the publication's guarantees: a destination that cannot offer stable
-    // identities, a no-replace rename bound to a held directory, and a deletion that names one
-    // object is refused before the plan, never trusted to behave at the commit.
-    crate::fs::require_file_identity_volume(
-        &destination,
-        "the export's identity checks and no-replace publication",
-    )
-    .map_err(|refusal| subshell_error(SUBSHELL_EXPORT, refusal))?;
+    // The routing decision, judged before any host-side publication rule: when every source maps
+    // to a guest path under the request mounts and the destination resolves beneath the handle's
+    // own working-directory grant, the runner copies the files itself and the host publishes
+    // nothing on this machine, so the destination's volume identity is not this host's business.
+    let routed = runner_copy_route(
+        handle,
+        paths,
+        &spelled.to_string_lossy(),
+        &destination.to_string_lossy(),
+    );
+    if routed.is_none() {
+        // The door for the publication's guarantees: a destination that cannot offer stable
+        // identities, a no-replace rename bound to a held directory, and a deletion that names one
+        // object is refused before the plan, never trusted to behave at the commit. Judged before
+        // the workspace bound so one refusal can say both rules and their one remedy, rather than
+        // sending the caller to a destination the next rule will refuse anyway.
+        crate::fs::require_file_identity_volume(
+            &destination,
+            "the export's identity checks and no-replace publication",
+        )
+        .map_err(|refusal| {
+            let remedy = export_identity_remedy(
+                level,
+                scope
+                    .admit_shown_at(level, cwd, &spelled, &destination)
+                    .is_ok(),
+            );
+            subshell_error(SUBSHELL_EXPORT, format!("{refusal}; {remedy}"))
+        })?;
+    }
+    scope
+        .admit_shown_at(level, cwd, &spelled, &destination)
+        .map_err(|refusal| subshell_error(SUBSHELL_EXPORT, refusal))?;
     if paths.is_empty() {
         return Err(subshell_error(SUBSHELL_EXPORT, "no paths to export"));
     }
@@ -3602,6 +3836,7 @@ fn plan_export(
         directories: Vec::new(),
         seen: std::collections::HashSet::new(),
         guest_sources: Vec::new(),
+        runner_destination: routed,
     };
     for path in paths {
         let path = scratch_workspace_alias(handle, path);
@@ -3688,7 +3923,10 @@ enum TransferRun {
 }
 
 /// Launch one transfer request and read its response to the end, interrupting the run when the
-/// lease ends or the call is cancelled. A dropped run kills the runner's process tree.
+/// lease ends or the call is cancelled. A dropped run kills the runner's process tree. `streamed`
+/// selects the reader for the response: the file-streaming one for a transfer that carries each
+/// file's bytes after its manifest, and the report one for a copy, whose answer names the file it
+/// published and reports its size and digest.
 #[cfg(windows)]
 async fn drive_transfer(
     target: &crate::subshell::Target,
@@ -3696,6 +3934,7 @@ async fn drive_transfer(
     frame: &[u8],
     lease: &crate::permission::PermissionLease,
     context: &crate::tools::ToolContext,
+    streamed: bool,
     visitor: &mut dyn crate::subshell::TransferVisitor,
 ) -> std::result::Result<TransferRun, String> {
     let timeout = crate::subshell::TRANSFER_TIMEOUT;
@@ -3726,6 +3965,7 @@ async fn drive_transfer(
             op,
             timeout,
             Some(crate::process::Stop::Graceful(&context.cancellation)),
+            streamed,
             visitor,
         ) => collected,
     };
@@ -3767,6 +4007,141 @@ struct OpenGuestFile {
 struct PendingGuestFile {
     temporary: ExportTemp,
     target: std::path::PathBuf,
+}
+
+/// One transfer manifest as the plan records it: its entries by source index and relative path.
+#[cfg(windows)]
+type PlannedEntries = std::collections::HashMap<(usize, String), crate::subshell::TransferEntry>;
+
+/// Plan one transfer manifest the way an export plans it before anything is written: every name
+/// claimed, every name already taken refused, the scratch baseline checked against the whole file
+/// list, and the destination chains preflighted. The entries come back by source index and
+/// relative path; the caller admits the plan's directories before the transfer writes anything.
+#[cfg(windows)]
+fn plan_guest_manifest(
+    plan: &mut ExportPlan,
+    handle: &crate::subshell::Handle,
+    scratch: Option<&crate::subshell::ScratchState>,
+    sources: &[crate::subshell::ExportSource],
+    roots: &[crate::subshell::TransferRoot],
+    entries: &[crate::subshell::TransferEntry],
+) -> anyhow::Result<PlannedEntries> {
+    use anyhow::ensure;
+
+    ensure!(
+        roots.len() == sources.len(),
+        "the runner read {} source(s), not {}",
+        roots.len(),
+        sources.len()
+    );
+    let mut planned = std::collections::HashMap::new();
+    let mut bases = Vec::with_capacity(roots.len());
+    for (root, source) in roots.iter().zip(sources) {
+        ensure!(
+            root.source == *source,
+            "the runner read {:?}, not the source the request named",
+            root.source
+        );
+        let expected_name = handle.export_name(source).ok_or_else(|| {
+            anyhow::anyhow!("the export source has no name a host could publish it under")
+        })?;
+        ensure!(
+            root.name == expected_name,
+            "the runner named the source {:?}, not its own final component",
+            root.name
+        );
+        export_component(std::ffi::OsStr::new(&root.name))
+            .map_err(|detail| anyhow::anyhow!("{detail}"))?;
+        let base = plan.root.join(&root.name);
+        claim_export_target(plan, &base).map_err(|detail| anyhow::anyhow!("{detail}"))?;
+        if root.directory {
+            plan.directories.push(base.clone());
+        }
+        bases.push((base, root.directory));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut file_roots = vec![0usize; roots.len()];
+    for entry in entries {
+        ensure!(
+            entry.root < roots.len(),
+            "a manifest entry names an unknown source"
+        );
+        ensure!(
+            seen.insert((entry.root, entry.path.clone())),
+            "the manifest names {:?} twice",
+            entry.path
+        );
+        let (base, directory) = bases
+            .get(entry.root)
+            .ok_or_else(|| anyhow::anyhow!("a manifest entry names an unknown source"))?;
+        if entry.directory {
+            ensure!(*directory, "a file source cannot carry a directory entry");
+            let target = join_transfer_path(base, &entry.path)
+                .map_err(|detail| anyhow::anyhow!("{detail}"))?;
+            claim_export_target(plan, &target).map_err(|detail| anyhow::anyhow!("{detail}"))?;
+            plan.directories.push(target);
+            continue;
+        }
+        ensure!(
+            entry.parsed_digest().is_some(),
+            "invalid transfer digest: {:?}",
+            entry.digest
+        );
+        let target = if *directory {
+            let target = join_transfer_path(base, &entry.path)
+                .map_err(|detail| anyhow::anyhow!("{detail}"))?;
+            claim_export_target(plan, &target).map_err(|detail| anyhow::anyhow!("{detail}"))?;
+            planned_destination(&target).map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            target
+        } else {
+            let root = roots
+                .get(entry.root)
+                .ok_or_else(|| anyhow::anyhow!("a manifest entry names an unknown source"))?;
+            ensure!(
+                entry.path == root.name,
+                "a file source's only entry must be the file itself"
+            );
+            let count = file_roots
+                .get_mut(entry.root)
+                .ok_or_else(|| anyhow::anyhow!("a manifest entry names an unknown source"))?;
+            *count = count.saturating_add(1);
+            planned_destination(base).map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            base.clone()
+        };
+        planned.insert((entry.root, entry.path.clone()), entry.clone());
+        plan.files.push((
+            PlannedSource::Guest {
+                root: entry.root,
+                path: entry.path.clone(),
+                len: entry.len,
+            },
+            target,
+        ));
+    }
+    for (index, root) in roots.iter().enumerate() {
+        if !root.directory {
+            ensure!(
+                file_roots.get(index) == Some(&1),
+                "a file source must name exactly one file"
+            );
+        }
+    }
+    if let Some(scratch) = scratch {
+        let conflicts = scratch_conflicts(scratch, &plan.files);
+        if !conflicts.is_empty() {
+            anyhow::bail!(
+                "exporting back over the staged source would lose changes the snapshot does \
+                 not hold:\n{}",
+                conflicts
+                    .iter()
+                    .map(|conflict| format!("  {conflict}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+    }
+    preflight_export(plan).map_err(|detail| anyhow::anyhow!("{detail}"))?;
+    Ok(planned)
 }
 
 /// The host visitor that turns one export transfer into the same plan a native export builds: the
@@ -3868,123 +4243,14 @@ impl crate::subshell::TransferVisitor for GuestExportVisitor<'_> {
         roots: &[crate::subshell::TransferRoot],
         entries: &[crate::subshell::TransferEntry],
     ) -> anyhow::Result<()> {
-        use anyhow::ensure;
-
-        ensure!(
-            roots.len() == self.sources.len(),
-            "the runner read {} source(s), not {}",
-            roots.len(),
-            self.sources.len()
-        );
-        let mut bases = Vec::with_capacity(roots.len());
-        for (index, (root, source)) in roots.iter().zip(self.sources).enumerate() {
-            ensure!(
-                root.source == *source,
-                "the runner read {:?}, not the source the request named",
-                root.source
-            );
-            let expected_name = self.handle.export_name(source).ok_or_else(|| {
-                anyhow::anyhow!("the export source has no name a host could publish it under")
-            })?;
-            ensure!(
-                root.name == expected_name,
-                "the runner named the source {:?}, not its own final component",
-                root.name
-            );
-            export_component(std::ffi::OsStr::new(&root.name))
-                .map_err(|detail| anyhow::anyhow!("{detail}"))?;
-            let base = self.plan.root.join(&root.name);
-            claim_export_target(self.plan, &base).map_err(|detail| anyhow::anyhow!("{detail}"))?;
-            if root.directory {
-                self.plan.directories.push(base.clone());
-            }
-            bases.push((index, base, root.directory));
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut file_roots = vec![0usize; roots.len()];
-        for entry in entries {
-            ensure!(
-                entry.root < roots.len(),
-                "a manifest entry names an unknown source"
-            );
-            ensure!(
-                seen.insert((entry.root, entry.path.clone())),
-                "the manifest names {:?} twice",
-                entry.path
-            );
-            let (_, base, directory) = bases
-                .get(entry.root)
-                .ok_or_else(|| anyhow::anyhow!("a manifest entry names an unknown source"))?;
-            if entry.directory {
-                ensure!(*directory, "a file source cannot carry a directory entry");
-                let target = join_transfer_path(base, &entry.path)
-                    .map_err(|detail| anyhow::anyhow!("{detail}"))?;
-                claim_export_target(self.plan, &target)
-                    .map_err(|detail| anyhow::anyhow!("{detail}"))?;
-                self.plan.directories.push(target);
-                continue;
-            }
-            ensure!(
-                entry.parsed_digest().is_some(),
-                "invalid transfer digest: {:?}",
-                entry.digest
-            );
-            let target = if *directory {
-                let target = join_transfer_path(base, &entry.path)
-                    .map_err(|detail| anyhow::anyhow!("{detail}"))?;
-                claim_export_target(self.plan, &target)
-                    .map_err(|detail| anyhow::anyhow!("{detail}"))?;
-                planned_destination(&target).map_err(|error| anyhow::anyhow!("{error:#}"))?;
-                target
-            } else {
-                let root = roots
-                    .get(entry.root)
-                    .ok_or_else(|| anyhow::anyhow!("a manifest entry names an unknown source"))?;
-                ensure!(
-                    entry.path == root.name,
-                    "a file source's only entry must be the file itself"
-                );
-                let count = file_roots
-                    .get_mut(entry.root)
-                    .ok_or_else(|| anyhow::anyhow!("a manifest entry names an unknown source"))?;
-                *count = count.saturating_add(1);
-                planned_destination(base).map_err(|error| anyhow::anyhow!("{error:#}"))?;
-                base.clone()
-            };
-            self.entries
-                .insert((entry.root, entry.path.clone()), entry.clone());
-            self.plan.files.push((
-                PlannedSource::Guest {
-                    root: entry.root,
-                    path: entry.path.clone(),
-                    len: entry.len,
-                },
-                target,
-            ));
-        }
-        for (index, root) in roots.iter().enumerate() {
-            if !root.directory {
-                ensure!(
-                    file_roots.get(index) == Some(&1),
-                    "a file source must name exactly one file"
-                );
-            }
-        }
-        if let Some(scratch) = self.scratch {
-            let conflicts = scratch_conflicts(scratch, &self.plan.files);
-            if !conflicts.is_empty() {
-                anyhow::bail!(
-                    "exporting back over the staged source would lose changes the snapshot does \
-                     not hold:\n{}",
-                    conflicts
-                        .iter()
-                        .map(|conflict| format!("  {conflict}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
-            }
-        }
-        preflight_export(self.plan).map_err(|detail| anyhow::anyhow!("{detail}"))?;
+        let planned = plan_guest_manifest(
+            self.plan,
+            self.handle,
+            self.scratch,
+            self.sources,
+            roots,
+            entries,
+        )?;
         // Directories no file lands in are created only once the transfer has ended; a file's
         // parent directory is created when its bytes arrive. Admission still happens here, so a
         // destination outside the live scope is refused before any byte moves.
@@ -3992,6 +4258,7 @@ impl crate::subshell::TransferVisitor for GuestExportVisitor<'_> {
         for directory in &directories {
             self.admit(directory)?;
         }
+        self.entries = planned;
         Ok(())
     }
 
@@ -4144,6 +4411,106 @@ impl crate::subshell::TransferVisitor for GuestExportVisitor<'_> {
                         committed.len()
                     ));
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One file a runner-side copy publishes: the typed source the runner reads and the typed
+/// destination it writes under the grant it holds, the target the plan names for the summary, and
+/// the digest and size the planning manifest announced for the file.
+#[cfg(windows)]
+struct RunnerCopy {
+    source: crate::subshell::ExportSource,
+    destination: crate::subshell::ExportSource,
+    target: std::path::PathBuf,
+    len: u64,
+    digest: String,
+}
+
+/// The planner for an export whose files the runner copies for itself. Its manifest is claimed,
+/// refused, preflighted, and admitted exactly the way the host-side flow plans it; what it adds is
+/// one copy request per file, typed for the destination beneath the handle's own
+/// working-directory grant. The response's file bytes are read to the end and never staged: the
+/// runner has already published each file when its answer arrives.
+#[cfg(windows)]
+struct RunnerCopyPlanner<'a> {
+    site: &'a crate::session::ToolSite,
+    scope: &'a crate::workspace::WriteScope,
+    permission: &'a crate::permission::SharedPermission,
+    handle: &'a crate::subshell::Handle,
+    plan: &'a mut ExportPlan,
+    sources: &'a [crate::subshell::ExportSource],
+    /// The staged workspace this handle runs in, when it has one.
+    scratch: Option<&'a crate::subshell::ScratchState>,
+    /// The typed destination the runner copies beneath: the handle's own working-directory grant.
+    destination: crate::subshell::ExportSource,
+    /// One copy request per file the manifest announces.
+    copies: Vec<RunnerCopy>,
+}
+
+#[cfg(windows)]
+impl RunnerCopyPlanner<'_> {
+    fn admit(&self, target: &std::path::Path) -> anyhow::Result<()> {
+        let live = self.permission.get();
+        let resolved = crate::workspace::resolve_existing_prefix(target);
+        self.scope
+            .admit_shown_at(live, &self.site.cwd, target, &resolved)
+            .map_err(|refusal| {
+                anyhow::anyhow!("the export stopped at {}: {refusal}", target.display())
+            })
+    }
+}
+
+#[cfg(windows)]
+#[async_trait]
+impl crate::subshell::TransferVisitor for RunnerCopyPlanner<'_> {
+    async fn manifest(
+        &mut self,
+        roots: &[crate::subshell::TransferRoot],
+        entries: &[crate::subshell::TransferEntry],
+    ) -> anyhow::Result<()> {
+        plan_guest_manifest(
+            self.plan,
+            self.handle,
+            self.scratch,
+            self.sources,
+            roots,
+            entries,
+        )?;
+        let directories = self.plan.directories.clone();
+        for directory in &directories {
+            self.admit(directory)?;
+        }
+        for (root_index, root) in roots.iter().enumerate() {
+            let source_root = self
+                .sources
+                .get(root_index)
+                .ok_or_else(|| anyhow::anyhow!("a manifest root names an unknown source"))?;
+            for entry in entries
+                .iter()
+                .filter(|entry| entry.root == root_index && !entry.directory)
+            {
+                let mut source = source_root.clone();
+                let mut destination = self.destination.clone();
+                destination.relative.push(root.name.clone());
+                let target = if root.directory {
+                    for component in entry.path.split('/') {
+                        source.relative.push(component.to_string());
+                        destination.relative.push(component.to_string());
+                    }
+                    self.plan.root.join(&root.name).join(&entry.path)
+                } else {
+                    self.plan.root.join(&root.name)
+                };
+                self.copies.push(RunnerCopy {
+                    source,
+                    destination,
+                    target,
+                    len: entry.len,
+                    digest: entry.digest.clone(),
+                });
             }
         }
         Ok(())
@@ -8886,6 +9253,191 @@ mod tests {
         }
     }
 
+    /// Where an export's files are copied by the runner instead of the host: the routing rule that
+    /// turns a destination spelling and a source list into the typed grant the copy may write
+    /// under, and everything it refuses.
+    #[cfg(windows)]
+    mod runner_routing {
+        use super::*;
+
+        fn handle(
+            working_directory: &str,
+            workspace: &[&str],
+            readable: &[&str],
+            scratch: Option<crate::subshell::ScratchState>,
+        ) -> crate::subshell::Handle {
+            let grant = crate::paths::WslDirectory::from_run_directory(std::path::Path::new(
+                r"\\wsl.localhost\test-guest\home\project",
+            ))
+            .expect("grant")
+            .expect("grant shape");
+            let target = Arc::new(
+                crate::subshell::Target::from_grants(
+                    "test-guest",
+                    crate::subshell::DEFAULT_RUNNER,
+                    &[grant],
+                    &[],
+                    &[],
+                )
+                .expect("target"),
+            );
+            let handle = crate::subshell::Handle::new(
+                target,
+                None,
+                working_directory.to_string(),
+                workspace.iter().map(|path| (*path).to_string()).collect(),
+                readable.iter().map(|path| (*path).to_string()).collect(),
+                false,
+            );
+            match scratch {
+                Some(scratch) => handle.with_scratch(scratch),
+                None => handle,
+            }
+        }
+
+        fn sources(paths: &[&str]) -> Vec<String> {
+            paths.iter().map(|path| (*path).to_string()).collect()
+        }
+
+        /// The runner copies into the handle's own working-directory grant, under every WSL share
+        /// spelling that names it: the destination is a guest path beneath the mount the request
+        /// already opens, so no host path and no host identity check takes part in the copy.
+        #[test]
+        fn the_working_directory_grant_is_the_runner_copy_destination() {
+            let handle = handle("/home/project", &[], &[], None);
+            for spelling in [
+                r"\\wsl.localhost\test-guest\home\project\out",
+                r"\\wsl$\test-guest\home\project\out",
+                r"\\?\UNC\wsl.localhost\test-guest\home\project\out",
+            ] {
+                let destination = runner_copy_route(
+                    &handle,
+                    &sources(&["/home/project/notes.txt"]),
+                    spelling,
+                    spelling,
+                )
+                .unwrap_or_else(|| panic!("the grant maps: {spelling}"));
+                assert!(
+                    matches!(destination.root, crate::subshell::ExportRoot::Mounted(0)),
+                    "{spelling}"
+                );
+                assert_eq!(destination.relative, ["out"], "{spelling}");
+            }
+        }
+
+        /// A destination in another distribution belongs to another runner: the export keeps its
+        /// host path and its host rules there.
+        #[test]
+        fn another_distributions_destination_stays_on_the_host_path() {
+            let handle = handle("/home/project", &[], &[], None);
+            assert!(
+                runner_copy_route(
+                    &handle,
+                    &sources(&["/home/project/notes.txt"]),
+                    r"\\wsl.localhost\other\home\project\out",
+                    r"\\wsl.localhost\other\home\project\out",
+                )
+                .is_none()
+            );
+        }
+
+        /// A Windows destination is a host publication: the export keeps its identity checks and
+        /// its no-replace publication there.
+        #[test]
+        fn a_native_destination_stays_on_the_host_path() {
+            let handle = handle("/home/project", &[], &[], None);
+            for spelling in [r"C:\Temp\meka-accept\out", "out", r"\\server\share\out"] {
+                assert!(
+                    runner_copy_route(
+                        &handle,
+                        &sources(&["/home/project/notes.txt"]),
+                        spelling,
+                        spelling,
+                    )
+                    .is_none(),
+                    "{spelling}"
+                );
+            }
+        }
+
+        /// A destination outside every grant is not the runner's to write.
+        #[test]
+        fn a_destination_outside_the_grant_stays_on_the_host_path() {
+            let handle = handle("/home/project", &[], &[], None);
+            assert!(
+                runner_copy_route(
+                    &handle,
+                    &sources(&["/home/project/notes.txt"]),
+                    r"\\wsl.localhost\test-guest\elsewhere\out",
+                    r"\\wsl.localhost\test-guest\elsewhere\out",
+                )
+                .is_none()
+            );
+        }
+
+        /// The grant is the working directory alone: a destination under a mounted workspace is
+        /// not the mount the runner would open the copy beneath, so it keeps the host path.
+        #[test]
+        fn a_grant_the_working_directory_does_not_hold_stays_on_the_host_path() {
+            let handle = handle("/home/project", &["/mnt/data"], &[], None);
+            assert!(
+                runner_copy_route(
+                    &handle,
+                    &sources(&["/mnt/data/notes.txt"]),
+                    r"\\wsl.localhost\test-guest\mnt\data\out",
+                    r"\\wsl.localhost\test-guest\mnt\data\out",
+                )
+                .is_none()
+            );
+        }
+
+        /// A Windows-spelled source is read by the host, so the export is a host export however
+        /// the destination maps.
+        #[test]
+        fn a_native_source_keeps_the_export_on_the_host_path() {
+            let handle = handle("/home/project", &[], &[], None);
+            let mut paths = sources(&["/home/project/notes.txt"]);
+            paths.push(r"C:\Users\mazen\src\notes.txt".to_string());
+            assert!(
+                runner_copy_route(
+                    &handle,
+                    &paths,
+                    r"\\wsl.localhost\test-guest\home\project\out",
+                    r"\\wsl.localhost\test-guest\home\project\out",
+                )
+                .is_none()
+            );
+        }
+
+        /// A scratch handle runs in its staged workspace, which is the grant its copy writes
+        /// under, and the typed root names the scratch workspace rather than a mount.
+        #[test]
+        fn a_scratch_workspace_is_the_grant_when_the_handle_has_one() {
+            let scratch = crate::subshell::ScratchState {
+                path: "/var/tmp/meka-scratch/0011223344556677".to_string(),
+                source: "the staged source".to_string(),
+                source_root: std::path::PathBuf::new(),
+                quota_bytes: 1024 * 1024,
+                guest_source: false,
+                baseline: std::collections::HashMap::new(),
+            };
+            let staged = scratch.path.clone();
+            let handle = handle(&staged, &[], &[], Some(scratch));
+            let destination = runner_copy_route(
+                &handle,
+                &sources(&["/var/tmp/meka-scratch/0011223344556677/notes.txt"]),
+                r"\\wsl.localhost\test-guest\var\tmp\meka-scratch\0011223344556677\out",
+                r"\\wsl.localhost\test-guest\var\tmp\meka-scratch\0011223344556677\out",
+            )
+            .expect("the staged workspace is the grant");
+            assert!(matches!(
+                destination.root,
+                crate::subshell::ExportRoot::Scratch
+            ));
+            assert_eq!(destination.relative, ["out"]);
+        }
+    }
+
     /// Scratch staging and the rules that guard copying anything back over the source the
     /// snapshot came from.
     #[cfg(windows)]
@@ -9071,7 +9623,6 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 false,
-                Permission::Workspace,
             )
             .with_scratch(scratch_state(source.path().to_path_buf()));
 
@@ -9099,7 +9650,6 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 false,
-                Permission::Workspace,
             );
             assert_eq!(scratch_workspace_alias(&direct, "/workspace"), "/workspace");
         }
@@ -9307,6 +9857,34 @@ mod tests {
             );
         }
 
+        /// One refusal carries both rules an export meets: the identity refusal never points the
+        /// caller at a destination the workspace bound would refuse next, and names the one way
+        /// out for the level the call runs at.
+        #[test]
+        fn an_identity_refusal_names_the_one_remedy_for_the_level() {
+            let at_unrestricted = super::export_identity_remedy(Permission::Unrestricted, true);
+            assert!(
+                at_unrestricted.contains("local fixed NTFS or ReFS"),
+                "{at_unrestricted}"
+            );
+            assert!(
+                !at_unrestricted.contains("`unrestricted`"),
+                "the level is already unrestricted: {at_unrestricted}"
+            );
+            let inside = super::export_identity_remedy(Permission::Workspace, true);
+            assert!(
+                inside.contains("cannot take a publication"),
+                "inside, the workspace itself is the dead end: {inside}"
+            );
+            assert!(inside.contains("`unrestricted`"), "{inside}");
+            let outside = super::export_identity_remedy(Permission::Workspace, false);
+            assert!(
+                outside.contains("one inside the workspace"),
+                "outside, the path is the dead end: {outside}"
+            );
+            assert!(outside.contains("`unrestricted`"), "{outside}");
+        }
+
         /// The supported publication providers are the ones that can hold the identity and
         /// no-replace guarantees: a local fixed NTFS or ReFS volume, and nothing else.
         #[test]
@@ -9385,7 +9963,6 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 false,
-                Permission::Workspace,
             );
             let source = file_path.to_string_lossy().to_string();
             let result = export_source(&handle, &source);
@@ -9452,6 +10029,7 @@ mod tests {
                 directories: Vec::new(),
                 seen: std::collections::HashSet::new(),
                 guest_sources: Vec::new(),
+                runner_destination: None,
             };
             claim_export_target(&mut plan, std::path::Path::new(r"C:\out\Foo\a")).unwrap();
             let alias = claim_export_target(&mut plan, std::path::Path::new(r"C:\out\foo\A"));

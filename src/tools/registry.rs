@@ -568,6 +568,14 @@ pub(crate) struct ToolRegistry {
     pub(super) inherited_scratchpad_names: Arc<std::sync::RwLock<Vec<String>>>,
     /// Where this registry's `context_replace` lands, armed by a checkpoint turn for its duration.
     pub(super) checkpoint: context::CheckpointSlot,
+    /// The open subshell handles of this session's current managed scope: the generation a scope
+    /// change retires and replaces. The subshell family's tools share the same handle set; a
+    /// catalog built with no managed scope holds `None`.
+    #[cfg(windows)]
+    pub(super) subshell_handles: Arc<std::sync::RwLock<Option<Arc<crate::subshell::Handles>>>>,
+    /// The command routes the built-in `shell_execute` offers, from the same targets the tool is
+    /// built with: what a live catalog may show a call can route through.
+    pub(super) command_routes: Arc<std::sync::RwLock<Vec<crate::tools::CommandRoute>>>,
 }
 /// The registered tools in the order a request carries them, each with the definition it answered
 /// when it was registered, indexed by name.
@@ -722,6 +730,9 @@ impl ToolRegistry {
             write_scope: Arc::new(std::sync::RwLock::new(None)),
             inherited_scratchpad_names: Arc::new(std::sync::RwLock::new(Vec::new())),
             checkpoint: context::CheckpointSlot::default(),
+            #[cfg(windows)]
+            subshell_handles: Arc::new(std::sync::RwLock::new(None)),
+            command_routes: Arc::new(std::sync::RwLock::new(Vec::new())),
         };
         // Compaction's plumbing, in every catalog from construction, so the checkpoint's request
         // carries the turn's own tool list and shares its cached prefix. Past `register_builtin`
@@ -1207,6 +1218,38 @@ impl ToolRegistry {
         entries
     }
 
+    /// The command routes an `shell_execute` built from these targets offers, from the same
+    /// values the tool is built with: one per managed WSL target and one per configured SSH
+    /// target, each with what a call through it requires. Configuration facts alone — no
+    /// credentials, no addresses, and nothing about whether a target answers.
+    fn derived_command_routes(
+        #[cfg(windows)] wsl_target: Option<&Arc<crate::subshell::Target>>,
+        ssh_targets: &std::collections::BTreeMap<String, Arc<crate::subshell::SshTarget>>,
+    ) -> Vec<crate::tools::CommandRoute> {
+        let mut routes = Vec::new();
+        #[cfg(windows)]
+        if let Some(target) = wsl_target {
+            // The route confines itself: the managed WSL route runs wherever the tool does.
+            routes.push(crate::tools::CommandRoute {
+                route: "wsl",
+                alias: target.distribution().to_string(),
+                required_permission: Permission::Read,
+                required_network: None,
+            });
+        }
+        for name in ssh_targets.keys() {
+            // The SSH transport is not a boundary this process can enforce: it runs at
+            // `unrestricted`, over the network its address needs.
+            routes.push(crate::tools::CommandRoute {
+                route: "ssh",
+                alias: name.clone(),
+                required_permission: Permission::Unrestricted,
+                required_network: Some(crate::config::Network::Host),
+            });
+        }
+        routes
+    }
+
     /// Register the core tools shared by the main agent and sub-agents: file I/O, search, web, and
     /// shell execution. Takes a [`crate::session::ToolSite`] rather than the whole
     /// [`SessionCells`], because a gate probe has no session to take one from.
@@ -1217,6 +1260,11 @@ impl ToolRegistry {
         #[cfg(windows)] wsl_target: Option<Arc<crate::subshell::Target>>,
         ssh_targets: std::collections::BTreeMap<String, Arc<crate::subshell::SshTarget>>,
     ) -> Result<()> {
+        *crate::sync::write(&self.command_routes) = Self::derived_command_routes(
+            #[cfg(windows)]
+            wsl_target.as_ref(),
+            &ssh_targets,
+        );
         let web_client_config = &core.web_client;
         let sandbox_enabled = core.sandbox_enabled;
         let sandbox_capability = core.sandbox_capability.clone();
@@ -1285,6 +1333,57 @@ impl ToolRegistry {
         #[allow(
             clippy::expect_used,
             reason = "two builtins sharing a name is a bug the first build must surface"
+        )]
+        self.register(tool).expect("builtin tool name collision");
+    }
+
+    /// Take `name` out of the catalog, if the `[tools]` filter had let it in: the removal half of
+    /// [`Self::replace_builtin`], and how a scope republish retires a tool family a move takes
+    /// away.
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "reached only through the managed WSL scope republish, which is windows-only"
+        )
+    )]
+    fn remove_builtin(&self, name: &str) {
+        crate::sync::write(&self.tools).retain(|definition| definition.name != name);
+    }
+
+    /// The open subshell handles of the current managed scope, for a host that must say whether
+    /// work still holds a scope before retiring it. `None` when no managed scope is published.
+    #[cfg(windows)]
+    pub(crate) fn subshell_handles(&self) -> Option<Arc<crate::subshell::Handles>> {
+        crate::sync::read(&self.subshell_handles).clone()
+    }
+
+    /// The command routes the built-in `shell_execute` offers, for a catalog that shows what a
+    /// call may route through.
+    pub(crate) fn command_routes(&self) -> Vec<crate::tools::CommandRoute> {
+        crate::sync::read(&self.command_routes).clone()
+    }
+
+    /// Install `tool` in place of any same-named registration: the scope republish's mode, where
+    /// a rebuilt `shell_execute` or a new handle generation of the subshell family replaces what
+    /// the move retires. A tool the `[tools]` filter refuses is removed rather than skipped, so
+    /// the catalog never shows a name the filter hides.
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "reached only through the managed WSL scope republish, which is windows-only"
+        )
+    )]
+    fn replace_builtin(&self, tool: Arc<dyn Tool>) {
+        let name = tool.definition().name;
+        self.remove_builtin(&name);
+        if !self.admits(&name) {
+            return;
+        }
+        #[allow(
+            clippy::expect_used,
+            reason = "the same-named registration was just removed"
         )]
         self.register(tool).expect("builtin tool name collision");
     }
@@ -1566,6 +1665,122 @@ impl ToolRegistry {
         self.checkpoint.arm()
     }
 
+    /// The managed subshell family around one target and one handle generation: the four tools
+    /// share the handles, and the generation is what a scope change retires through
+    /// [`Self::republish_managed_scope`]. `replacing` says an existing registration steps aside
+    /// first — the republish's mode; the builders install into an empty catalog and keep their
+    /// collision panic.
+    #[cfg(windows)]
+    fn install_subshell_family(
+        &self,
+        target: Arc<crate::subshell::Target>,
+        site: crate::session::ToolSite,
+        permission: crate::permission::SharedPermission,
+        handles: Arc<crate::subshell::Handles>,
+        replacing: bool,
+    ) {
+        let install = |tool: Arc<dyn Tool>| {
+            if replacing {
+                self.replace_builtin(tool);
+            } else {
+                self.register_builtin(tool);
+            }
+        };
+        *crate::sync::write(&self.subshell_handles) = Some(Arc::clone(&handles));
+        install(Arc::new(shell::SubshellOpenTool {
+            handles: Arc::clone(&handles),
+            target: Arc::clone(&target),
+            permission: permission.clone(),
+            required: crate::tools::effective_permission(
+                &self.permission_overrides,
+                "subshell_open",
+                Permission::Read,
+            ),
+            site: site.clone(),
+        }));
+        install(Arc::new(shell::SubshellExecuteTool {
+            handles: Arc::clone(&handles),
+            target: Arc::clone(&target),
+            permission: permission.clone(),
+            required: crate::tools::effective_permission(
+                &self.permission_overrides,
+                "subshell_execute",
+                Permission::Read,
+            ),
+        }));
+        install(Arc::new(shell::SubshellExportTool {
+            handles: Arc::clone(&handles),
+            target,
+            permission: permission.clone(),
+            required: crate::tools::effective_permission(
+                &self.permission_overrides,
+                "subshell_export",
+                Permission::Read,
+            ),
+            scope: self.write_scope_or_deny_all(),
+            site,
+        }));
+        install(Arc::new(shell::SubshellCloseTool {
+            handles,
+            permission,
+            required: crate::tools::effective_permission(
+                &self.permission_overrides,
+                "subshell_close",
+                Permission::Read,
+            ),
+        }));
+    }
+
+    /// Publish a replacement managed scope after a working-directory move committed: the target
+    /// every guest route derives from is swapped for the new one, `shell_execute` is rebuilt
+    /// around it, and the subshell family is installed or retired with a fresh handle generation,
+    /// the old one invalidated first. The registry is the live one dispatch and the tool catalog
+    /// read, so both observe the swap at once — a move that adds or removes WSL tools included.
+    ///
+    /// Non-failing by construction: the tools take what the caller's cells already hold, so
+    /// nothing here can disagree with the committed scope. Reached only for a real move; a no-op
+    /// keeps its handles.
+    #[cfg(windows)]
+    pub(crate) fn republish_managed_scope(
+        &self,
+        core: &CoreMaterials,
+        site: crate::session::ToolSite,
+        wsl_target: Option<Arc<crate::subshell::Target>>,
+        ssh_targets: std::collections::BTreeMap<String, Arc<crate::subshell::SshTarget>>,
+    ) {
+        // The routes move with the scope, so the catalog never offers one the tool lacks.
+        *crate::sync::write(&self.command_routes) =
+            Self::derived_command_routes(wsl_target.as_ref(), &ssh_targets);
+        if let Some(handles) = crate::sync::write(&self.subshell_handles).take() {
+            handles.invalidate_all();
+        }
+        self.replace_builtin(Arc::new(shell::ExecuteCommandTool {
+            wsl_target: wsl_target.clone(),
+            ssh_targets,
+            scope: self.write_scope_or_deny_all(),
+            windows_grants: Arc::clone(crate::sandbox::windows::process_grants()),
+            sandbox_capability: core.sandbox_capability.clone(),
+            sandbox_backend: core.sandbox_backend,
+            backend_probe: core.backend_probe.clone(),
+            sandbox_enabled: core.sandbox_enabled,
+            site: site.clone(),
+        }));
+        match wsl_target {
+            Some(target) => self.install_subshell_family(
+                target,
+                site.clone(),
+                site.permission,
+                Arc::new(crate::subshell::Handles::default()),
+                true,
+            ),
+            None => {
+                for name in crate::subshell::TOOL_NAMES {
+                    self.remove_builtin(name);
+                }
+            }
+        }
+    }
+
     /// The root agent's registry: the core tools and the session-scoped set, with the
     /// `background` parameter offered when `[background]` is on.
     pub(crate) fn build_default(
@@ -1584,54 +1799,18 @@ impl ToolRegistry {
             &materials.core,
             cells.site(),
             #[cfg(windows)]
-            cells.wsl.clone(),
+            cells.wsl.get(),
             cells.ssh_targets.clone(),
         )?;
         #[cfg(windows)]
-        if let Some(target) = &cells.wsl {
-            let handles = Arc::new(crate::subshell::Handles::default());
-            registry.register_builtin(Arc::new(shell::SubshellOpenTool {
-                handles: Arc::clone(&handles),
-                target: Arc::clone(target),
-                permission: cells.permission.clone(),
-                required: crate::tools::effective_permission(
-                    &registry.permission_overrides,
-                    "subshell_open",
-                    Permission::Read,
-                ),
-                site: cells.site(),
-            }));
-            registry.register_builtin(Arc::new(shell::SubshellExecuteTool {
-                handles: Arc::clone(&handles),
-                target: Arc::clone(target),
-                permission: cells.permission.clone(),
-                required: crate::tools::effective_permission(
-                    &registry.permission_overrides,
-                    "subshell_execute",
-                    Permission::Read,
-                ),
-            }));
-            registry.register_builtin(Arc::new(shell::SubshellExportTool {
-                handles: Arc::clone(&handles),
-                target: Arc::clone(target),
-                permission: cells.permission.clone(),
-                required: crate::tools::effective_permission(
-                    &registry.permission_overrides,
-                    "subshell_export",
-                    Permission::Read,
-                ),
-                scope: registry.write_scope_or_deny_all(),
-                site: cells.site(),
-            }));
-            registry.register_builtin(Arc::new(shell::SubshellCloseTool {
-                handles,
-                permission: cells.permission.clone(),
-                required: crate::tools::effective_permission(
-                    &registry.permission_overrides,
-                    "subshell_close",
-                    Permission::Read,
-                ),
-            }));
+        if let Some(target) = cells.wsl.get() {
+            registry.install_subshell_family(
+                target,
+                cells.site(),
+                cells.permission.clone(),
+                Arc::new(crate::subshell::Handles::default()),
+                false,
+            );
         }
         registry.register_session_scoped_tools(materials, cells, SessionScope {
             skills_managed: materials.skills_agent_managed,
@@ -1747,54 +1926,18 @@ impl ToolRegistry {
             &materials.core,
             cells.site(),
             #[cfg(windows)]
-            cells.wsl.clone(),
+            cells.wsl.get(),
             cells.ssh_targets.clone(),
         )?;
         #[cfg(windows)]
-        if let Some(target) = &cells.wsl {
-            let handles = Arc::new(crate::subshell::Handles::default());
-            registry.register_builtin(Arc::new(shell::SubshellOpenTool {
-                handles: Arc::clone(&handles),
-                target: Arc::clone(target),
-                permission: cells.permission.clone(),
-                required: crate::tools::effective_permission(
-                    &registry.permission_overrides,
-                    "subshell_open",
-                    Permission::Read,
-                ),
-                site: cells.site(),
-            }));
-            registry.register_builtin(Arc::new(shell::SubshellExecuteTool {
-                handles: Arc::clone(&handles),
-                target: Arc::clone(target),
-                permission: cells.permission.clone(),
-                required: crate::tools::effective_permission(
-                    &registry.permission_overrides,
-                    "subshell_execute",
-                    Permission::Read,
-                ),
-            }));
-            registry.register_builtin(Arc::new(shell::SubshellExportTool {
-                handles: Arc::clone(&handles),
-                target: Arc::clone(target),
-                permission: cells.permission.clone(),
-                required: crate::tools::effective_permission(
-                    &registry.permission_overrides,
-                    "subshell_export",
-                    Permission::Read,
-                ),
-                scope: registry.write_scope_or_deny_all(),
-                site: cells.site(),
-            }));
-            registry.register_builtin(Arc::new(shell::SubshellCloseTool {
-                handles,
-                permission: cells.permission.clone(),
-                required: crate::tools::effective_permission(
-                    &registry.permission_overrides,
-                    "subshell_close",
-                    Permission::Read,
-                ),
-            }));
+        if let Some(target) = cells.wsl.get() {
+            registry.install_subshell_family(
+                target,
+                cells.site(),
+                cells.permission.clone(),
+                Arc::new(crate::subshell::Handles::default()),
+                false,
+            );
         }
         registry.register_session_scoped_tools(materials, cells, SessionScope {
             // Never, whatever the installation's `agent_managed` says. See the registration site.
@@ -1856,6 +1999,77 @@ mod tests {
             tool_registry_for_test_with_filter,
         },
     };
+
+    /// The command routes a catalog offers are the configuration facts of the tool's own targets:
+    /// the selector and the alias, with what each route requires — never whether a target answers.
+    #[test]
+    fn command_routes_name_the_aliases_and_requirements() {
+        let mut ssh_targets = std::collections::BTreeMap::new();
+        for name in ["build", "alpha"] {
+            ssh_targets.insert(
+                name.to_string(),
+                Arc::new(
+                    crate::subshell::SshTarget::new(
+                        name,
+                        "host.example",
+                        22,
+                        "deploy",
+                        "/k",
+                        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
+                        None,
+                    )
+                    .expect("a target"),
+                ),
+            );
+        }
+        let routes = ToolRegistry::derived_command_routes(
+            #[cfg(windows)]
+            None,
+            &ssh_targets,
+        );
+        assert_eq!(
+            routes
+                .iter()
+                .map(|route| (route.route, route.alias.as_str()))
+                .collect::<Vec<_>>(),
+            [("ssh", "alpha"), ("ssh", "build")],
+            "one route per configured target, by its configured name"
+        );
+        for route in &routes {
+            assert_eq!(route.required_permission, Permission::Unrestricted);
+            assert_eq!(route.required_network, Some(crate::config::Network::Host));
+        }
+        let bare = ToolRegistry::derived_command_routes(
+            #[cfg(windows)]
+            None,
+            &std::collections::BTreeMap::new(),
+        );
+        assert!(bare.is_empty(), "a shell with no route offers none");
+        #[cfg(windows)]
+        {
+            let directory = crate::paths::WslDirectory::from_run_directory(std::path::Path::new(
+                r"\\wsl.localhost\Ubuntu\home\dev\project",
+            ))
+            .expect("classify")
+            .expect("a WSL spelling");
+            let wsl = Arc::new(
+                crate::subshell::Target::from_grants(
+                    "Ubuntu",
+                    crate::subshell::DEFAULT_RUNNER,
+                    &[directory],
+                    &[],
+                    &[],
+                )
+                .expect("a target"),
+            );
+            let mixed = ToolRegistry::derived_command_routes(Some(&wsl), &ssh_targets);
+            assert_eq!(mixed[0].route, "wsl");
+            assert_eq!(mixed[0].alias, "Ubuntu");
+            assert_eq!(mixed[0].required_permission, Permission::Read);
+            assert_eq!(mixed[0].required_network, None);
+            assert_eq!(mixed.len(), 3, "wsl first, then each ssh target");
+        }
+    }
 
     /// The shell tool the production builder hands out writes into the process-wide grant ledger,
     /// not one of its own: `WindowsGrants` is a singleton because a sub-agent finishing its task

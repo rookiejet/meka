@@ -793,6 +793,45 @@ impl MemoryDetail {
     }
 }
 
+/// One command route `shell_execute` offers, as the configuration states it: the selector a call
+/// names and the alias it is configured under, with what a call through it requires. No
+/// credentials, no addresses, and nothing inferred about whether a target answers.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "serve", derive(utoipa::ToSchema))]
+pub(crate) struct CommandRouteView {
+    /// The selector a call names on `shell_execute`: `wsl`, or `ssh` with its `target` value.
+    pub(crate) route: String,
+    /// The configured alias: the managed WSL distribution, or the SSH target's name from
+    /// `[shell.ssh]`.
+    pub(crate) alias: String,
+    /// The least permission a call through this route takes: `read` for the managed WSL route,
+    /// which confines itself; `unrestricted` for the SSH transport.
+    #[cfg_attr(feature = "serve", schema(value_type = String))]
+    pub(crate) required_permission: Permission,
+    /// The network setting a call through this route requires: `host` for the SSH transport,
+    /// which dials the target's address itself. Omitted where any setting serves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "serve", schema(value_type = String))]
+    pub(crate) required_network: Option<crate::config::Network>,
+}
+
+impl CommandRouteView {
+    /// The view of one route, as `ToolRegistry::command_routes` reports them.
+    pub(crate) fn new(
+        route: &str,
+        alias: String,
+        required_permission: Permission,
+        required_network: Option<crate::config::Network>,
+    ) -> Self {
+        Self {
+            route: route.to_string(),
+            alias,
+            required_permission,
+            required_network,
+        }
+    }
+}
+
 /// One entry of a tool catalog: what `GET /v1/sessions/{id}/tools` answers with, and the core of
 /// what `meka tool list` prints.
 #[derive(Debug, Clone, Serialize)]
@@ -806,6 +845,10 @@ pub(crate) struct ToolView {
     /// Whether the tool is deferred: present in the catalog by name but with its schema withheld
     /// until the model calls `tool_load`.
     pub(crate) deferred: bool,
+    /// The command routes this tool offers, when it has any: `shell_execute` naming what a call
+    /// may route through. Omitted on every other tool, and on a `shell_execute` with no route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) routes: Option<Vec<CommandRouteView>>,
 }
 
 impl ToolView {
@@ -821,7 +864,14 @@ impl ToolView {
             description,
             required_permission,
             deferred,
+            routes: None,
         }
+    }
+
+    /// This entry's command routes, for the one tool that has any.
+    pub(crate) fn with_routes(mut self, routes: Vec<CommandRouteView>) -> Self {
+        self.routes = Some(routes);
+        self
     }
 }
 

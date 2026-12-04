@@ -985,6 +985,7 @@ pub(crate) async fn import(
             permission: state.shared.config.permission,
             approvals: state.shared.config.approvals,
             accept_directory: crate::workspace::judge_directory,
+            accept_session_directory: crate::workspace::judge_session_directory,
         })
         // A planner refusal carries no provider text, so the relay flag has nothing to decide.
         .map_err(|error| ProblemDetail::for_error(&error, false))?;

@@ -389,6 +389,7 @@ pub(crate) async fn run_interactive(
             memory_inline_max_bytes: config.memory_inline_max_bytes,
             completer,
             store: store.clone(),
+            shared: shared.clone(),
             agent: shared_agent.clone(),
             cancel: cancel.clone(),
             send_class: inbox_class(config.send_class),
@@ -412,6 +413,7 @@ pub(crate) async fn run_interactive(
             configured_profiles: config.profile_summaries.clone(),
             schedule: config.schedule.clone(),
             store: store.clone(),
+            shared: shared.clone(),
             agent: shared_agent.clone(),
             running_subagents: shared.running_subagents.clone(),
             cancel: cancel.clone(),
@@ -573,9 +575,6 @@ pub(crate) async fn run_interactive(
                 {
                     tracing::warn!("{error}");
                 }
-            }
-            HostEvent::CwdChanged { session, path } => {
-                record_session_cwd(&store, session.get(), &path).await;
             }
             HostEvent::Wake => {
                 // Sampled ahead of the drain, so a stop of a turn it opens is seen below.

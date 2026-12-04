@@ -23,12 +23,13 @@ use crate::permission::Permission;
 
 /// The wire version. One exact-version bump carries the coordinated wire changes: the
 /// READY/permit/ACK command handshake with its operation identifier, typed export sources,
-/// the shared budget table, mount roots that carry the file identity the guest verifies, and
-/// anything that changes what a request may carry. There is no legacy fallback: an installed
-/// runner that speaks any other version is refused before a request is written, never trusted
-/// to mix shapes with this one, so a provisioned runner that predates a change fails closed
-/// rather than executing under rules it does not know.
-pub(crate) const VERSION: u32 = 3;
+/// the shared budget table, mount roots that carry the file identity the guest verifies, the
+/// typed directory-admission request, the typed runner-side copy, and anything that changes
+/// what a request may carry. There is no legacy fallback: an installed runner that speaks any
+/// other version is refused before a request is written, never trusted to mix shapes with this
+/// one, so a provisioned runner that predates a change fails closed rather than executing under
+/// rules it does not know.
+pub(crate) const VERSION: u32 = 5;
 /// Hello precedes the request so an unrelated installed executable never receives it.
 pub(crate) fn hello() -> String {
     format!("MEKA-RUNNER {VERSION}\n")
@@ -437,7 +438,8 @@ impl ExportSource {
 /// opens every directory itself, refuses anything but a regular file or a real directory, and
 /// streams what it read. `stage` copies one guest source tree into the request's scratch
 /// workspace, `upload` receives a snapshot the host read under its own read fence, `export` reads
-/// the named sources back out, and `remove_scratch` deletes the workspace the request names.
+/// the named sources back out, `copy` publishes one named source under one named destination
+/// inside the guest itself, and `remove_scratch` deletes the workspace the request names.
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Transfer {
@@ -450,6 +452,17 @@ pub(crate) enum Transfer {
     Upload,
     /// Read `sources` back, each a typed root of this request and validated components beneath it.
     Export { sources: Vec<ExportSource> },
+    /// Copy one file the request names to one destination the request names, both typed roots of
+    /// this request with validated components beneath them, without the bytes leaving the guest.
+    /// The runner resolves and opens both ends beneath roots it opened itself, creates the
+    /// destination under the same no-replace rule a host-side publication holds, and reports the
+    /// digest and size of the bytes it actually wrote. This is what an export whose destination
+    /// is the guest's own filesystem runs: the copy happens under the runner's own admission and
+    /// its publication guarantees hold in the guest, so such an export works at `workspace`.
+    Copy {
+        source: ExportSource,
+        destination: ExportSource,
+    },
     /// Remove the scratch workspace the request names. Only the runner's own workspace id is
     /// accepted, and a missing workspace is already removed.
     RemoveScratch,
@@ -476,12 +489,14 @@ impl<'de> serde::Deserialize<'de> for Transfer {
             "stage" => &["kind", "source"],
             "upload" => &["kind"],
             "export" => &["kind", "sources"],
+            "copy" => &["kind", "source", "destination"],
             "remove_scratch" => &["kind"],
             other => {
                 return Err(D::Error::unknown_variant(other, &[
                     "stage",
                     "upload",
                     "export",
+                    "copy",
                     "remove_scratch",
                 ]));
             }
@@ -507,6 +522,23 @@ impl<'de> serde::Deserialize<'de> for Transfer {
                     <Vec<ExportSource> as serde::Deserialize>::deserialize(sources.clone())
                         .map_err(D::Error::custom)?;
                 Ok(Self::Export { sources })
+            }
+            "copy" => {
+                let source = object
+                    .get("source")
+                    .ok_or_else(|| D::Error::missing_field("source"))?;
+                let source = <ExportSource as serde::Deserialize>::deserialize(source.clone())
+                    .map_err(D::Error::custom)?;
+                let destination = object
+                    .get("destination")
+                    .ok_or_else(|| D::Error::missing_field("destination"))?;
+                let destination =
+                    <ExportSource as serde::Deserialize>::deserialize(destination.clone())
+                        .map_err(D::Error::custom)?;
+                Ok(Self::Copy {
+                    source,
+                    destination,
+                })
             }
             _ => Ok(Self::RemoveScratch),
         }
@@ -555,6 +587,29 @@ impl Transfer {
                     ensure!(
                         !scratch.create,
                         "an export does not create its scratch workspace"
+                    );
+                }
+            }
+            Transfer::Copy {
+                source,
+                destination,
+            } => {
+                source.validate()?;
+                destination.validate()?;
+                ensure!(
+                    !destination.relative.is_empty(),
+                    "a copy destination names one file beneath its root"
+                );
+                ensure!(
+                    scratch.is_some()
+                        || (source.root != ExportRoot::Scratch
+                            && destination.root != ExportRoot::Scratch),
+                    "a scratch copy names its scratch workspace"
+                );
+                if let Some(scratch) = scratch {
+                    ensure!(
+                        !scratch.create,
+                        "a copy does not create its scratch workspace"
                     );
                 }
             }
@@ -679,6 +734,10 @@ pub(crate) enum Frame {
     /// The guest proved its sandbox and waits for the host's start permit. It precedes `started`
     /// and every output frame of that command.
     Ready { op: String },
+    /// The directory a directory-admission request named passed the runner's own directory
+    /// admission: the whole success answer of that request, followed by `done`. Its absence with
+    /// a clean-looking exit is not admission.
+    Admitted { op: String },
     /// The command sandbox started the shell: the acknowledgement that a permit became an observed
     /// start. It precedes every output frame of that command.
     Started { op: String },
@@ -768,6 +827,7 @@ impl Frame {
                 );
             }
             Frame::Ready { op }
+            | Frame::Admitted { op }
             | Frame::Started { op }
             | Frame::Stopped { op, .. }
             | Frame::Done { op } => {
@@ -892,6 +952,9 @@ pub(crate) struct TransferReader {
     delivered: std::collections::HashSet<(usize, String)>,
     expected: usize,
     streamed: usize,
+    /// Whether the response streams file bytes after its manifest. An export does; a copy reports
+    /// only what it wrote and carries no `File` frames.
+    streams: bool,
     /// Payload bytes accepted across the whole response, so one transfer cannot grow past the
     /// aggregate budget by carrying more files than any one of them may hold.
     payload_bytes: u64,
@@ -909,8 +972,19 @@ struct Payload {
 
 #[cfg(windows)]
 impl TransferReader {
-    /// A reader for the response to the operation `op`, which every control frame must echo.
+    /// A reader for the response to the operation `op`, which every control frame must echo. The
+    /// response streams each file's bytes after its manifest.
     pub(crate) fn new(op: &str) -> Self {
+        Self::for_response(op, true)
+    }
+
+    /// A reader for a report-only response to the operation `op`: the manifest reports what the
+    /// runner wrote and nothing else follows it, so no `File` frame is accepted.
+    pub(crate) fn report(op: &str) -> Self {
+        Self::for_response(op, false)
+    }
+
+    fn for_response(op: &str, streams: bool) -> Self {
         Self {
             op: op.to_owned(),
             buffer: Vec::new(),
@@ -920,6 +994,7 @@ impl TransferReader {
             delivered: std::collections::HashSet::new(),
             expected: 0,
             streamed: 0,
+            streams,
             payload_bytes: 0,
             done: false,
             payload: None,
@@ -1020,9 +1095,10 @@ impl TransferReader {
                 );
                 self.manifest = true;
                 self.roots = roots.len();
-                // A stage response copies for the runner and names no source root; only an
-                // export streams file bytes after its manifest.
-                self.expected = if roots.is_empty() {
+                // A stage response copies for the runner and names no source root; an export
+                // names its roots and streams every file's bytes after its manifest; a copy
+                // names its roots and only reports what it wrote, carrying no file bytes.
+                self.expected = if roots.is_empty() || !self.streams {
                     0
                 } else {
                     entries.iter().filter(|entry| !entry.directory).count()
@@ -1056,6 +1132,10 @@ impl TransferReader {
                 modified_nanos,
                 digest,
             } => {
+                ensure!(
+                    self.streams,
+                    "a report-only transfer response carries no file bytes"
+                );
                 ensure!(self.manifest, "a transfer file arrived before its manifest");
                 ensure!(
                     self.payload.is_none(),
@@ -1108,6 +1188,7 @@ impl TransferReader {
                 }
             }
             Frame::Ready { .. }
+            | Frame::Admitted { .. }
             | Frame::Started { .. }
             | Frame::Stopped { .. }
             | Frame::Output { .. } => {
@@ -1278,6 +1359,14 @@ pub(crate) struct Request {
     pub(crate) scratch: Option<Scratch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) transfer: Option<Transfer>,
+    /// Set on a directory-admission request: the guest admits `working_directory` through the
+    /// runner's own directory admission and answers `Admitted`, executing nothing. The one
+    /// preflight of a directory a session is about to commit to, sharing the check every mount of
+    /// a real request runs, so what a client can list and what the runner will admit are never
+    /// confused. The candidate is one workspace grant of the target the request was built from;
+    /// nothing else rides the request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) admit: bool,
 }
 
 impl Request {
@@ -1308,8 +1397,32 @@ impl Request {
             self.script.len() <= SCRIPT_BYTES && !self.script.contains('\0'),
             "invalid subshell script"
         );
-        match &self.transfer {
-            Some(transfer) => {
+        ensure!(
+            !(self.admit && self.transfer.is_some()),
+            "a directory-admission request carries no transfer"
+        );
+        match (&self.transfer, self.admit) {
+            // The `admit` and transfer exclusivity is ensured above, so a transfer here is a
+            // scriptless transfer request.
+            (_, true) => {
+                ensure!(
+                    self.script.is_empty(),
+                    "a directory-admission request carries no script"
+                );
+                ensure!(
+                    self.workspace.is_empty() && self.readable.is_empty(),
+                    "a directory-admission request carries no mounts"
+                );
+                ensure!(
+                    self.scratch.is_none(),
+                    "a directory-admission request carries no scratch workspace"
+                );
+                ensure!(
+                    matches!(self.working_directory, MountRoot::Guest(_)),
+                    "a directory-admission request names a guest directory"
+                );
+            }
+            (Some(transfer), false) => {
                 ensure!(
                     self.script.is_empty(),
                     "a transfer request carries no script"
@@ -1325,7 +1438,7 @@ impl Request {
                 );
                 transfer.validate(self.scratch.as_ref())?;
             }
-            None => ensure!(
+            (None, false) => ensure!(
                 !self.script.trim().is_empty(),
                 "missing or invalid subshell script"
             ),
@@ -1798,9 +1911,36 @@ impl Target {
                 create: scratch.create,
             }),
             transfer,
+            admit: false,
         };
         request.validate()?;
         Ok((request, identities))
+    }
+
+    /// The narrow directory-admission request for one candidate grant: the guest runs the
+    /// runner's own directory admission on the path and answers `Admitted`, executing nothing and
+    /// mounting nothing. What a session's working-directory move asks before it commits, so the
+    /// check a real request re-runs per mount is also the one that decides the commit.
+    pub(crate) fn admission_request(&self, path: &str, budget: Duration) -> Result<Request> {
+        ensure!(
+            self.workspace.iter().any(|root| root == path),
+            "the directory-admission candidate must be a WSL workspace grant: {path:?}"
+        );
+        let request = Request {
+            version: VERSION,
+            op: new_op(),
+            access: Permission::Read,
+            working_directory: MountRoot::Guest(PathBuf::from(path)),
+            workspace: Vec::new(),
+            readable: Vec::new(),
+            timeout_ms: budget.as_millis() as u64,
+            script: String::new(),
+            scratch: None,
+            transfer: None,
+            admit: true,
+        };
+        request.validate()?;
+        Ok(request)
     }
 
     /// Admit the mounts a scratch call adds on top of its own workspace. The staged copy is the
@@ -1934,7 +2074,6 @@ pub(crate) struct Handle {
     workspace: Vec<String>,
     readable: Vec<String>,
     read_only: bool,
-    opened_level: Permission,
     scratch: Option<ScratchState>,
     cancel: tokio_util::sync::CancellationToken,
     /// Open for new work until a close removes the handle from the registry. A call that looks a
@@ -1990,10 +2129,6 @@ pub(crate) struct BaselineEntry {
 impl Handle {
     /// Pin one admitted scope. The scope's shape is checked by [`Handles::open`]'s caller through
     /// [`Target::admit`] before it gets here.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one pinned scope, set once at open"
-    )]
     pub(crate) fn new(
         target: Arc<Target>,
         session: Option<uuid::Uuid>,
@@ -2001,7 +2136,6 @@ impl Handle {
         workspace: Vec<String>,
         readable: Vec<String>,
         read_only: bool,
-        opened_level: Permission,
     ) -> Self {
         Self {
             target,
@@ -2010,7 +2144,6 @@ impl Handle {
             workspace,
             readable,
             read_only,
-            opened_level,
             scratch: None,
             cancel: tokio_util::sync::CancellationToken::new(),
             state: std::sync::Mutex::new(HandleState {
@@ -2064,12 +2197,6 @@ impl Handle {
             described.push_str(&format!(" /references/{index}: {path}."));
         }
         described
-    }
-
-    /// The level a call under this handle runs at: the level the handle was opened at, narrowed to
-    /// what the session permits now.
-    pub(crate) fn effective_level(&self, current: Permission) -> Permission {
-        self.opened_level.greatest_within_both(current)
     }
 
     /// Whether `path`, in the spelling its kind uses, is within the admitted scope.
@@ -2174,7 +2301,7 @@ impl Handle {
                 }),
                 transfer: None,
             },
-            self.effective_level(current),
+            current,
         )
     }
 
@@ -2202,7 +2329,7 @@ impl Handle {
                 }),
                 transfer: Some(transfer),
             },
-            self.effective_level(current),
+            current,
         )
     }
 
@@ -2349,6 +2476,32 @@ impl Handles {
         handle.end_operations();
         handle.cancel.cancel();
         Ok(handle)
+    }
+
+    /// How many calls the open handles are running right now: what a working-directory move
+    /// refuses to overtake. A move that finds any asks the user to stop the work first; idle
+    /// handles are not work holding the scope, and are retired by [`Self::invalidate_all`] when
+    /// the move publishes.
+    pub(crate) fn outstanding(&self) -> usize {
+        crate::sync::lock(&self.inner)
+            .values()
+            .map(|handle| handle.outstanding())
+            .sum()
+    }
+
+    /// Invalidate every open handle at once: the scope change retires the generation that opened
+    /// them, so a name the model still carries comes back as the refusal it should. The caller has
+    /// already barred new starts and verified nothing is running, so each handle is idle; each
+    /// still takes the close teardown (no new work, its cancellation fired) as its name goes.
+    pub(crate) fn invalidate_all(&self) {
+        let handles: Vec<Arc<Handle>> = crate::sync::lock(&self.inner)
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect();
+        for handle in handles {
+            handle.end_operations();
+            handle.cancel.cancel();
+        }
     }
 }
 
@@ -3199,7 +3352,7 @@ mod tests {
         Arc::new(target(&[root(r"\\wsl.localhost\Test Linux\home\Project")], &[]).unwrap())
     }
 
-    fn handle(target: &Arc<Target>, opened: Permission) -> Handle {
+    fn handle(target: &Arc<Target>) -> Handle {
         Handle::new(
             Arc::clone(target),
             None,
@@ -3207,33 +3360,48 @@ mod tests {
             Vec::new(),
             Vec::new(),
             false,
-            opened,
         )
     }
 
-    /// The level a call runs at is the level the handle was opened at narrowed to the session's
-    /// level now: a downgrade narrows an open handle, and an upgrade never widens one.
+    /// A call runs at the session's level now, in both directions: a rise widens the mounts of an
+    /// open handle and a drop narrows them at once, so the scope's "Access: the session's level"
+    /// is what a call meets. Only `read_only` holds the mounts below the session.
     #[test]
-    fn a_handle_narrows_to_the_session_level_but_an_upgrade_does_not_widen_it() {
+    fn a_handle_mounts_at_the_session_level_now() {
         let target = pinned_target();
-        let pinned_read = handle(&target, Permission::Read);
-        let pinned_write = handle(&target, Permission::Workspace);
+        let opened = handle(&target);
+        let (request, _proofs) = opened
+            .request("pwd".into(), 1000, Permission::Workspace)
+            .unwrap();
         assert_eq!(
-            pinned_read.effective_level(Permission::Unrestricted),
-            Permission::Read
+            request.access,
+            Permission::Workspace,
+            "a rise after the open mounts writable"
         );
+        let (request, _proofs) = opened
+            .request("pwd".into(), 1000, Permission::Read)
+            .unwrap();
         assert_eq!(
-            pinned_write.effective_level(Permission::Unrestricted),
-            Permission::Workspace
+            request.access,
+            Permission::Read,
+            "a drop narrows an open handle at once"
         );
-        assert_eq!(
-            pinned_write.effective_level(Permission::Read),
-            Permission::Read
+        let read_only = Handle::new(
+            Arc::clone(&target),
+            None,
+            "/home/Project".into(),
+            Vec::new(),
+            Vec::new(),
+            true,
         );
-        let (request, _proofs) = pinned_read
+        let (request, _proofs) = read_only
             .request("pwd".into(), 1000, Permission::Unrestricted)
             .unwrap();
-        assert_eq!(request.access, Permission::Read);
+        assert_eq!(
+            request.access,
+            Permission::Read,
+            "`read_only` holds the mounts below the session"
+        );
     }
 
     /// Authority is re-admitted when it is used: a scope the grants never admitted must be refused
@@ -3248,7 +3416,6 @@ mod tests {
             Vec::new(),
             Vec::new(),
             false,
-            Permission::Workspace,
         );
         assert!(
             smuggled
@@ -3277,7 +3444,6 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     false,
-                    Permission::Workspace,
                 ),
             )
         };
@@ -3659,6 +3825,55 @@ mod tests {
         assert!(!mask_covers(&mask, &at(&["other", "Roaming", "meka"])));
     }
 
+    /// The typed directory-admission request is its own shape: one candidate guest directory, and
+    /// nothing else riding it — no script, no mounts, no transfer, no scratch.
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_admission_request_carries_only_its_candidate() {
+        let target =
+            target(&[root(r"\\wsl.localhost\Test Linux\home\dev\project")], &[]).expect("target");
+        let request = target
+            .admission_request("/home/dev/project", Duration::from_secs(20))
+            .expect("request");
+        assert!(request.admit);
+        assert!(matches!(
+            &request.working_directory,
+            MountRoot::Guest(path) if path == std::path::Path::new("/home/dev/project")
+        ));
+        assert!(request.script.is_empty());
+        assert!(request.workspace.is_empty() && request.readable.is_empty());
+        assert!(request.transfer.is_none() && request.scratch.is_none());
+        request.validate().expect("valid shape");
+        // The candidate must be one of the target's workspace grants: a preflight proves nothing
+        // about a directory outside the scope the session would run under.
+        assert!(
+            target
+                .admission_request("/home/other", Duration::from_secs(20))
+                .is_err()
+        );
+    }
+
+    /// What a directory-admission request refuses to carry, stated on the wire both sides judge.
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_admission_request_refuses_a_rider() {
+        let target =
+            target(&[root(r"\\wsl.localhost\Test Linux\home\dev\project")], &[]).expect("target");
+        let mut request = target
+            .admission_request("/home/dev/project", Duration::from_secs(20))
+            .expect("request");
+        request.transfer = Some(Transfer::Upload);
+        assert!(
+            request.validate().is_err(),
+            "no transfer rides an admission"
+        );
+        let mut request = target
+            .admission_request("/home/dev/project", Duration::from_secs(20))
+            .expect("request");
+        request.script = ":".to_string();
+        assert!(request.validate().is_err(), "an admission runs no script");
+    }
+
     /// One request around a transfer, so each shape is judged the way the wire judges it.
     fn transfer_request(transfer: Transfer, scratch: Option<Scratch>, script: &str) -> Request {
         let working_directory = match &scratch {
@@ -3676,6 +3891,7 @@ mod tests {
             script: script.to_owned(),
             scratch,
             transfer: Some(transfer),
+            admit: false,
         }
     }
 
@@ -3861,6 +4077,190 @@ mod tests {
                 r#"{"root":{"mounted":0},"relative":["src"],"path":"/etc"}"#
             )
             .is_err()
+        );
+    }
+
+    /// A copy names one typed source and one typed destination, each a root of this request with
+    /// validated components beneath it. The destination's final component is the name the runner
+    /// creates, so it is never empty; the scratch rules are the export's own.
+    #[test]
+    fn a_copy_names_one_typed_source_and_one_typed_destination() {
+        let source = ExportSource {
+            root: ExportRoot::Mounted(0),
+            relative: vec!["src".to_owned(), "main.rs".to_owned()],
+        };
+        let destination = ExportSource {
+            root: ExportRoot::Mounted(0),
+            relative: vec!["out".to_owned(), "main.rs".to_owned()],
+        };
+        let copy = Transfer::Copy {
+            source: source.clone(),
+            destination: destination.clone(),
+        };
+        // The wire shape round-trips: what one side encodes, the other reads back unchanged.
+        let encoded = serde_json::to_value(&copy).expect("encoded");
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "kind": "copy",
+                "source": {"root": {"mounted": 0}, "relative": ["src", "main.rs"]},
+                "destination": {"root": {"mounted": 0}, "relative": ["out", "main.rs"]},
+            })
+        );
+        let decoded: Transfer = serde_json::from_value(encoded).expect("decoded");
+        assert!(
+            matches!(&decoded, Transfer::Copy { source: read, destination: written }
+                if *read == source && *written == destination),
+            "{decoded:?}"
+        );
+        let request = transfer_request(decoded, None, "");
+        assert!(request.validate().is_ok(), "{:?}", request.validate());
+        // A field the receiving side does not understand is never silently dropped.
+        assert!(
+            serde_json::from_str::<Transfer>(
+                r#"{"kind":"copy","source":{"root":{"mounted":0},"relative":["a"]},"destination":{"root":{"mounted":0},"relative":["b"]},"extra":1}"#
+            )
+            .is_err()
+        );
+
+        // The destination names one file beneath its root, never the root itself.
+        let root_only = Transfer::Copy {
+            source: source.clone(),
+            destination: ExportSource {
+                root: ExportRoot::Mounted(0),
+                relative: Vec::new(),
+            },
+        };
+        assert!(transfer_request(root_only, None, "").validate().is_err());
+
+        // The exclusivity its siblings carry: a transfer is scriptless and runs at workspace
+        // access, and a scratch root needs the request's own scratch workspace.
+        let mut with_script = transfer_request(
+            Transfer::Copy {
+                source: source.clone(),
+                destination: destination.clone(),
+            },
+            None,
+            "",
+        );
+        with_script.script = "echo hi".into();
+        assert!(with_script.validate().is_err());
+        let mut read_level = transfer_request(
+            Transfer::Copy {
+                source: source.clone(),
+                destination: destination.clone(),
+            },
+            None,
+            "",
+        );
+        read_level.access = Permission::Read;
+        assert!(read_level.validate().is_err());
+        let scratch_source = Transfer::Copy {
+            source: ExportSource {
+                root: ExportRoot::Scratch,
+                relative: vec!["a".to_owned()],
+            },
+            destination: destination.clone(),
+        };
+        assert!(
+            transfer_request(scratch_source, None, "")
+                .validate()
+                .is_err()
+        );
+
+        // A copy moves files inside the guest; it never creates the workspace it may name.
+        let mut creating = transfer_request(
+            Transfer::Copy {
+                source: source.clone(),
+                destination: ExportSource {
+                    root: ExportRoot::Scratch,
+                    relative: vec!["b".to_owned()],
+                },
+            },
+            Some(stage_scratch()),
+            "",
+        );
+        assert!(creating.validate().is_err());
+        creating.scratch = Some(Scratch {
+            create: false,
+            ..stage_scratch()
+        });
+        creating.working_directory = MountRoot::Guest(
+            creating
+                .scratch
+                .as_ref()
+                .map(|scratch| scratch.path.clone())
+                .unwrap_or_default(),
+        );
+        assert!(creating.validate().is_ok(), "{:?}", creating.validate());
+    }
+
+    /// A copy's answer reports the digest and size of the bytes it wrote in the manifest shape an
+    /// export answers with, and carries no file bytes: a report-only reader takes the manifest and
+    /// the done, refuses the file frames a streaming response would follow its manifest with, and
+    /// a streaming reader refuses the report.
+    #[tokio::test]
+    async fn a_copy_response_reports_its_copy_without_file_bytes() {
+        use sha2::Digest as _;
+
+        let op = new_op();
+        let payload = b"hello";
+        let digest: [u8; 32] = sha2::Sha256::digest(payload).into();
+        let entry = TransferEntry {
+            root: 0,
+            path: "main.rs".into(),
+            len: payload.len() as u64,
+            modified_secs: 1_700_000_000,
+            modified_nanos: 123_456_700,
+            digest: digest_hex(&digest),
+            directory: false,
+        };
+        let manifest = Frame::Manifest {
+            op: op.clone(),
+            roots: vec![TransferRoot {
+                source: ExportSource {
+                    root: ExportRoot::Mounted(0),
+                    relative: vec!["src".to_owned(), "main.rs".to_owned()],
+                },
+                name: "main.rs".into(),
+                directory: false,
+            }],
+            entries: vec![entry.clone()],
+        };
+        let report = || {
+            let mut response = manifest.encode().expect("manifest");
+            response.extend(Frame::Done { op: op.clone() }.encode().expect("done"));
+            response
+        };
+        let mut reader = TransferReader::report(&op);
+        let mut visitor = ManifestOnly::default();
+        reader
+            .push(&report(), &mut visitor)
+            .await
+            .expect("a report-only response");
+        reader.finish().expect("finished");
+        assert_eq!(visitor.entries, vec![entry.clone()]);
+
+        // A file frame in a report-only response is refused: a copy carries no bytes.
+        let mut streamed = manifest.encode().expect("manifest");
+        streamed.extend(entry.frame().encode().expect("file"));
+        streamed.extend_from_slice(payload);
+        streamed.extend(Frame::Done { op: op.clone() }.encode().expect("done"));
+        let mut reader = TransferReader::report(&op);
+        assert!(
+            reader
+                .push(&streamed, &mut ManifestOnly::default())
+                .await
+                .is_err()
+        );
+
+        // And a streaming reader refuses the report: a response that names a file delivers it.
+        let mut reader = TransferReader::new(&op);
+        assert!(
+            reader
+                .push(&report(), &mut ManifestOnly::default())
+                .await
+                .is_err()
         );
     }
 
@@ -4269,7 +4669,6 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     false,
-                    Permission::Workspace,
                 ),
             )
         };

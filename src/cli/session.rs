@@ -645,6 +645,7 @@ pub(crate) async fn import_session(
         permission: config.permission,
         approvals: config.approvals,
         accept_directory: crate::workspace::judge_directory,
+        accept_session_directory: crate::workspace::judge_session_directory,
     })?;
     let count = records.len();
     store.import_sessions(records, blobs).await?;

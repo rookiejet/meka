@@ -171,12 +171,6 @@ pub(crate) enum HostEvent {
         session: crate::session::SharedSessionId,
         approvals: bool,
     },
-    /// The user moved the working directory of `session`, as for [`Self::PermissionChanged`],
-    /// which is where the next resume opens and where a scheduled tool gate is re-checked.
-    CwdChanged {
-        session: crate::session::SharedSessionId,
-        path: std::path::PathBuf,
-    },
     /// Leave. `interrupted` marks the ladder's third press, which exits 130 as an interrupted run
     /// does, after the same teardown as any other exit.
     Exit {

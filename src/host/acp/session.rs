@@ -806,7 +806,11 @@ pub(super) async fn handle_fork_session(
         Err(error) => return responder.respond_with_error(error),
     };
 
-    let cwd = match crate::workspace::accept_cwd(&request.cwd) {
+    // A creation door, as `session/new` is: the fork always overrides the directory, so the
+    // request's spelling is prepared — the one acceptor, the managed WSL rules, and for a WSL
+    // directory the bounded runner preflight — before the copy's row exists.
+    let cwd = match crate::host::prepare_working_directory(&state.shared.config, &request.cwd).await
+    {
         Ok(cwd) => cwd,
         Err(error) => return responder.respond_with_error(acp_error_for(&error, false)),
     };

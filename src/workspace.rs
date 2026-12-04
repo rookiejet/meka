@@ -1056,20 +1056,24 @@ const NOT_UNICODE: &str = "resolves to a path that is not valid Unicode";
 /// One definition because the working directory is the writable boundary at `workspace` and the
 /// directory a scheduled gate is re-checked in, and each door once judged it with its own subset of
 /// these checks and recorded its own spelling.
+///
+/// A WSL share is classified here before any native resolution touches it: the guest components
+/// keep their exact case and spelling, the one recorded form is `\\wsl.localhost\<distro>\…`, and
+/// nothing follows a share alias, symlink or Windows normalization into a different guest path.
+/// Whether this managed kind of directory is enabled at all is the configuration's answer
+/// (`ResolvedConfig::check_wsl_working_directory`, asked beside this by
+/// `host::assembly::prepare_working_directory`); the presence of
+/// a spelling in a session record is never a grant.
 pub(crate) fn accept_cwd(path: &Path) -> crate::error::Result<PathBuf> {
-    judge_directory(path).map_err(|reason| {
+    judge_session_directory(path).map_err(|reason| {
         crate::error::MekaError::Usage(format!("working directory '{}' {reason}", path.display()))
     })
 }
 
-/// Whether `path` names a directory that is there and that [`is_unicode`] holds for, and its
-/// canonical spelling when it does; the failure is the reason, worded to follow the path, so each
-/// door prefixes its own noun.
-///
-/// What [`accept_cwd`] asks of a working directory, [`accept_worker_scope`] of every directory a
-/// sub-agent holds and an import of every directory an archive names, so a list entry is judged
-/// in the words a working directory is.
-pub(crate) fn judge_directory(path: &Path) -> Result<PathBuf, String> {
+/// The shared front of [`judge_session_directory`] and [`judge_directory`]: an absolute, NUL-free
+/// path in, and nothing about the filesystem yet, since a WSL spelling is judged before native
+/// canonicalization and never through it.
+fn judge_shape(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("is not an absolute path".to_string());
     }
@@ -1078,6 +1082,31 @@ pub(crate) fn judge_directory(path: &Path) -> Result<PathBuf, String> {
     if path.as_os_str().to_string_lossy().contains('\0') {
         return Err("contains a NUL byte".to_string());
     }
+    Ok(())
+}
+
+/// Whether `path` names a working directory that is there and that [`is_unicode`] holds for, and
+/// its canonical spelling when it does; the failure is the reason, worded to follow the path, so
+/// each door prefixes its own noun.
+///
+/// A WSL share never reaches native canonicalization: `WslDirectory` is the one classifier, its
+/// canonical `\\wsl.localhost\<distro>\…` spelling is the recorded one, and existence is not asked
+/// of the share here. Listing the directory proves nothing about what the runner will admit, and
+/// following Windows resolution could land in a different guest path than the one named.
+pub(crate) fn judge_session_directory(path: &Path) -> Result<PathBuf, String> {
+    judge_shape(path)?;
+    match crate::paths::WslDirectory::from_run_directory(path) {
+        Ok(Some(directory)) => return Ok(wsl_spelling(&directory)),
+        Err(reason) => return Err(reason.to_string()),
+        Ok(None) => {}
+    }
+    judge_native_directory(path)
+}
+
+/// What [`accept_cwd`] asks of a working directory once it is known not to be a WSL share: the
+/// directory is there, is a directory, and [`is_unicode`] holds for it; its canonical spelling
+/// comes back.
+fn judge_native_directory(path: &Path) -> Result<PathBuf, String> {
     let canonical = match std::fs::canonicalize(path) {
         Ok(canonical) => strip_verbatim(canonical),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1092,6 +1121,38 @@ pub(crate) fn judge_directory(path: &Path) -> Result<PathBuf, String> {
         return Err(NOT_UNICODE.to_string());
     }
     Ok(canonical)
+}
+
+/// The recorded spelling of a classified WSL directory: the one `\\wsl.localhost\<distro>\…` form
+/// the row persists and every surface re-validates on use.
+pub(crate) fn wsl_spelling(directory: &crate::paths::WslDirectory) -> PathBuf {
+    PathBuf::from(directory.to_string())
+}
+
+/// Whether `path` names a directory that is there and that [`is_unicode`] holds for, and its
+/// canonical spelling when it does; the failure is the reason, worded to follow the path, so each
+/// door prefixes its own noun.
+///
+/// What [`accept_cwd`] asks of a working directory, [`accept_worker_scope`] of every directory a
+/// sub-agent holds and an import of every directory an archive names, so a list entry is judged
+/// in the words a working directory is. A WSL spelling is refused here rather than resolved: this
+/// is the rule for surfaces that grant native directories, and a WSL share must not silently
+/// become one. The managed kind reaches a session only through [`accept_cwd`] and the
+/// configuration's own rule.
+pub(crate) fn judge_directory(path: &Path) -> Result<PathBuf, String> {
+    judge_shape(path)?;
+    match crate::paths::WslDirectory::from_run_directory(path) {
+        Ok(Some(_)) => {
+            return Err(
+                "names a WSL directory, which this surface does not grant; a WSL working \
+                 directory is set through the working-directory setting"
+                    .to_string(),
+            );
+        }
+        Err(reason) => return Err(reason.to_string()),
+        Ok(None) => {}
+    }
+    judge_native_directory(path)
 }
 
 /// Where Meka was launched, which a new session of the screen or of a one-shot run opens in and a

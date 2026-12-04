@@ -3985,6 +3985,14 @@ impl ResolvedConfig {
     /// Resolve the optional managed target from this run's directory grants: the explicit Linux
     /// ones, the working directory, and any native workspace directory the runner can resolve as
     /// a Windows-backed guest view.
+    ///
+    /// A WSL working directory resolves to one Linux-native grant — the exact POSIX path the
+    /// runner admits — never to a Windows-backed one. Stored history is not authority: a spelling
+    /// the effective configuration does not admit ([`Self::check_wsl_working_directory`]) grants
+    /// nothing and warns, so a resumed or reattached session opens with its history readable and
+    /// its execution refused instead of the open failing. The doors that commit a new or changed
+    /// directory hold the same rule strictly, through
+    /// `host::assembly::prepare_working_directory`.
     #[cfg(windows)]
     pub(crate) fn managed_wsl(
         &self,
@@ -3993,6 +4001,23 @@ impl ResolvedConfig {
         use crate::error::MekaError;
 
         let grants = &self.request.wsl_directories;
+        let mut wsl_cwd: Option<WslDirectory> = None;
+        if let Some(cwd) = working_directory {
+            match WslDirectory::from_run_directory(cwd) {
+                Ok(Some(directory)) => match self.check_wsl_working_directory(&directory) {
+                    Ok(()) => wsl_cwd = Some(directory),
+                    Err(reason) => tracing::warn!(
+                        "the working directory {cwd:?} is not admitted ({reason}); it grants \
+                         nothing"
+                    ),
+                },
+                Err(reason) => tracing::warn!(
+                    "the working directory {cwd:?} is not a valid WSL spelling ({reason}); it \
+                     grants nothing"
+                ),
+                Ok(None) => {}
+            }
+        }
         // A native workspace directory the runner can resolve becomes a Windows-backed guest
         // grant, as does the working directory the session runs in. What cannot name a
         // drive-absolute path keeps its native meaning alone, so nothing that was only ever a
@@ -4009,25 +4034,29 @@ impl ResolvedConfig {
             windows.push(cwd);
         }
         if grants.is_empty() {
-            // A derived grant is convenience, never a reason to refuse a run: without the managed
-            // target or the sandbox, and for a served session whose `[serve].command_targets` does
-            // not name `wsl`, it simply does not exist and the directory keeps its native meaning
-            // alone.
+            // A derived native grant is convenience, never a reason to refuse a run: without the
+            // managed target or the sandbox, and for a served session whose
+            // `[serve].command_targets` does not name `wsl`, it simply does not exist and the
+            // directory keeps its native meaning alone. A WSL working directory is not that case:
+            // it is the grant the session was admitted for, and
+            // [`Self::check_wsl_working_directory`] has already held it to the managed target's
+            // rules.
             let held = !self.request.profile_named_per_session
                 || self.serve_command_targets()?.contains(&CommandTarget::Wsl);
-            if windows.is_empty() || !self.sandbox || !held {
+            if wsl_cwd.is_none() && (windows.is_empty() || !self.sandbox || !held) {
                 return Ok(None);
             }
             let Some(target) = self.wsl_target.as_ref() else {
                 return Ok(None);
             };
+            let cwd_grant: Vec<WslDirectory> = wsl_cwd.iter().cloned().collect();
             return crate::subshell::Target::from_grants(
                 &target.distribution,
                 target
                     .runner
                     .as_deref()
                     .unwrap_or(crate::subshell::DEFAULT_RUNNER),
-                &[],
+                &cwd_grant,
                 &[],
                 &windows,
             )
@@ -4047,18 +4076,112 @@ impl ResolvedConfig {
         let target = self.wsl_target.as_ref().ok_or_else(|| {
             MekaError::Config("WSL directory flags require a managed WSL execution target in `[shell.wsl]`; they are not native Windows workspace roots".to_string())
         })?;
+        let mut workspace = grants.workspace.clone();
+        workspace.extend(wsl_cwd);
         crate::subshell::Target::from_grants(
             &target.distribution,
             target
                 .runner
                 .as_deref()
                 .unwrap_or(crate::subshell::DEFAULT_RUNNER),
-            &grants.workspace,
+            &workspace,
             &grants.readable,
             &windows,
         )
         .map(Some)
         .map_err(|error| MekaError::Config(error.to_string()))
+    }
+
+    /// Whether the effective configuration admits `directory` as a session's working directory,
+    /// and why not when it does not: the managed target must be enabled (`[shell.wsl]` naming the
+    /// distribution, the sandbox on, and a served process holding `wsl` in
+    /// `[serve].command_targets`), the directory must be in the configured distribution — the
+    /// comparison is against that name, never a case-folded or normalized guess — and it must
+    /// construct the one Linux-native grant this build resolves.
+    ///
+    /// Asked strictly by `host::assembly::prepare_working_directory` before a door commits a
+    /// directory, and by [`Self::managed_wsl`] as the re-admission of a stored one, where a
+    /// refusal drops the grant instead of failing the open.
+    #[cfg(windows)]
+    pub(crate) fn check_wsl_working_directory(
+        &self,
+        directory: &WslDirectory,
+    ) -> Result<(), String> {
+        let Some(target) = self.wsl_target.as_ref() else {
+            return Err(
+                "this server has no managed WSL execution target (`[shell.wsl]`) to run it in"
+                    .to_string(),
+            );
+        };
+        if !self.sandbox {
+            return Err("managed WSL execution requires `[shell].sandbox = true`".to_string());
+        }
+        let held = !self.request.profile_named_per_session
+            || self
+                .serve_command_targets()
+                .map_err(|error| error.to_string())?
+                .contains(&CommandTarget::Wsl);
+        if !held {
+            return Err(
+                "this server's `[serve].command_targets` does not name `wsl`, so no session may \
+                 be opened in a WSL directory"
+                    .to_string(),
+            );
+        }
+        if directory.distribution() != target.distribution {
+            return Err(format!(
+                "is not in the configured WSL distribution {:?}",
+                target.distribution
+            ));
+        }
+        // The same construction the build resolves — the configured distribution, the trusted
+        // runner, every explicit grant — so a door that admits the directory cannot meet a build
+        // that refuses it.
+        let mut workspace = self.request.wsl_directories.workspace.clone();
+        workspace.push(directory.clone());
+        crate::subshell::Target::from_grants(
+            &target.distribution,
+            target
+                .runner
+                .as_deref()
+                .unwrap_or(crate::subshell::DEFAULT_RUNNER),
+            &workspace,
+            &self.request.wsl_directories.readable,
+            &[],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// The distribution a working directory must be in to be admitted as a managed WSL one, or
+    /// `None` when this configuration would admit none: the same target rules
+    /// `Self::check_wsl_working_directory` holds a directory to, minus the directory itself.
+    /// Offered on `GET /v1/info` so a client learns what naming a WSL directory would get it
+    /// before it names one.
+    pub(crate) fn admitted_wsl_distribution(&self) -> Option<&str> {
+        #[cfg(windows)]
+        {
+            let target = self.wsl_target.as_ref()?;
+            if !self.sandbox {
+                return None;
+            }
+            let held = !self.request.profile_named_per_session
+                || self
+                    .serve_command_targets()
+                    .map(|targets| targets.contains(&CommandTarget::Wsl))
+                    .unwrap_or(false);
+            if !held {
+                return None;
+            }
+            Some(target.distribution.as_str())
+        }
+        #[cfg(not(windows))]
+        {
+            // Managed WSL execution runs through `wsl.exe` on the Windows side; anywhere else
+            // there is no target to admit a directory through, however the file is configured.
+            let _ = self;
+            None
+        }
     }
 
     /// Resolve the named SSH targets from `[shell.ssh]`. Each target pins its host key.

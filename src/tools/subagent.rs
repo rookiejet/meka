@@ -2228,17 +2228,18 @@ async fn build_subagent(
         // inherited them. A bare worker holds exactly its parent's directories and may use what
         // its parent may use.
         #[cfg(windows)]
-        wsl: if inherits_targets {
-            params.cells.wsl.clone()
+        wsl: crate::session::SharedManagedWsl::new(if inherits_targets {
+            params.cells.wsl.get()
         } else {
             None
-        },
+        }),
         ssh_targets: if inherits_targets {
             params.cells.ssh_targets.clone()
         } else {
             std::collections::BTreeMap::new()
         },
         cwd: workspace.cwd,
+        scope_switch: crate::session::ScopeSwitch::default(),
         roots: workspace.roots,
         read_only_roots: workspace.read_only_roots,
         read_boundary: workspace.read_boundary,

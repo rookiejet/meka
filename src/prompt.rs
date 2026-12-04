@@ -1368,7 +1368,39 @@ pub(crate) fn render_scope_lines(scope: &ScopeLines<'_>) -> String {
     if scope.permission == Permission::None {
         return String::new();
     }
-    let mut lines = format!("Working directory: {}\n", scope.cwd.display());
+    // The working-directory line names the spelling the model acts on. For a WSL directory that is
+    // the POSIX grant path (what `subshell_open` and `shell_execute`'s `wsl.working_directory`
+    // take), with the managed-POSIX contract stated beside it; for a WSL-looking spelling that
+    // does not classify, the recorded spelling and the fact that execution is refused there. A
+    // native directory renders exactly as it always has.
+    let mut lines = match crate::paths::WslDirectory::from_run_directory(scope.cwd) {
+        Ok(None) => format!("Working directory: {}\n", scope.cwd.display()),
+        Ok(Some(wsl)) => {
+            #[cfg(windows)]
+            {
+                format!(
+                    "Working directory: {} (WSL distribution {:?}; Windows spelling `{wsl}`)\n\
+                     This is a managed WSL directory: the native shell and cwd-relative native file \
+                     tools are refused here. Run POSIX commands through `shell_execute`'s `wsl` \
+                     route or the `subshell_*` tools; `/workspace` and `/references/0` in tool \
+                     output are sandbox-local aliases, not host paths.\n",
+                    wsl.guest_path(),
+                    wsl.distribution(),
+                )
+            }
+            // Never reached: `from_run_directory` reports `Ok(None)` away from Windows.
+            #[cfg(not(windows))]
+            {
+                let _ = wsl;
+                format!("Working directory: {}\n", scope.cwd.display())
+            }
+        }
+        Err(reason) => format!(
+            "Working directory: {}\nThis is not a valid WSL directory: {reason}; execution is \
+             refused in this session.\n",
+            scope.cwd.display()
+        ),
+    };
     let workspace = crate::workspace::additional_workspace_directories(scope.cwd, scope.roots);
     if !workspace.is_empty() {
         push_directory_list(&mut lines, "Additional workspace directories", &workspace);
@@ -6210,6 +6242,83 @@ mod tests {
             !context.contains("Additional workspace directories"),
             "{context}"
         );
+    }
+
+    /// A WSL working directory is shown as the POSIX grant spelling the model passes to
+    /// `subshell_open` and `shell_execute`'s `wsl.working_directory`, with the managed-POSIX
+    /// contract stated beside it — and nothing credential-like in the lines.
+    #[cfg(windows)]
+    #[test]
+    fn a_wsl_working_directory_shows_the_posix_spelling_and_the_contract() {
+        let lines = render_scope_lines(&ScopeLines {
+            permission: Permission::Read,
+            cwd: std::path::Path::new(r"\\wsl.localhost\Ubuntu 24.04\home\dev\project"),
+            roots: &[],
+            readable: None,
+            network: crate::config::Network::Host,
+            shell_network: crate::config::Network::Host,
+        });
+        assert!(
+            lines.starts_with(
+                "Working directory: /home/dev/project (WSL distribution \"Ubuntu 24.04\"; Windows \
+                 spelling `\\\\wsl.localhost\\Ubuntu 24.04\\home\\dev\\project`)\n"
+            ),
+            "{lines}"
+        );
+        assert!(lines.contains("managed WSL directory"), "{lines}");
+        assert!(
+            lines.contains("the native shell and cwd-relative native file tools are refused here"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("`shell_execute`'s `wsl` route or the `subshell_*` tools"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("sandbox-local aliases, not host paths"),
+            "{lines}"
+        );
+    }
+
+    /// A WSL-looking spelling that does not classify is shown as recorded, with a one-line note
+    /// that it is not a valid WSL directory and execution is refused there.
+    #[cfg(windows)]
+    #[test]
+    fn a_malformed_wsl_spelling_says_it_is_not_valid_and_refused() {
+        let lines = render_scope_lines(&ScopeLines {
+            permission: Permission::Read,
+            cwd: std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\..\etc"),
+            roots: &[],
+            readable: None,
+            network: crate::config::Network::Host,
+            shell_network: crate::config::Network::Host,
+        });
+        assert!(
+            lines.starts_with("Working directory: \\\\wsl.localhost\\Ubuntu\\home\\..\\etc\n"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains(
+                "This is not a valid WSL directory: WSL paths must not contain `.` or `..` \
+                 components; execution is refused in this session."
+            ),
+            "{lines}"
+        );
+    }
+
+    /// The native rendering is byte-identical to what it has always been: the classification is
+    /// inert for an ordinary directory.
+    #[test]
+    fn a_native_working_directory_renders_exactly_as_before() {
+        let lines = render_scope_lines(&ScopeLines {
+            permission: Permission::Unrestricted,
+            cwd: std::path::Path::new("/work"),
+            roots: &[],
+            readable: None,
+            network: crate::config::Network::Host,
+            shell_network: crate::config::Network::Host,
+        });
+        assert_eq!(lines, "Working directory: /work\n");
     }
 
     /// Naming the additional directories is the point of tracking them: without this the model
