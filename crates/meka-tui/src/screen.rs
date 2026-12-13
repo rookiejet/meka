@@ -3410,8 +3410,9 @@ impl<'held> Screen<'held> {
         meka_runtime::doors::MemoryView::for_session(project.as_deref())
     }
 
-    /// `/task cancel <prefix>`, or every running task with none: each recorded canceled, then its
-    /// run told to stop.
+    /// `/task cancel <prefix>`, or every running task with none: a stop asked for of each run.
+    /// The request is not an outcome: a task with no live runner here is recorded, never claimed
+    /// as stopped, and its row stays open until the work reports how it ended.
     async fn cancel_tasks(&mut self, session: Uuid, prefix: Option<String>) {
         let tasks = self.held.runtime().tasks();
         let Some(prefix) = prefix else {
@@ -3430,6 +3431,11 @@ impl<'held> Screen<'held> {
             Ok(meka_base::task::Canceled::Finished(task)) => {
                 self.push(Item::note(meka_host::render::task::already_finished(&task)));
             }
+            Ok(meka_base::task::Canceled::Recorded(task)) => self.push(Item::note(format!(
+                "The stop of task {} is recorded, but no live runner here could be signaled; \
+                 its row stays open until the work reports",
+                task.short_id()
+            ))),
             Ok(_) => self.push(Item::note(meka_host::render::task::canceling(1))),
             Err(error) => {
                 if let Some(sentence) = super::held::refusal(&error) {
@@ -4443,7 +4449,7 @@ fn png_from_rgba(width: usize, height: usize, pixels: Vec<u8>) -> Result<Vec<u8>
 /// The image file a paste names, when the whole paste is one path to one: a drag from a file
 /// manager lands as the path, quoted or escaped where it has spaces, and a typed path is the
 /// same thing on purpose.
-fn pasted_image_path(text: &str) -> Option<PathBuf> {
+pub(super) fn pasted_image_path(text: &str) -> Option<PathBuf> {
     let text = text.trim();
     if text.is_empty() || text.contains('\n') {
         return None;
