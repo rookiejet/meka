@@ -3829,3 +3829,72 @@ async fn a_rejected_token_with_nothing_to_refresh_it_is_told_in_the_backend_s_wo
         .collect();
     assert_eq!(bearers, vec![Some("Bearer long-lived".to_string()); 2]);
 }
+
+/// The subscription door gets the same removal as the direct one on budgeted Sonnet 5.5: its
+/// builder never sends `block_binding` (it only strips), so no request of its can ask the API
+/// to drop a stale block under budgeted thinking. Under budgeted Opus 5.5, where the name
+/// derivation says the binding field would be taken, the past turn's reasoning stays.
+#[test]
+fn budgeted_sonnet_5_5_drops_past_turn_reasoning_from_the_body() {
+    use meka_base::conversation::{OpaqueReasoning, ReasoningPart};
+
+    let history = vec![
+        Message::user("first"),
+        Message {
+            role: Role::Assistant,
+            provider_fields: None,
+            content: vec![
+                ContentBlock::Thinking {
+                    parts: vec![ReasoningPart::reasoning("old")],
+                    opaque: Some(OpaqueReasoning::Signed {
+                        signature: "sig".to_string(),
+                    }),
+                    provider_fields: None,
+                },
+                ContentBlock::Text {
+                    text: "answer".to_string(),
+                    provider_fields: None,
+                },
+            ],
+        },
+        Message::user("second"),
+    ];
+    let body_for = |model: &str| {
+        ClaudeSubscriptionProvider::from_settings(
+            crate::ProviderBuilder::new(
+                meka_base::config::Backend::ClaudeSubscription,
+                AuthCredential::ApiKey("test-key".to_string()),
+                model.to_string(),
+            )
+            .base_url(None)
+            .client_id(None)
+            .oauth_token_url(None)
+            .token_store(None)
+            .credential_key(Some("test".to_string()))
+            .thinking(ThinkingMode::Budgeted, 10000)
+            .device_id("a".repeat(64))
+            .effort(None)
+            .thinking_display(meka_base::config::ThinkingDisplay::Summarized)
+            .max_output_tokens(None)
+            .max_request_bytes(None),
+        )
+        .expect("build test provider")
+        .build_request_body(
+            "system prompt",
+            &history,
+            &[],
+            false,
+            &crate::Attribution::default(),
+        )
+    };
+
+    let stripped = body_for("claude-sonnet-5-5");
+    assert_eq!(
+        stripped["messages"][1]["content"],
+        serde_json::json!([{ "type": "text", "text": "answer" }])
+    );
+    assert!(stripped["thinking"].get("block_binding").is_none());
+
+    let kept = body_for("claude-opus-5-5");
+    assert_eq!(kept["messages"][1]["content"][0]["type"], "thinking");
+}

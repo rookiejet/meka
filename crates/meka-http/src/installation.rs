@@ -1428,11 +1428,14 @@ pub(crate) struct CreateAccountRequest {
         deserialize_with = "meka_base::text::deserialize_blank_as_none"
     )]
     pub(crate) client_id: Option<String>,
-    /// Whether to send the interleaved-thinking beta, read by `anthropic-messages` alone.
+    /// Whether to send the interleaved-thinking beta, read by `anthropic-messages`.
     pub(crate) interleaved_thinking: Option<bool>,
-    /// Whether to send `prompt_cache_key`, read by `openai-responses` alone.
+    /// Whether budgeted past reasoning is dropped, read by `anthropic-messages`; unset derives
+    /// it from the model name.
+    pub(crate) binding_drop_past_reasoning: Option<bool>,
+    /// Whether to send `prompt_cache_key`, read by `openai-responses`.
     pub(crate) prompt_cache_key: Option<bool>,
-    /// Whether a streamed request asks for its usage, read by `openai-chat-completions` alone.
+    /// Whether a streamed request asks for its usage, read by `openai-chat-completions`.
     pub(crate) stream_usage: Option<bool>,
     /// The longest tool name the endpoint takes, in bytes, read by the four API-key backends.
     pub(crate) max_tool_name_bytes: Option<usize>,
@@ -1473,6 +1476,7 @@ impl CreateAccountRequest {
     pub(crate) fn endpoint(&self) -> account::EndpointSettings {
         account::EndpointSettings {
             interleaved_thinking: self.interleaved_thinking,
+            binding_drop_past_reasoning: self.binding_drop_past_reasoning,
             prompt_cache_key: self.prompt_cache_key,
             stream_usage: self.stream_usage,
             max_tool_name_bytes: self.max_tool_name_bytes,

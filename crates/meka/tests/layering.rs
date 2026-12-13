@@ -1123,7 +1123,7 @@ const LABELS: &[(&str, &str)] = &[
     ("[Meka warn]", "crates/meka-acp/src/messages.rs"),
     (
         "[No message content]",
-        "crates/meka-provider/src/anthropic/shared.rs",
+        "crates/meka-base/src/conversation.rs",
     ),
     // By its closing tag: the identity block the `google-ai-subscription` envelope opens with
     // names the opening one to the model, as the client's own does.

@@ -1757,7 +1757,13 @@ impl Backend {
     pub fn reads_account_key(self, key: &str) -> bool {
         match key {
             "client_id" | "oauth_token_url" => self.is_subscription(),
+            // The API-key Messages provider reads the flag to decide the beta header;
+            // `claude-subscription` alone pins it.
             "interleaved_thinking" => matches!(self, Self::AnthropicMessages),
+            // As for `interleaved_thinking`: the API-key Messages provider reads this one;
+            // `claude-subscription` derives its answer from the model name on its fixed endpoint.
+            "binding_drop_past_reasoning" => matches!(self, Self::AnthropicMessages),
+            // `chatgpt-subscription` pins its own wire, which takes the field.
             "prompt_cache_key" => matches!(self, Self::OpenAiResponses),
             "stream_usage" => matches!(self, Self::OpenAiChatCompletions),
             // Not the subscriptions: the endpoint is the product's own, and its cap with it.
@@ -2037,6 +2043,10 @@ fn warn_about_inert_profile_keys(
             (
                 "interleaved_thinking",
                 account.interleaved_thinking.is_some(),
+            ),
+            (
+                "binding_drop_past_reasoning",
+                account.binding_drop_past_reasoning.is_some(),
             ),
             ("prompt_cache_key", account.prompt_cache_key.is_some()),
             ("stream_usage", account.stream_usage.is_some()),
