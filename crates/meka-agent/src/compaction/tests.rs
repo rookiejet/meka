@@ -2150,11 +2150,12 @@ async fn a_summary_of_whitespace_alone_is_asked_for_once_more() {
     );
 }
 
-/// The summary goes out with the conversation's thinking, and only a rejection of a thinking
-/// block's signature, which Claude answers wherever it enforces its check since the summary
-/// has its own system prompt and no tools, sends it again without.
+/// The summary goes out with no reasoning to be rejected over: the summarizer strips it before
+/// the request, since that request has its own system prompt and no tools. A rejection that still
+/// names a thinking block's signature has nothing left to strip, so the summary is asked again
+/// only for an empty reply, and that request carries no reasoning either.
 #[tokio::test]
-async fn a_summary_rejected_over_a_thinking_signature_is_asked_again_without_the_thinking() {
+async fn a_summary_sent_without_reasoning_is_rejected_over_a_thinking_signature_unchanged() {
     let provider = Arc::new(MockProvider::from_rounds(vec![
         vec![MockEvent::FailInvalidRequest {
             message: meka_base::error::THINKING_BINDING_REJECTION_FOR_TEST.to_string(),
@@ -2193,37 +2194,207 @@ async fn a_summary_rejected_over_a_thinking_signature_is_asked_again_without_the
         });
     }
 
-    let outcome = compact(
-        &agent,
-        &store,
-        &mut messages,
-        CompactRequest::new(CompactionTrigger::Manual),
-    )
-    .await;
-    assert_eq!(outcome.source, CompactionSource::Summarizer);
-    assert!(the_summary_message(&messages).contains("the summary"));
+    agent.cells().session_id.set(
+        store
+            .create_session(None, "test-profile".to_string())
+            .await
+            .expect("create session"),
+    );
+    let error = agent
+        .compact_session(
+            &mut messages,
+            CompactRequest::new(CompactionTrigger::Manual),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("a signature rejection with nothing left to strip fails the compaction");
+    assert!(error.rejects_thinking_signature(), "{error}");
 
     let sent = provider.completions();
-    let carries_signed = |messages: &[Message]| {
-        messages
-            .iter()
-            .any(|message| message.without_claude_thinking().is_some())
+    let carries_reasoning = |messages: &[Message]| {
+        messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                )
+            })
+        })
     };
-    assert_eq!(sent.len(), 2, "the rejected summary and the one after it");
-    assert!(carries_signed(&sent[0]), "sent with the thinking first");
-    assert!(!carries_signed(&sent[1]), "and again without it");
+    assert_eq!(
+        sent.len(),
+        1,
+        "not sent again: there was nothing left to strip"
+    );
+    assert!(
+        !carries_reasoning(&sent[0]),
+        "the summarizer is sent no reasoning to be rejected over"
+    );
 }
 
-/// A checkpoint rejected over a thinking block's signature carries on without the thinking
-/// rather than falling back to the summarizer, which writes no memory: its copy is its own, so
-/// the conversation is untouched.
+/// A signed thinking block replayed into a request whose tools array differs is rejected by
+/// Anthropic ("Invalid `signature` in `thinking` block"), so compaction must not send one.
+/// Everything else in the reply stays, in its order.
+#[test]
+fn a_compaction_request_carries_no_reasoning_blocks() {
+    let mut content = vec![
+        ContentBlock::Thinking {
+            parts: vec![meka_base::conversation::ReasoningPart::reasoning("private")],
+            opaque: Some(meka_base::conversation::OpaqueReasoning::Signed {
+                signature: "sig".to_string(),
+            }),
+            provider_fields: None,
+        },
+        ContentBlock::RedactedThinking {
+            data: "opaque".to_string(),
+            provider_fields: None,
+        },
+        ContentBlock::Text {
+            text: "answer".to_string(),
+            provider_fields: None,
+        },
+    ];
+    strip_reasoning(&mut content);
+    assert_eq!(content, vec![ContentBlock::Text {
+        text: "answer".to_string(),
+        provider_fields: None,
+    }]);
+}
+
+/// A kept tail crosses a compaction carrying reasoning signed over the prefix the summary
+/// replaces, so the blocks can never validate again and must not reach the wire: the API
+/// rejects the request ("Invalid `signature` in `thinking` block... bound to a different
+/// conversation"), and its suggested `block_binding` remedy does not survive every gateway.
+/// Rounds keep their tool calls; a message that was only reasoning is left empty, for each
+/// converter to stand its placeholder in on the wire; user messages pass through untouched.
+#[test]
+fn a_kept_tail_message_loses_its_dead_reasoning() {
+    use meka_base::conversation::{OpaqueReasoning, ReasoningPart, ToolResultContent};
+
+    let mut assistant = Message {
+        role: Role::Assistant,
+        provider_fields: None,
+        content: vec![
+            ContentBlock::Thinking {
+                parts: vec![ReasoningPart::reasoning("private")],
+                opaque: Some(OpaqueReasoning::Signed {
+                    signature: "sig".to_string(),
+                }),
+                provider_fields: None,
+            },
+            ContentBlock::RedactedThinking {
+                data: "opaque".to_string(),
+                provider_fields: None,
+            },
+            ContentBlock::ToolUse {
+                id: "toolu_1".to_string(),
+                name: "shell_execute".to_string(),
+                input: serde_json::json!({"command": "true"}),
+                unparsed: None,
+                provider_fields: None,
+            },
+        ],
+    };
+    strip_kept_reasoning(&mut assistant);
+    assert_eq!(assistant.content, vec![ContentBlock::ToolUse {
+        id: "toolu_1".to_string(),
+        name: "shell_execute".to_string(),
+        input: serde_json::json!({"command": "true"}),
+        unparsed: None,
+        provider_fields: None,
+    }]);
+
+    let mut reasoning_only = Message {
+        role: Role::Assistant,
+        provider_fields: None,
+        content: vec![ContentBlock::Thinking {
+            parts: vec![ReasoningPart::reasoning("private")],
+            opaque: Some(OpaqueReasoning::Signed {
+                signature: "sig".to_string(),
+            }),
+            provider_fields: None,
+        }],
+    };
+    strip_kept_reasoning(&mut reasoning_only);
+    assert!(
+        reasoning_only.content.is_empty(),
+        "no placeholder is persisted into the stored tail; the converter stands one in on the wire"
+    );
+
+    let mut user = Message {
+        role: Role::User,
+        provider_fields: None,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "toolu_1".to_string(),
+            content: vec![ToolResultContent::Text {
+                text: "done".to_string(),
+            }],
+            is_error: false,
+            display: None,
+        }],
+    };
+    let before = user.content.clone();
+    strip_kept_reasoning(&mut user);
+    assert_eq!(user.content, before);
+}
+
+/// Reasoning that still has a job on its wire crosses the boundary untouched: `Sealed` is the
+/// Responses API's resume state, and `Verbatim` is the `reasoning_content` DeepSeek's thinking
+/// mode rejects a tool request without. Only Anthropic's invalidated signatures are dropped.
+#[test]
+fn a_kept_tail_message_keeps_its_replayable_reasoning() {
+    use meka_base::conversation::{OpaqueReasoning, ReasoningPart};
+
+    let mut message = Message {
+        role: Role::Assistant,
+        provider_fields: None,
+        content: vec![
+            ContentBlock::Thinking {
+                parts: vec![ReasoningPart::reasoning("resumable")],
+                opaque: Some(OpaqueReasoning::Sealed {
+                    encrypted_content: "blob".to_string(),
+                    id: Some("rs_1".to_string()),
+                    origin: None,
+                }),
+                provider_fields: None,
+            },
+            ContentBlock::Thinking {
+                parts: vec![ReasoningPart::reasoning("wants replay")],
+                opaque: Some(OpaqueReasoning::Verbatim),
+                provider_fields: None,
+            },
+            ContentBlock::ToolUse {
+                id: "toolu_1".to_string(),
+                name: "shell_execute".to_string(),
+                input: serde_json::json!({"command": "true"}),
+                unparsed: None,
+                provider_fields: None,
+            },
+        ],
+    };
+    let before = message.content.clone();
+    strip_kept_reasoning(&mut message);
+    assert_eq!(message.content, before);
+}
+
+/// The checkpoint's copy is stripped before its first send, since it answers under its own
+/// system prompt and a narrower tool set: a rejection over a thinking signature has nothing
+/// left to strip, so the checkpoint falls back to the summarizer rather than retrying. Its
+/// copy is its own, so the conversation is untouched.
 #[tokio::test]
-async fn a_checkpoint_rejected_over_a_thinking_signature_carries_on_without_the_thinking() {
+async fn a_checkpoint_sends_no_thinking_from_the_first_round() {
     let provider = Arc::new(MockProvider::from_rounds(vec![
         vec![MockEvent::FailInvalidRequest {
             message: meka_base::error::THINKING_BINDING_REJECTION_FOR_TEST.to_string(),
         }],
-        replace_round("what I was doing", None),
+        vec![
+            MockEvent::Text {
+                text: "the summary".to_string(),
+            },
+            MockEvent::MessageEnd {
+                stop_reason: MockStopReason::EndTurn,
+            },
+        ],
     ]));
     let (agent, store) = agent_with_checkpoint(provider.clone(), true).await;
     let mut messages = Conversation::new();
@@ -2257,13 +2428,105 @@ async fn a_checkpoint_rejected_over_a_thinking_signature_carries_on_without_the_
         CompactRequest::new(CompactionTrigger::Manual),
     )
     .await;
-    assert_eq!(outcome.source, CompactionSource::Checkpoint);
-    assert!(the_summary_message(&messages).contains("what I was doing"));
+    assert_eq!(outcome.source, CompactionSource::Summarizer);
+    assert!(the_summary_message(&messages).contains("the summary"));
 
     let sent = provider.completions();
-    assert_eq!(sent.len(), 2, "the rejected round and the one after it");
-    assert!(sent[0].iter().any(Message::carries_claude_thinking));
-    assert!(!sent[1].iter().any(Message::carries_claude_thinking));
+    assert_eq!(
+        sent.len(),
+        2,
+        "the rejected checkpoint round and the summarizer's"
+    );
+    let carries_reasoning = |messages: &[Message]| {
+        messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                )
+            })
+        })
+    };
+    assert!(
+        !sent[0].iter().any(Message::carries_claude_thinking),
+        "the checkpoint's first send carries no signed or redacted thinking"
+    );
+    assert!(
+        !carries_reasoning(&sent[0]),
+        "and no readable reasoning either: the strip precedes the first send"
+    );
+    assert!(
+        !carries_reasoning(&sent[1]),
+        "the summarizer's send carries none either"
+    );
+}
+
+/// A compacted conversation's kept tail replays with no signed blocks: `strip_kept_reasoning`
+/// runs over the tail at the boundary (compaction.rs, before the summarizer consumes the head),
+/// so the window that survives compaction, and every later request built from it, is already
+/// free of the reasoning whose prefix the summary replaced. The rounds' tool pairs survive.
+#[tokio::test]
+async fn a_compacted_conversations_kept_tail_replays_without_signed_blocks() {
+    let provider = Arc::new(MockProvider::from_rounds(vec![text_round("the summary")]));
+    let (agent, store) = agent_with_checkpoint(provider, false).await;
+    // `conversation()`'s load-bearing size: only a conversation that overruns the tail budget
+    // keeps a tail at all, and the tail budget is a tenth of the 40k window. Each assistant turn
+    // carries reasoning signed over the prefix the summary replaces.
+    let mut messages = Conversation::from_vec(
+        conversation()
+            .as_slice()
+            .iter()
+            .cloned()
+            .map(|mut message| {
+                if message.role == Role::Assistant {
+                    let mut content = vec![
+                        ContentBlock::Thinking {
+                            parts: vec![meka_base::conversation::ReasoningPart::reasoning(
+                                "private",
+                            )],
+                            opaque: Some(meka_base::conversation::OpaqueReasoning::Signed {
+                                signature: "sig".to_string(),
+                            }),
+                            provider_fields: None,
+                        },
+                        ContentBlock::RedactedThinking {
+                            data: "sealed".to_string(),
+                            provider_fields: None,
+                        },
+                    ];
+                    content.append(&mut message.content);
+                    message.content = content;
+                }
+                message
+            })
+            .collect(),
+    );
+
+    // A person's compaction keeps a tail only when asked for one.
+    compact(&agent, &store, &mut messages, CompactRequest {
+        keep_recent: Some(true),
+        ..CompactRequest::new(CompactionTrigger::Manual)
+    })
+    .await;
+
+    let tail = &messages.as_slice()[1..];
+    assert!(!tail.is_empty(), "a tail was kept verbatim");
+    assert!(
+        !tail.iter().any(Message::carries_claude_thinking),
+        "the kept tail carries no signed or redacted reasoning across the boundary"
+    );
+    assert!(
+        tail.iter().all(|message| !message.content.is_empty()),
+        "every kept round still has content to replay"
+    );
+    // What the next request sends is the window itself: no signed block rides along.
+    assert!(
+        !messages
+            .as_slice()
+            .iter()
+            .any(Message::carries_claude_thinking),
+        "the compacted window replays without signed blocks"
+    );
 }
 
 /// A summary rejected for another reason is not sent again without the thinking: that would

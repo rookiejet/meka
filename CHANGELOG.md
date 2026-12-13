@@ -43,8 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the paste markers that make one prompt of a run are visible.
 - Esc stops a running turn in the append renderer, as its working row promises and the screen's
   Esc does.
-
 - Builds on FreeBSD.
+- Compaction requests send no reasoning blocks, so the summarizer no longer fails when it sends
+  no tools.
+
 ## [0.97.3] - 2026-12-10
 
 ### Changed

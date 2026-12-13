@@ -167,6 +167,23 @@ pub(super) fn compute_compaction_split(
     }
 }
 
+/// Drop the reasoning blocks from a message bound for a compaction request.
+///
+/// Anthropic binds each replayed thinking block to the prefix it was produced under: the system
+/// prompt, the tools array and the messages before it. The summarizer sends no tools, so
+/// replaying those blocks fails with "Invalid `signature` in `thinking` block" and the compaction
+/// falls over. The request does not need the model's earlier reasoning to write a summary, so the
+/// blocks stay behind. Providers that do not sign reasoning are unaffected. An assistant message
+/// left with no content is handled by each provider's existing empty-content path.
+pub(super) fn strip_reasoning(content: &mut Vec<ContentBlock>) {
+    content.retain(|block| {
+        !matches!(
+            block,
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+        )
+    });
+}
+
 /// Take the thinking Claude checks out of a compaction's own copy of the conversation, for a
 /// request Claude rejected over a thinking block's signature. Returns whether there was any.
 fn remove_claude_thinking(messages: &mut [Message]) -> bool {
@@ -1293,7 +1310,6 @@ impl Agent {
             _ => checkpoint_messages.push(Message::user(instruction)),
         }
 
-        let mut thinking_removed = false;
         let mut place = 0;
         for _ in 0..CHECKPOINT_MAX_ITERATIONS {
             // Checked per round as well as inside the tools, so an interrupt ends the checkpoint at
@@ -1306,49 +1322,33 @@ impl Agent {
             }
             // Read per round, so a round after a fallback carries what the serving wire does.
             let (loaded, active) = self.request_tools(messages.events());
-            let completed = loop {
-                match self
-                    .complete_with_retry(
-                        "the checkpoint's provider call",
-                        CompletionRequest::new(
-                            &system_prompt,
-                            &checkpoint_messages,
-                            &active.definitions,
-                        )
-                        .declaring(&active.deferred_definitions)
-                        .attributed(meka_provider::Attribution {
-                            tools_used: self.session_stats.tools_used(),
-                            ..attribution.clone()
-                        }),
-                        Some(&rebuild),
-                        &cancellation,
-                        &cancellation,
+            let completed = match self
+                .complete_with_retry(
+                    "the checkpoint's provider call",
+                    CompletionRequest::new(
+                        &system_prompt,
+                        &checkpoint_messages,
+                        &active.definitions,
                     )
-                    .await
-                {
-                    Ok(completed) => break completed,
-                    // A stop that landed on the reply itself rather than between rounds: the same
-                    // outcome as the check above, for the same reason.
-                    Err(MekaError::Interrupted) => {
-                        tracing::warn!("checkpoint turn interrupted; summarizing instead");
-                        return Ok(None);
-                    }
-                    // Answered as the turn answers it, on this copy: the summarizer the caller
-                    // falls back to writes no memory and reads truncated text, so a rejection the
-                    // copy without its thinking would take costs more than the thinking.
-                    Err(error)
-                        if error.rejects_thinking_signature()
-                            && !thinking_removed
-                            && remove_claude_thinking(&mut checkpoint_messages) =>
-                    {
-                        thinking_removed = true;
-                        tracing::warn!(
-                            "provider rejected a thinking block's signature; continuing the \
-                             checkpoint without the thinking"
-                        );
-                    }
-                    Err(error) => return Err(error),
+                    .declaring(&active.deferred_definitions)
+                    .attributed(meka_provider::Attribution {
+                        tools_used: self.session_stats.tools_used(),
+                        ..attribution.clone()
+                    }),
+                    Some(&rebuild),
+                    &cancellation,
+                    &cancellation,
+                )
+                .await
+            {
+                Ok(completed) => completed,
+                // A stop that landed on the reply itself rather than between rounds: the same
+                // outcome as the check above, for the same reason.
+                Err(MekaError::Interrupted) => {
+                    tracing::warn!("checkpoint turn interrupted; summarizing instead");
+                    return Ok(None);
                 }
+                Err(error) => return Err(error),
             };
             let meka_provider::Completion {
                 message: assistant_message,
@@ -1574,6 +1574,7 @@ impl Agent {
         let mut compact_messages = to_summarize;
         for message in &mut compact_messages {
             strip_images_and_truncate(&mut message.content);
+            strip_reasoning(&mut message.content);
         }
 
         // Append a user message so the conversation ends with a user turn.
@@ -1608,17 +1609,17 @@ impl Agent {
                         attempt_cancellation,
                     )
                     .await;
-                // The thinking goes out with the rest, since leaving it out unasked would cost the
-                // summary whatever the model reads from it. This request has its own system prompt
-                // and no tools, though, so every block in it is bound to another conversation, and
-                // an account that enforces Claude's check rejects it. The copy is thrown away
-                // after, so retrying without the thinking costs this one summary alone.
+                // The reasoning is stripped before the request (see [`strip_reasoning`]), since
+                // this request has its own system prompt and no tools and every block in it is
+                // bound to another conversation, which an account that enforces Claude's check
+                // rejects. A rejection that names the signature is still answered with a retry
+                // without the thinking, whatever the strip left to remove: one request spent on a
+                // summary beats failing the compaction over a body that claims to hold no thinking
+                // at all. The copy is thrown away after, so the retry costs this one summary
+                // alone.
                 match completed {
-                    Err(error)
-                        if error.rejects_thinking_signature()
-                            && !thinking_removed
-                            && remove_claude_thinking(&mut compact_messages) =>
-                    {
+                    Err(error) if error.rejects_thinking_signature() && !thinking_removed => {
+                        remove_claude_thinking(&mut compact_messages);
                         thinking_removed = true;
                         tracing::warn!(
                             "provider rejected a thinking block's signature; summarizing without the \
