@@ -195,7 +195,10 @@ impl ResponsesBackend for OpenAiResponsesProvider {
         Ok(crate::opencode::apply_request_headers(
             request
                 .header("Authorization", meka_base::text::bearer(&self.api_key))
-                .header("Accept", "text/event-stream"),
+                .header("Accept", "text/event-stream")
+                // Identity: an SSE body that fails in the decompressor looks exactly
+                // like one the gateway truncated.
+                .header("accept-encoding", "identity"),
             attribution,
             self.opencode,
         ))
