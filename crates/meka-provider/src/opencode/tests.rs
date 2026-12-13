@@ -12,6 +12,7 @@ fn session_header_rides_the_attribution_and_user_agent_always_rides() {
             ..Default::default()
         },
         Some(Gateway::GO),
+        &reqwest::header::HeaderMap::new(),
     )
     .expect("a sessioned turn applies")
     .build()
@@ -38,6 +39,7 @@ fn a_turn_without_a_session_is_refused_rather_than_sent_bare() {
         reqwest::Client::new().post("http://localhost/chat/completions"),
         &Attribution::default(),
         Some(Gateway::GO),
+        &reqwest::header::HeaderMap::new(),
     )
     .expect_err("no session, no send");
     assert!(
@@ -52,6 +54,7 @@ fn a_generic_backend_adds_nothing() {
         reqwest::Client::new().post("http://localhost/chat/completions"),
         &Attribution::default(),
         None,
+        &reqwest::header::HeaderMap::new(),
     )
     .expect("a generic backend applies")
     .build()

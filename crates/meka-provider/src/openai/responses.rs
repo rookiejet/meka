@@ -50,6 +50,9 @@ pub(crate) struct OpenAiResponsesProvider {
     prompt_cache_key: bool,
     /// See [`meka_base::config::ProfileConfig::parameters`].
     parameters: serde_json::Map<String, serde_json::Value>,
+    /// See [`meka_base::config::ProfileConfig::headers`] and
+    /// [`meka_base::config::AccountConfig::headers`], as the request carries them.
+    headers: reqwest::header::HeaderMap,
     /// The OpenCode Go gateway facts, when this provider is one of the `opencode-*` backends;
     /// `None` (the generic case) adds nothing to the wire.
     opencode: Option<crate::opencode::Gateway>,
@@ -69,6 +72,7 @@ impl OpenAiResponsesProvider {
             reasoning_summary,
             prompt_cache_key,
             parameters,
+            headers,
             opencode,
             ..
         } = settings;
@@ -94,6 +98,7 @@ impl OpenAiResponsesProvider {
             reasoning_summary,
             prompt_cache_key,
             parameters,
+            headers,
             opencode,
         })
     }
@@ -192,7 +197,7 @@ impl ResponsesBackend for OpenAiResponsesProvider {
         request: reqwest::RequestBuilder,
         attribution: &crate::Attribution,
     ) -> Result<reqwest::RequestBuilder> {
-        Ok(crate::opencode::apply_request_headers(
+        crate::opencode::apply_request_headers(
             request
                 .header("Authorization", meka_base::text::bearer(&self.api_key))
                 .header("Accept", "text/event-stream")
@@ -201,7 +206,8 @@ impl ResponsesBackend for OpenAiResponsesProvider {
                 .header("accept-encoding", "identity"),
             attribution,
             self.opencode,
-        ))
+            &self.headers,
+        )
     }
 }
 

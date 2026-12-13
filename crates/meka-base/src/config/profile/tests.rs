@@ -118,6 +118,127 @@ fn a_parameter_a_request_cannot_carry_is_refused() {
     }
 }
 
+fn headers(text: &str) -> RequestHeaders {
+    toml::from_str(text).expect("a headers table")
+}
+
+/// The two tables merge into one map, the profile's value under a name both state, and a name
+/// Meka writes on the request itself is refused naming the backend that writes it. A
+/// subscription carries none of them, its request being an official client's.
+#[test]
+fn headers_merge_over_the_account_s_and_a_name_meka_writes_is_refused() {
+    let account = headers("x-shared = \"account\"\nx-a = \"1\"\n");
+    let profile = headers("x-shared = \"profile\"\nx-b = \"2\"\nx-empty = \"\"\n");
+    let merged = request_headers(Backend::AnthropicMessages, Some(&account), Some(&profile))
+        .expect("headers");
+    assert_eq!(
+        merged
+            .iter()
+            .map(|(name, value)| (
+                name.as_str(),
+                value.to_str().expect("a visible value").to_string()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("x-shared", "profile".to_string()),
+            ("x-a", "1".to_string()),
+            ("x-b", "2".to_string()),
+            ("x-empty", String::new()),
+        ],
+        "the profile's value replaces the account's under one name, and the account's \
+         position is kept; an empty value is a value"
+    );
+
+    let refused = |backend: Backend, name: &str| {
+        request_headers(backend, None, Some(&headers(&format!("{name} = \"1\""))))
+            .expect_err("a name Meka writes")
+    };
+    for (backend, name) in [
+        (Backend::AnthropicMessages, "content-type"),
+        (Backend::OpenAiChatCompletions, "authorization"),
+        (Backend::OpenAiResponses, "accept"),
+        (Backend::OpenCodeGo, "user-agent"),
+        (Backend::OpenCodeGoMessages, "x-api-key"),
+        (Backend::OpenCodeGoResponses, "x-opencode-session"),
+    ] {
+        assert_eq!(
+            refused(backend, name),
+            format!("`headers.{name}` is written by Meka on '{backend}'; remove it"),
+            "{backend}"
+        );
+    }
+    for backend in [Backend::ClaudeSubscription, Backend::ChatGptSubscription] {
+        assert!(
+            request_headers(backend, Some(&account), Some(&profile))
+                .expect("inert")
+                .is_empty(),
+            "{backend} copies an official client's request"
+        );
+    }
+}
+
+/// A `${VAR}` in a value is resolved where a request goes out, defaults included, and a
+/// reference that cannot resolve refuses the send rather than going out as its placeholder.
+#[test]
+fn a_header_reference_resolves_where_a_request_goes_out_and_fails_closed() {
+    let values = std::collections::HashMap::from([("MEKA_TEST_HEADERS_VAR", "resolved")]);
+    let expand = |text: &str| {
+        let map: reqwest::header::HeaderMap = [(
+            reqwest::header::HeaderName::from_static("x-ride"),
+            reqwest::header::HeaderValue::from_str(text).expect("a header value"),
+        )]
+        .into_iter()
+        .collect();
+        expand_request_headers(&map, |name| values.get(name).copied().map(str::to_owned))
+    };
+    assert_eq!(
+        expand("${MEKA_TEST_HEADERS_VAR} / ${MEKA_TEST_HEADERS_UNSET:-plain} / as-is")
+            .expect("resolves")
+            .get("x-ride")
+            .and_then(|value| value.to_str().ok()),
+        Some("resolved / plain / as-is")
+    );
+    assert_eq!(
+        expand("${MEKA_TEST_HEADERS_UNSET}").expect_err("unset"),
+        "env var `MEKA_TEST_HEADERS_UNSET` referenced by `headers.x-ride` is unset"
+    );
+    assert_eq!(
+        expand("a ${ b").expect_err("malformed"),
+        "the value of `headers.x-ride` holds `${ b`, which is not a `${VAR}` or \
+         `${VAR:-default}` reference"
+    );
+}
+
+/// A `Debug` print of anything holding request headers names them and counts them, never
+/// prints a value: the resolved settings derive `Debug`, and a value may hold a secret.
+#[test]
+fn a_debug_print_never_prints_a_header_value() {
+    let secret = "s3cr3t-not-in-debug-output";
+    let stored = headers(&format!("x-token = \"{secret}\"\n"));
+    let account = AccountConfig {
+        backend: "anthropic-messages".to_string(),
+        headers: Some(stored.clone()),
+        ..Default::default()
+    };
+    let profile = ProfileConfig {
+        account: "a".to_string(),
+        ..Default::default()
+    };
+    let settings =
+        resolve_profile(&profile, &account, None, None, String::new()).expect("resolves");
+    for printed in [
+        format!("{stored:?}"),
+        format!("{account:?}"),
+        format!("{settings:?}"),
+    ] {
+        assert!(
+            !printed.contains(secret),
+            "a header value reached Debug: {printed}"
+        );
+    }
+    assert!(format!("{settings:?}").contains("x-token"));
+}
+
 fn profiles_from(backends: &[(&str, &str)]) -> std::collections::BTreeMap<String, ProfileConfig> {
     backends
         .iter()
@@ -532,6 +653,7 @@ fn every_canonical_key_is_one_the_tables_model() {
         "stream_usage = false\n",
         "max_tool_name_bytes = 64\n",
         "device_id = \"a-device\"\n",
+        "headers = { x-trace = \"1\" }\n",
         "\n",
         "[profiles.work]\n",
         "account = \"work\"\n",
@@ -550,6 +672,7 @@ fn every_canonical_key_is_one_the_tables_model() {
         "encrypted_reasoning = false\n",
         "reasoning_summary = false\n",
         "cyber_access_program = \"daybreak_blue\"\n",
+        "headers = { x-trace = \"1\" }\n",
         "parameters = { temperature = 0.6 }\n",
     );
 

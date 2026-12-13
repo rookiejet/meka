@@ -42,6 +42,7 @@ pub(crate) async fn run(
             prompt_cache_key,
             stream_usage,
             max_tool_name_bytes,
+            header,
             api_key_stdin,
         } => {
             run_add(
@@ -60,6 +61,7 @@ pub(crate) async fn run(
                         stream_usage: *stream_usage,
                         max_tool_name_bytes: *max_tool_name_bytes,
                     },
+                    headers: super::profile::header_flags(header)?,
                     api_key_stdin: *api_key_stdin,
                 },
                 token_store,
@@ -109,6 +111,7 @@ struct AddArgs<'a> {
     base_url: Option<String>,
     settings: OAuthSettings,
     endpoint: EndpointSettings,
+    headers: Vec<(String, String)>,
     api_key_stdin: bool,
 }
 
@@ -123,6 +126,7 @@ async fn run_add(
         base_url: base_url_flag,
         settings: settings_flags,
         endpoint,
+        headers,
         api_key_stdin,
     } = args;
     meka_runtime::installation::refuse_an_unusable_name("account", name)?;
@@ -170,6 +174,7 @@ async fn run_add(
         base_url: None,
         settings: &settings_flags,
         endpoint,
+        headers: headers.clone(),
     })?;
 
     let base_url = match base_url_flag {
@@ -222,6 +227,7 @@ async fn run_add(
             base_url: base_url.as_deref(),
             settings: &settings,
             endpoint,
+            headers,
         },
         Some(&credential),
         token_store,

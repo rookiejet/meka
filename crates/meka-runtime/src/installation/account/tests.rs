@@ -46,6 +46,7 @@ fn a_tool_name_cap_is_refused_where_it_is_inert_too_small_or_too_large() {
                 max_tool_name_bytes: Some(bytes),
                 ..EndpointSettings::default()
             },
+            headers: Vec::new(),
         })
         .err()
         .map(|error| error.to_string())
@@ -501,6 +502,7 @@ fn the_account_writer_records_what_was_chosen_and_nothing_else() {
         base_url: None,
         settings: &OAuthSettings::default(),
         endpoint: EndpointSettings::default(),
+        headers: Vec::new(),
     })
     .expect("upsert");
     let rendered = bare.to_string();
@@ -518,6 +520,10 @@ fn the_account_writer_records_what_was_chosen_and_nothing_else() {
             client_id: Some("my-client".to_string()),
         },
         endpoint: EndpointSettings::default(),
+        headers: vec![
+            ("x-trace".to_string(), "1".to_string()),
+            ("x-empty".to_string(), String::new()),
+        ],
     })
     .expect("upsert");
     // Read back through the real parser, so a key written under the wrong name or type is
@@ -534,6 +540,36 @@ fn the_account_writer_records_what_was_chosen_and_nothing_else() {
         Some("https://auth.invalid/token")
     );
     assert_eq!(account.client_id.as_deref(), Some("my-client"));
+    assert_eq!(
+        account.headers.as_ref().expect("the headers").names(),
+        ["x-trace", "x-empty"],
+        "an empty value is a value and the order given is the order kept"
+    );
+    assert!(
+        tuned.to_string().contains("[accounts.sub.headers]"),
+        "the headers table is written as a section: {tuned}"
+    );
+}
+
+/// A name Meka writes on the request itself is refused by the account door in the same words as
+/// at load, before the file or the credential is opened.
+#[test]
+fn an_account_header_meka_writes_is_refused_at_the_door() {
+    let settings = OAuthSettings::default();
+    let refused = refuse_inert_account_keys(&NewAccount {
+        name: "work",
+        backend: config::Backend::AnthropicMessages,
+        base_url: None,
+        settings: &settings,
+        endpoint: EndpointSettings::default(),
+        headers: vec![("content-type".to_string(), "1".to_string())],
+    })
+    .expect_err("a name Meka writes")
+    .to_string();
+    assert!(
+        refused.contains("`headers.content-type` is written by Meka on 'anthropic-messages'"),
+        "{refused}"
+    );
 }
 
 /// `accounts = { work = { … } }` is valid TOML that serde reads. Treating "not a header table"
@@ -549,6 +585,7 @@ fn adding_an_account_refuses_an_inline_accounts_table_rather_than_replacing_it()
         base_url: None,
         settings: &OAuthSettings::default(),
         endpoint: EndpointSettings::default(),
+        headers: Vec::new(),
     })
     .expect_err("an inline `accounts` must be refused, not overwritten");
     assert!(
