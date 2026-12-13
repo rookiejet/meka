@@ -1760,6 +1760,10 @@ fn sandbox_backend_from_str() {
         Ok(SandboxBackend::BubblewrapLandlock)
     );
     assert!(
+        "jailbroker".parse::<SandboxBackend>().is_err(),
+        "the platform's backend is not a name a user may set"
+    );
+    assert!(
         "Bubblewrap".parse::<SandboxBackend>().is_err(),
         "one spelling per backend"
     );
@@ -2186,18 +2190,42 @@ fn sandbox_backend_deserializes_strict_values() {
     assert!(toml::from_str::<ShellConfig>(r#"sandbox_backend = "none""#).is_err());
 }
 
+/// `[shell].jailbroker_socket` is the operator's spelling of where the daemon listens; an
+/// omitted key leaves the resolver to use the daemon's own default.
+#[test]
+fn jailbroker_socket_takes_the_path_the_operator_wrote() {
+    let configured: ShellConfig =
+        toml::from_str(r#"jailbroker_socket = "/var/run/meka-jailbroker.sock""#)
+            .expect("deserialize a socket path");
+    assert_eq!(
+        configured.jailbroker_socket.as_deref(),
+        Some(std::path::Path::new("/var/run/meka-jailbroker.sock"))
+    );
+    let omitted: ShellConfig = toml::from_str("").expect("an empty [shell]");
+    assert!(omitted.jailbroker_socket.is_none());
+    assert_eq!(
+        std::path::Path::new(DEFAULT_JAILBROKER_SOCKET),
+        std::path::Path::new("/var/run/jailbroker.sock")
+    );
+}
+
+/// A socket path for the resolver tests, whose platform ignores it.
+fn ignored_socket() -> &'static std::path::Path {
+    std::path::Path::new(DEFAULT_JAILBROKER_SOCKET)
+}
+
 /// When the user pins `sandbox_backend = "..."` explicitly, the resolver returns that choice
 /// with `auto_resolved == false`: no silent fallback even if the probe would suggest
 /// otherwise.
 #[cfg(target_os = "linux")]
 #[test]
 fn resolve_sandbox_backend_explicit_value_is_binding() {
-    let resolution = resolve_sandbox_backend(Some(SandboxBackend::Landlock));
+    let resolution = resolve_sandbox_backend(Some(SandboxBackend::Landlock), ignored_socket());
     assert_eq!(resolution.backend, SandboxBackend::Landlock);
     assert!(!resolution.auto_resolved);
     assert!(resolution.fallback_from.is_none());
 
-    let resolution = resolve_sandbox_backend(Some(SandboxBackend::Bubblewrap));
+    let resolution = resolve_sandbox_backend(Some(SandboxBackend::Bubblewrap), ignored_socket());
     assert_eq!(resolution.backend, SandboxBackend::Bubblewrap);
     assert!(!resolution.auto_resolved);
 }
@@ -2209,7 +2237,7 @@ fn resolve_sandbox_backend_explicit_value_is_binding() {
 #[cfg(target_os = "linux")]
 #[test]
 fn resolve_sandbox_backend_auto_resolves_when_unset() {
-    let resolution = resolve_sandbox_backend(None);
+    let resolution = resolve_sandbox_backend(None, ignored_socket());
     assert!(resolution.auto_resolved);
     assert!(matches!(
         resolution.backend,
@@ -2222,19 +2250,30 @@ fn resolve_sandbox_backend_auto_resolves_when_unset() {
     );
 }
 
-/// An unset value resolves to the platform's own sandbox on macOS and Windows: a probe that
-/// reflects what this host has, surfaced as `Ok(...)` so the consumer can drop into the
+/// An unset value resolves to the platform's own sandbox on macOS, Windows and FreeBSD: a probe
+/// that reflects what this host has, surfaced as `Ok(...)` so the consumer can drop into the
 /// platform's spawn path, or `Missing` with the reason.
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn resolve_sandbox_backend_uses_platform_sandbox_on_non_linux() {
     use crate::sandbox::{BackendProbe, SandboxCapability};
 
-    match resolve_sandbox_backend(None).probe {
-        BackendProbe::Ok(SandboxCapability::Unavailable) => {
-            panic!("Ok(Unavailable) is incoherent: expected a real capability or Missing")
-        }
-        BackendProbe::Ok(_) | BackendProbe::Missing { .. } => {}
+    let resolution = resolve_sandbox_backend(None, ignored_socket());
+    // Checked with a predicate rather than a pattern, because `Ok(Unavailable)` is the one
+    // incoherent answer and a pattern naming it would leave every other arm unreachable on a
+    // platform where `detect()` can return it.
+    #[cfg(target_os = "freebsd")]
+    assert_eq!(
+        resolution.backend,
+        SandboxBackend::Jailbroker,
+        "FreeBSD's backend is the jailbroker, and is reported as itself"
+    );
+    match resolution.probe {
+        BackendProbe::Ok(capability) => assert!(
+            !matches!(capability, SandboxCapability::Unavailable),
+            "Ok(Unavailable) is incoherent: expected a real capability or Missing"
+        ),
+        BackendProbe::Missing { .. } => {}
         other => panic!("unexpected probe variant on non-Linux: {other:?}"),
     }
 }

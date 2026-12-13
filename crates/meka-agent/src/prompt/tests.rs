@@ -3613,6 +3613,11 @@ fn the_environment_block_names_the_additional_readable_directories() {
                 !shell_confines_reads,
                 "{level}: {context}"
             );
+            assert_eq!(
+                context.contains("the jail's mount set"),
+                cfg!(target_os = "freebsd"),
+                "{context}"
+            );
         }
     }
     let open = build_environment_context(

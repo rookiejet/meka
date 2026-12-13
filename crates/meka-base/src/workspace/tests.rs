@@ -1105,6 +1105,7 @@ fn the_write_fence_refuses_meka_s_own_directories_under_a_containing_root() {
 }
 
 /// Under `base`, a directory `private` holding a `config.toml`, and a directory `beside` it.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn a_private_directory_and_one_beside_it(base: &Path) {
     std::fs::create_dir(base.join("private")).expect("private");
     std::fs::create_dir(base.join("beside")).expect("beside");
@@ -1116,6 +1117,7 @@ fn a_private_directory_and_one_beside_it(base: &Path) {
 /// fence, for a file in it, one not there yet and the directory itself; the write fence under a
 /// root that contains it; and the judge of a workspace root. The directory `beside` the other path
 /// stays in every door's reach, so what refuses is the directory and not the way there.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn every_door_keeps_a_private_directory_apart_through(private: &Path, other: &Path) {
     use crate::permission::Permission;
 
