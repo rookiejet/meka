@@ -271,12 +271,12 @@ fn a_backend_holds_a_setting_it_cannot_as_the_next_narrower_one() {
     }
     let usable = a_usable_capability();
     assert_eq!(held_network(&usable, Network::Host), Network::Host);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "freebsd"))]
     {
         assert_eq!(held_network(&usable, Network::Remote), Network::Host);
         assert_eq!(held_network(&usable, Network::None), Network::Host);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "freebsd")))]
     {
         assert_eq!(held_network(&usable, Network::Remote), Network::None);
         assert_eq!(held_network(&usable, Network::None), Network::None);
@@ -335,12 +335,12 @@ fn a_setting_the_backend_cannot_hold_is_warned_about_once_with_the_value_to_set(
     }
     let remote = startup_warnings(&state(Network::Remote));
     let none = startup_warnings(&state(Network::None));
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "freebsd")) {
         for logged in [&remote, &none] {
             assert!(
                 logged.contains("holds for `web_fetch` only")
                     && logged.contains("cannot cut a command off the network"),
-                "the token reaches the host at every setting: {logged:?}"
+                "this backend reaches the host at every setting: {logged:?}"
             );
         }
     } else {
@@ -408,7 +408,9 @@ fn an_unusable_backend_is_named_as_this_platform_calls_it() {
 
 /// With nothing pinned and both backends probed unusable, the warning gives both reasons and
 /// names no value to set, since neither would work; under a pin the other backend was not
-/// probed, and the remedy stands.
+/// probed, and the remedy stands. The pair is Linux's — Landlock falling back from Bubblewrap —
+/// and neither value exists on another platform.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_automatic_fallback_that_is_unusable_too_names_both_reasons_and_no_value() {
     use crate::config::SandboxBackend;
@@ -492,6 +494,22 @@ fn a_usable_capability() -> super::SandboxCapability {
     {
         super::SandboxCapability::RestrictedToken
     }
+    #[cfg(target_os = "freebsd")]
+    {
+        super::SandboxCapability::Jailbroker {
+            socket: ignored_socket().to_path_buf(),
+            writable_prefixes: vec![std::path::PathBuf::from("/tmp")],
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        target_os = "freebsd"
+    )))]
+    {
+        super::SandboxCapability::Unavailable
+    }
 }
 
 /// The Windows resolution takes the Linux shape: a pin is binding and probes that backend
@@ -563,6 +581,13 @@ fn the_windows_resolver_binds_a_pin_and_falls_back_from_appcontainer() {
     ));
 }
 
+/// A socket path for the resolver tests; a platform that ignores it never reads it, and
+/// FreeBSD's probe of it answers `Ok` or `Missing`, neither of which the assertions below
+/// mistake for a refusal.
+fn ignored_socket() -> &'static std::path::Path {
+    std::path::Path::new(crate::config::DEFAULT_JAILBROKER_SOCKET)
+}
+
 /// A pin from another platform's list is refused by the probe, on every platform alike and
 /// without running anything, and every value on this platform's list reaches a real probe. The
 /// list and the probe's arms are two statements of one fact; this is what holds them together.
@@ -570,7 +595,7 @@ fn the_windows_resolver_binds_a_pin_and_falls_back_from_appcontainer() {
 fn the_probe_refuses_exactly_the_values_this_platform_does_not_list() {
     use crate::config::SandboxBackend;
     for backend in SandboxBackend::ALL {
-        let resolution = super::resolve_sandbox_backend(Some(backend));
+        let resolution = super::resolve_sandbox_backend(Some(backend), ignored_socket());
         assert_eq!(
             resolution.backend, backend,
             "a pin is binding even when it is refused"
