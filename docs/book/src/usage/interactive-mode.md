@@ -6,6 +6,10 @@ Start Meka without `--oneshot` to open the interactive screen:
 meka
 ```
 
+[Append mode](#append-mode) is the other interactive renderer: `meka --renderer append`, or
+[`display.renderer = "append"`](../configuration/config-file.md#displayrenderer), prints each row
+once into the terminal's normal buffer instead. The rest of this page describes the screen.
+
 The screen takes over the terminal, the way an editor does. A new session opens on Meka's mark,
 the `M` of its icon in the terminal's cyan, two columns in, beside three lines: the version, with
 the commit the binary was built from (`-dirty` for a tree with uncommitted changes) and `debug`
@@ -416,6 +420,15 @@ with their state, and **Enter** offers reconnect, login and logout for the picke
 | `/log` | Show the recent log lines, at every level |
 | `/usage` | Show account rate-limit usage (subscription backends) |
 
+On Windows, `/cd` also accepts a managed WSL spelling such as
+`\\wsl.localhost\Ubuntu\home\dev\project`. The screen records one canonical spelling and the move
+is admitted by the runner before it commits; work still running under the old scope must stop first.
+In that directory the native shell and cwd-relative native file paths are refused with the remedy
+named: use `shell_execute`'s `wsl` route or the `subshell_*` tools for POSIX commands, and an
+absolute native path for a native file call. A recorded WSL directory is re-admitted when the
+session opens again; a spelling the effective configuration no longer admits stays in the row as
+history with execution refused.
+
 Some of the grammar the table compresses: a bare `/mcp` is `/mcp list`, and the picker shows each
 server the session's MCP client holds with its live state (`pending` / `connected` / `failed` /
 `disabled`), and a reconnect of one still pending says its state; `/task cancel all` is
@@ -620,3 +633,62 @@ task asked is not the turn's: it stays to be answered. Questions are put one at 
 tool calls dispatched together both ask, the second waits until the first is answered. A command's
 answer that arrives while a question is open, the `/mcp` picker included, never takes the
 question's place: it is said in the hint above the question instead.
+
+## Append mode
+
+`--renderer append`, or [`display.renderer = "append"`](../configuration/config-file.md#displayrenderer)
+in the config, opens the same session on the write-once renderer instead of the screen. It takes
+nothing away from the terminal: no alternate screen, no mouse capture, no redraws. Every row
+prints once under the prompt and stays where it printed, in the terminal's own buffer, so the
+terminal's scrollback, its own text selection and its copy keys all keep working, and a slow
+`ssh` link sees each row arrive once rather than watch a screen being repainted.
+
+The rows read like the screen's transcript in one column: `>` what you sent, `•` something the
+agent or Meka did, `!` a warning, `■` an error, and nothing for the answer itself. What the gutter
+said becomes status lines in the stream, in the color their kind wears over the dim of Meka's own
+words; a boundary reads `→← Context compacted`. An answer streams in as it arrives, a paragraph at
+a time (each prints when the blank line under it settles it), and once a row has printed nothing
+moves it: what the agent sends next adds rows below. Tool calls print when they settle, their
+arguments and results under the call's status line, and an MCP server's progress reports fold onto
+the call's own row. A prompt sent mid-turn is queued for the running turn and marked with the class
+it rode in as.
+
+A permission prompt is rows of the same transcript: the call and its arguments, the four answers
+spelled out, and a `>` line to answer on. `y` grants, `a` grants for the session, `n` denies, and
+`never` denies for the session; Esc withdraws the question. A server's URL consent prints the same
+way, with **Open in the browser** (`y`), **Skip** (`s`) and **Decline** (`n`); an MCP form is
+declined with a note, since a form has nowhere to type on one line. A `!command` is refused: run
+it in a shell.
+
+The composer sits at the bottom, one row per line typed into it (capped by the terminal's
+height, with the lines around the cursor showing). **Enter** sends; while a turn runs it queues the line for
+that turn, as the screen's send class says. **Up** and **Down** walk what you sent before, and
+`Ctrl+A`/`Ctrl+E`, `Ctrl+B`/`Ctrl+F`, `Ctrl+K`/`Ctrl+U`, `Ctrl+W`, `Ctrl+Y` and `Ctrl+_`/`Ctrl+Z`
+edit the line. **Alt+Enter** or **Ctrl+J** types a line break, and so does **Shift+Enter** on a
+terminal that speaks the kitty keyboard protocol, which append asks for only where the terminal
+says it does. A multi-line paste (bracketed paste, which append turns on) lands in the line as one
+paste and is sent by **Enter** as one prompt; on Windows the terminal is read as a raw VT stream so
+the paste markers reach the composer and a pasted paragraph is not sent a line at a time. A
+question's answer line takes the same paste with its breaks as spaces. **Tab** completes a slash
+command, and **Shift+Tab** cycles the permission level.
+
+While a turn runs, a working row above the input names what the agent is doing, how long it has
+run and `Esc to stop`; it stands still while a turn waits on an answer and clears when the turn
+ends. `Ctrl+C` and `Esc` run the same interrupt ladder as the screen: stop the turn, then the
+background work, then leave. `Ctrl+D` leaves on the empty composer of an idle run, as does `/exit`.
+The slash commands are the screen's and answer as rows; `/help` lists them with the keys above.
+Pickers need a name: `/resume SESSION`, `/skill NAME`, `/memory NAME`, since there is no panel to
+pick them in.
+
+Under the composer's input line sits the screen's status row: the permission level always opens
+it, then whatever [`display.status_row`](../configuration/config-file.md#displaystatus_row) lists:
+the working directory, the profile, the model, the context gauge, the running-work counts. It is
+redrawn in place along with the line being typed, the one thing a run like this redraws, so it
+never prints into the terminal's buffer and never scrolls the transcript. A hint the screen hangs
+on the row's right edge prints here as a row of its own instead.
+
+What append does not do is what the screen owns and rows cannot: scrolling a resumed session back
+into view, expanding and collapsing blocks, searching the transcript, mouse pickers, the
+composer's **Ctrl+R** recall search, image attachments, and the `!command` shell escape. The
+turn-end row prints if [`display.turn_end_summary`](../configuration/config-file.md#displayturn_end_summary)
+names one.

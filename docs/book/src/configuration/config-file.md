@@ -220,16 +220,33 @@ base_url = "https://gateway.example.test"
 interleaved_thinking = false
 ```
 
+### `binding_drop_past_reasoning`
+
+Whether budgeted thinking drops past turns' reasoning blocks on this account's requests, read by
+the API-key Messages backends (`anthropic-messages` and `opencode-go-messages`) only. A replayed
+block signed under a prefix that has since moved fails the whole request, and the binding the API
+offers in its place is not accepted under budgeted thinking on every model, so those requests send
+past turns without their reasoning and keep the current turn's whole. Unset derives the answer from
+the model name: a Sonnet or Haiku 5.5 drops, every other model keeps. `claude-subscription` reads
+no such key; its fixed endpoint derives the same answer from the model name.
+
+```toml
+[accounts.gateway]
+backend = "anthropic-messages"
+base_url = "https://gateway.example.test"
+binding_drop_past_reasoning = true
+```
+
 ### `prompt_cache_key`
 
-`openai-responses` only. Whether the request carries `prompt_cache_key`, OpenAI's hint for routing
+`openai-responses` and `opencode-go-responses` only. Whether the request carries `prompt_cache_key`, OpenAI's hint for routing
 one conversation's requests to the cache holding its prefix; Meka sends the session's id, as
 `chatgpt-subscription` does. Unset is `true`, which is what OpenAI's own API takes. An endpoint
 that rejects the field sets it `false`; most servers ignore a field they do not know.
 
 ### `stream_usage`
 
-`openai-chat-completions` only. Whether a streamed request asks for its usage with
+`openai-chat-completions` and `opencode-go` only. Whether a streamed request asks for its usage with
 `stream_options.include_usage`, without which OpenAI's own API reports none and the context gauge
 and automatic compaction read zero. Unset is `true`. An endpoint that rejects the field sets it
 `false`, and its usage is then whatever it reports unasked (OpenRouter reports it either way).
@@ -262,6 +279,36 @@ You can supply your own value if you want to control attribution explicitly:
 [accounts.work]
 backend   = "claude-subscription"
 device_id = "your-stable-id-here"
+```
+
+### `headers`
+
+`anthropic-messages`, `openai-chat-completions`, `openai-responses`, `opencode-go`,
+`opencode-go-messages` and `opencode-go-responses` only. Header entries every request the
+account's profiles make carries, as written: a tracing id, a gateway's routing key, anything else
+the endpoint reads and Meka has no field for. Each key is a header name and its value a header
+value, an empty one sent empty rather than dropped. A name Meka writes on the request itself is
+refused when the config loads and by every command that writes an account or a profile, naming the
+name; Meka reserves the header names it writes on that backend, so what is refused follows the wire
+the backend speaks.
+
+A profile's own `headers` table joins this one: a name both state goes out with the profile's
+value, in the account's position. Values may hold a secret, so listings and the HTTP API show the
+names alone. A `${VAR}` or `${VAR:-default}` in a value resolves against Meka's environment as
+the request is assembled; one that cannot resolve refuses the send rather than going out as its
+placeholder.
+
+The two subscription backends send the official client's request and read no `headers`; a table on
+such an account is reported at startup and refused by `meka account add`. Set entries with
+`meka account add <name> --header NAME=VALUE`, repeatable.
+
+```toml
+[accounts.work]
+backend = "anthropic-messages"
+
+[accounts.work.headers]
+x-trace-id = "${TRACE_ID}"
+x-route    = "eu"
 ```
 
 ## Profile fields
@@ -426,7 +473,7 @@ Claude-only. How the request encodes extended thinking, and whether it asks for 
 | Value | Wire shape |
 |-------|-----------|
 | `adaptive` (default) | `thinking: {"type": "adaptive"}`: the model sets its own budget. Claude 4.6+ |
-| `budgeted` | `thinking: {"type": "enabled", "budget_tokens": N}`, with N from [`thinking_budget`](#thinking_budget), else [`[thinking].budget`](#thinkingbudget), else 16000. Required by pre-4.6 Claude, and the form most third-party Anthropic-compatible servers implement |
+| `budgeted` | `thinking: {"type": "enabled", "budget_tokens": N}`, with N from [`thinking_budget`](#thinking_budget), else [`[thinking].budget`](#thinkingbudget), else 16000. Required by pre-4.6 Claude, and the form most third-party Anthropic-compatible servers implement. On Sonnet 5.5 and Haiku 5.5 Meka also removes the reasoning from earlier turns, since those models refuse the binding that would let the API drop it |
 | `off` | No `thinking` field |
 
 One knob rather than two: it replaces both the old on/off switch and the encoding Meka used to infer from the model name. The right value depends on the model *and* on what the endpoint implements, which Meka can't determine, so the profile states it, and a profile whose `model` later changes is yours to keep correct.
@@ -547,6 +594,36 @@ model                = "gpt-6-sol"
 cyber_access_program = "daybreak_blue"
 ```
 
+### `headers`
+
+`anthropic-messages`, `openai-chat-completions`, `openai-responses`, `opencode-go`,
+`opencode-go-messages` and `opencode-go-responses` only. Header entries every request the profile
+makes carries, joining the [account's](#headers) table: a name both state goes out with the
+profile's value. They ride every request to the model, compaction summaries and sub-agents on the
+profile included. A name Meka writes on the request itself is refused when the config loads and by
+every command that writes a profile, naming the name; Meka reserves the header names it writes
+on that backend, so what is refused follows the wire the backend speaks. Values may hold a
+secret, so listings and the HTTP API show the names alone. A `${VAR}` or
+`${VAR:-default}` in a value resolves against Meka's environment as the request is assembled; one
+that cannot resolve refuses the send rather than going out as its placeholder.
+
+The two subscription backends read no `headers`, because their request is the official client's; a
+table on such a profile is reported at startup and refused by `meka profile add` and
+`meka profile set`.
+
+Set one entry with `meka profile set <name> headers.<name> <value>`, or on `meka profile add` with
+`--header NAME=VALUE`, repeatable. An empty value is sent empty rather than dropped.
+
+```toml
+[profiles.edge]
+account = "openrouter"
+model   = "qwen/qwen3-235b-a22b"
+
+[profiles.edge.headers]
+x-trace-id = "${TRACE_ID}"
+x-route    = "eu"
+```
+
 ### `parameters`
 
 `anthropic-messages`, `openai-chat-completions`, `openai-responses`, `opencode-go`,
@@ -573,8 +650,9 @@ provider    = { order = ["deepinfra"], allow_fallbacks = false }
 A setting Meka understands is a profile field of its own, never a parameter: `effort` and
 `max_output_tokens` are sent under each backend's own name, and `thinking` decides fields of its
 own. So a field Meka writes itself is refused when the config loads and by every command that
-writes a profile, naming the profile field to set instead; each backend's page lists the fields
-it writes. A server's other name for one of them is not refused: on a server that reads
+writes a profile, naming the profile field to set instead; Meka reserves the field names it
+writes on that backend, so what is refused follows the wire the backend speaks. A server's other
+name for one of them is not refused: on a server that reads
 `max_tokens` and not `max_completion_tokens`, leave `max_output_tokens` unset and send
 `max_tokens` here.
 
@@ -1020,6 +1098,53 @@ Default: `/var/run/jailbroker.sock`.
 jailbroker_socket = "/var/run/jailbroker.sock"
 ```
 
+### `[shell.wsl]`
+
+Windows only. Configure one trusted WSL 2 distribution. Unset by default; no distribution is
+selected automatically. The table requires `shell.sandbox = true` and is independent of
+`shell.sandbox_backend`, which selects the native Windows sandbox.
+
+```toml
+[shell.wsl]
+distribution = "Ubuntu"
+# runner = "/usr/local/bin/meka-runner"
+```
+
+Use the name from `wsl --list --verbose`, including its exact spelling in a WSL grant path.
+`runner` overrides the absolute Linux path checked for an installed binary; it defaults to
+`/usr/local/bin/meka-runner`. An absent runner selects the bundled copy if one was embedded in the
+Windows build, but a runner that is present and fails the installation checks is an error. A
+`wsl` entry in [`serve.command_targets`](#servecommand_targets) needs this table and a usable
+sandbox; an entry naming no configured target is refused at startup.
+
+### `[shell.ssh]`
+
+Named SSH targets. Each target is one table under `[shell.ssh]`, named by the identifier a command
+route and a memory scope use. Every field but `port` and `certificate` is required, and a target is
+refused at startup when one is missing or ill-formed.
+
+```toml
+[shell.ssh.build]
+host = "build.example.net"
+user = "dev"
+key = "C:\\Users\\me\\.ssh\\id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL0example"
+# port = 22
+# certificate = "C:\\Users\\me\\.ssh\\id_ed25519-cert.pub"
+```
+
+| Field | Description |
+|---|---|
+| `host` | Host name or IP address. |
+| `port` | Optional, the SSH port. Default: 22. |
+| `user` | Remote user name. |
+| `key` | Path to the private key used for authentication. |
+| `host_key` | Required, the server's public key in OpenSSH `<type> <base64>` form, as in a `known_hosts` line. `ssh-ed25519`, `ssh-rsa`, the ECDSA P-256/384/521 types and the FIDO `sk-` types are accepted. |
+| `certificate` | Optional, a client certificate for `key`. It is not proof of the server's identity and does not replace `host_key`. |
+
+The pinned key is presented through a private known-hosts file written for that call. A served
+session reaches a target only where [`serve.command_targets`](#servecommand_targets) names it.
+
 ## `[tools]`: built-in tool filters
 
 The three knobs `[[mcp.servers]]` exposes for MCP tools also apply to Meka's built-in tools (`file_read`, `file_write`, `shell_execute`, etc.) via a top-level `[tools]` table. MCP per-server filtering is separate from this and keeps its own namespaces; this block only affects the built-ins.
@@ -1401,9 +1526,44 @@ max_redirects = 0
 
 ## `[display]`
 
-Settings for the interactive screen: the two rows it composes, whether finished steps fold and
-streaming thinking shows open, the session id lines, what Enter does while a turn runs, the mouse,
-and `stream`, which also decides how a one-shot run asks the provider.
+Settings for the interactive session: which renderer draws it, the two rows the screen composes,
+whether finished steps fold and streaming thinking shows open, the session id lines, what Enter does
+while a turn runs, the mouse, and `stream`, which also decides how a one-shot run asks the provider.
+
+### `display.renderer`
+
+Which renderer draws the interactive session:
+
+| Value | |
+|-------|---|
+| `screen` (default) | The full-screen renderer. It owns the terminal while it runs: the alternate screen, the mouse when [`display.mouse`](#displaymouse) is on, a transcript it redraws and moves through. |
+| `append` | The write-once renderer. Rows print once under the prompt and stay in the terminal's own buffer (the normal screen, its scrollback, and the terminal's own text selection). Nothing that has printed is ever redrawn, nothing scrolls on its own, and no mouse is captured whatever `display.mouse` says. |
+
+Append mode suits terminals where a screen fights the user: over `ssh` on a link whose round trip
+makes every redraw visible, on terminals without the escape sequences the screen wants, and in any
+workflow that treats the transcript as text to select and copy mid-run. It keeps its own one-line
+editor with history, prints streamed answers paragraph by paragraph as each settles, tool calls
+when they settle, permission prompts inline with a one-line answer, and a working row that names
+`Esc to stop`. See [Append mode](../usage/interactive-mode.md#append-mode).
+
+Rows print flush left, with no gutter: each row's text sits where a copy of it would land (past
+the gutter and a code block's margin, a line the width folded whole again), so the terminal's own
+selection copies what is on the screen. What the gutter said stays as status lines in the stream,
+in the color their kind wears over the dim that marks the screen's own words: an act `•`, an error
+`■`, a warning its `!`, a prompt `>`, and a boundary its `→←`. A tool call's result prints flush
+under its call's status line; a list's hang and a quote's bar stay, since they are the text's own
+shape. A prompt's status line names the level it ran under and the class it rode in as.
+
+[`display.turn_end_summary`](#displayturn_end_summary) still applies to the row that closes a turn,
+and [`display.status_row`](#displaystatus_row) composes the row under the composer's input line,
+redrawn in place with it rather than printed. The `--renderer` flag overrides this for one run.
+
+```toml
+[display]
+renderer = "append"
+```
+
+Default: `screen`
 
 ### `display.status_row`
 
@@ -1427,7 +1587,9 @@ Where the row is narrow, the level stays whole and the readings give way to it, 
 not at all, from the last, since a reading cut short reads as another number; the facts after the
 level give way from the last too: the one that no longer fits is cut (a path from its start), or
 dropped when too little of it would show. A word that is not one of these, or one listed twice, is
-refused by name.
+refused by name. On the [append renderer](#displayrenderer) the row is the one under the
+composer's input line, redrawn in place with it; a hint the screen hangs on the row's right edge
+prints here as a row of its own instead.
 
 ```toml
 [display]
@@ -1568,7 +1730,8 @@ Whether the interactive screen captures the mouse. With it on, the wheel scrolls
 click expands or collapses a block, and a click in the composer places its cursor; the terminal's
 own click-and-drag then needs its modifier key
 (Shift in most terminals, Option in iTerm2) to select text. With it off the mouse is the terminal's,
-and the keyboard still scrolls and toggles. See
+and the keyboard still scrolls and toggles. The [append renderer](#displayrenderer) captures no
+mouse at all, so the key is the screen's alone. See
 [Scrolling and the mouse](../usage/interactive-mode.md#scrolling-and-the-mouse).
 
 Default: `true`
@@ -1859,6 +2022,25 @@ scopes = [
 ```
 
 Scopes are flat: `memory:r` does not imply `memory:w`, and neither implies the other. See the [HTTP API scope table](../usage/http-api.md#scopes) for what each permits. A scope Meka does not have, a typo like `sessions:write` among them, is a startup **error** that names the scopes there are.
+
+### `serve.command_targets`
+
+Command targets a served session may reach: `wsl`, the [managed WSL execution target](#shellwsl),
+or `ssh:<name>`, one [`[shell.ssh.<name>]`](#shellssh) target.
+
+| Type | Default |
+|------|---------|
+| `array` of `string` | `[]` |
+
+```toml
+[serve]
+command_targets = ["wsl", "ssh:build"]
+```
+
+A session you launch yourself (the screen, a one-shot run, `meka acp`) reaches every configured
+target whatever this list says. The list exists because a served session's clients attach to a
+standing server rather than launching Meka, so the process's command targets reach them only where
+you name them. An entry naming no configured target is refused at startup.
 
 ### `[[serve.webhooks]]`
 

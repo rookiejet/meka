@@ -756,9 +756,78 @@ impl From<TurnEndFact> for String {
     }
 }
 
+/// How an interactive session draws. The screen owns the terminal and repaints it; the append
+/// renderer prints each row once into the terminal's normal buffer, where its scrollback and
+/// selection keep working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Renderer {
+    /// The retained terminal screen.
+    Screen,
+    /// Rows appended to the normal buffer, never redrawn.
+    Append,
+}
+
+impl Renderer {
+    /// Every renderer, in the order the documentation lists them.
+    pub const ALL: [Renderer; 2] = [Self::Screen, Self::Append];
+
+    /// The word the config file, the flag and the docs use for the renderer.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Screen => "screen",
+            Self::Append => "append",
+        }
+    }
+}
+
+impl std::fmt::Display for Renderer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for Renderer {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, String> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|renderer| renderer.name() == value)
+            .ok_or_else(|| {
+                format!(
+                    "'{value}' is not a renderer. Supported: {}",
+                    Self::ALL
+                        .iter()
+                        .map(|renderer| renderer.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+    }
+}
+
+impl TryFrom<String> for Renderer {
+    type Error = String;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<Renderer> for String {
+    fn from(renderer: Renderer) -> Self {
+        renderer.name().to_string()
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayConfig {
+    /// How the interactive chat draws: the retained `screen`, or `append` rows to the normal
+    /// buffer. `--renderer` overrides it for one run. Unset shows the screen.
+    pub(crate) renderer: Option<Renderer>,
     /// What the status row under the composer shows, in the order each side shows its own. Unset
     /// shows [`StatusFact::DEFAULT_ROW`].
     pub(crate) status_row: Option<Vec<StatusFact>>,
@@ -2136,6 +2205,8 @@ pub struct CliOverrides {
     /// `--additional-readable-directory`, pinned as the workspace's are.
     pub additional_readable_directories: Vec<std::path::PathBuf>,
     pub no_stream: bool,
+    /// `--renderer` on the run.
+    pub renderer: Option<Renderer>,
     pub resume: Option<Option<String>>,
     pub continue_last: bool,
     pub prompt: Option<String>,
@@ -2307,6 +2378,8 @@ pub struct ResolvedConfig {
     pub show_session_id_on_create: bool,
     pub show_session_id_on_resume: bool,
     pub show_session_id_on_exit: bool,
+    /// Resolved `[display].renderer`, as `--renderer` left it.
+    pub renderer: Renderer,
     /// Resolved `[display].mouse`.
     pub mouse: bool,
     /// Resolved `[display].wheel_rows`.
@@ -3500,6 +3573,10 @@ impl ResolvedConfig {
             show_session_id_on_create: file_display.show_session_id_on_create.unwrap_or(false),
             show_session_id_on_resume: file_display.show_session_id_on_resume.unwrap_or(false),
             show_session_id_on_exit: file_display.show_session_id_on_exit.unwrap_or(true),
+            renderer: overrides
+                .renderer
+                .or(file_display.renderer)
+                .unwrap_or(Renderer::Screen),
             mouse: file_display.mouse.unwrap_or(true),
             wheel_rows: file_display.wheel_rows.unwrap_or(1),
             send_class: file_display.send_class.unwrap_or_default(),
