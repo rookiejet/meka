@@ -106,8 +106,9 @@ struct Run {
     /// The terminal as each of `screens` stood, for what a row's text does not say: the colors of
     /// its cells.
     terminals: Vec<vt100::Screen>,
-    /// The status the child exited with on its own by the time the driver gave up on it, or
-    /// `None` when it had to be killed.
+    /// The status the child left with on its own: its exit code, or -1 when a signal took it.
+    /// `None` until the child is reaped, which is every run a later pump produced: those runs
+    /// never reap, and an exit they claimed would be invented.
     exit: Option<i32>,
     /// Whether the child asked the terminal for the kitty keyboard protocol's disambiguated
     /// keys, which it does only where the terminal says it speaks it.
@@ -168,22 +169,30 @@ fn drive_run_sized(
     keep_master_here(master);
     let mut run = pump(master, inputs, kitty, columns);
     // SAFETY: `master` is the fd `forkpty` handed back and is still open here, and `pid` is the
-    // child it forked, reaped here and nowhere else.
-    run.exit = unsafe {
+    // child it forked, reaped here and nowhere else. Closing the master is part of what makes
+    // the child leave, so it is waited for with the same patience `terminal_taken_away` waits
+    // with rather than checked once: an exit is not owed within the one syscall the close takes.
+    run.exit = Some(unsafe {
         libc::close(master);
         let mut status = 0;
-        if libc::waitpid(pid, &mut status, libc::WNOHANG) == pid {
-            Some(if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else {
-                -1
-            })
-        } else {
-            libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, &mut status, 0);
-            None
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if libc::waitpid(pid, &mut status, libc::WNOHANG) == pid {
+                break if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    -1
+                };
+            }
+            if Instant::now() > deadline {
+                let account = hang_account(pid);
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &mut status, 0);
+                panic!("the session never left when it was asked to; the child was:\n{account}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-    };
+    });
     run
 }
 
@@ -194,6 +203,26 @@ fn keep_master_here(master: RawFd) {
     // SAFETY: `master` is the fd `forkpty` just handed back.
     let flagged = unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) };
     assert!(flagged == 0, "close-on-exec on the master");
+}
+
+/// The kernel's account of where a driven session stood when the driver gave up waiting for it to
+/// leave: what it is doing and what it holds open, for a give-up that means the run under test
+/// hung. Best effort and cross-platform: a tool that is missing simply notes itself in the text.
+/// The account rides the failure that accompanies it out of the test harness — it must never
+/// touch the working tree.
+fn hang_account(pid: i32) -> String {
+    let cmd = format!(
+        "ps -o pid,stat,wchan,command -p {pid}
+        procstat -t {pid}
+        procstat -f {pid} | head -30
+        timeout 3 truss -p {pid} 2>&1 | tail -30"
+    );
+    let Ok(out) = std::process::Command::new("sh").arg("-c").arg(cmd).output() else {
+        return format!("nothing: the tools that read what child {pid} holds did not run");
+    };
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    text
 }
 
 /// A `meka` command line with everything its exec needs laid out ahead of the fork: the child of
@@ -221,7 +250,9 @@ impl PreparedExec {
             .args(args)
             .current_dir(install.work_dir())
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            // /usr/local/bin holds pkg's python3 on the BSDs, and the MCP fixtures spawn it:
+            // without the directory the spawn failed as if the fixture were broken.
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin")
             .env("TERM", "xterm-256color")
             // The sandbox advisories are facts about the kernel the suite runs on, and would be
             // rows of their own on the screen. The two `rmcp` directives are Meka's defaults,
@@ -307,7 +338,7 @@ impl PreparedExec {
 }
 
 /// Read the master side into a terminal emulator, snapshotting the screen and sending the next
-/// input whenever the child falls quiet: the first once the screen has drawn its bottom row, and
+/// input whenever the child falls quiet: the first once the screen has drawn, and
 /// one that waits for no row once no turn runs, unless it is meant for the turn. Answers the
 /// child's keyboard protocol query the way a terminal would, since crossterm waits two seconds for
 /// the answer, and reports whether the child then asked for the protocol.
@@ -316,12 +347,12 @@ fn pump(master: RawFd, inputs: &[&str], kitty: bool, columns: u16) -> Run {
 }
 
 /// [`pump`] for a screen an earlier pump has seen drawn: this pump's emulator sees only the cells
-/// that change from here on, so its first input waits for no bottom row.
+/// that change from here on, so its first input waits for no draw.
 fn pump_again(master: RawFd, inputs: &[&str]) -> Run {
     pump_from(master, inputs, false, COLUMNS, true)
 }
 
-/// [`pump`], told whether the screen has already drawn its bottom row.
+/// [`pump`], told whether the screen has already drawn.
 fn pump_from(master: RawFd, inputs: &[&str], kitty: bool, columns: u16, drawn: bool) -> Run {
     let mut drawn = drawn;
     let mut parser = vt100::Parser::new(screen_size(ROWS), screen_size(columns), 0);
@@ -340,9 +371,35 @@ fn pump_from(master: RawFd, inputs: &[&str], kitty: bool, columns: u16, drawn: b
     let mut settled = settled_rows(&parser);
     // The first send waits longer: the child has a store to migrate before it draws anything.
     let mut quiet_needed = Duration::from_millis(2500);
-    let deadline = Instant::now() + Duration::from_secs(90);
+    // Patience is kept per input and not for the drive: one input can sit behind a whole slow
+    // chain, a store to migrate, a streamed reply, a server coming up, and the slowest of those
+    // chains measures past a minute and a half under this suite's slowest machine. A single span
+    // covering the whole drive would cut captures short mid-chain, and a capture cut short
+    // surfaces as an index error in whatever test asked for it, far from what went wrong. A wait
+    // that runs out says so instead: the input, the row it waited for, and the screen it stood
+    // on. Twice the slowest chain is the margin.
+    let patience = Duration::from_secs(300);
+    let mut sent = Instant::now();
 
-    while Instant::now() < deadline {
+    loop {
+        if sent.elapsed() > patience {
+            let Some(line) = pending.last() else {
+                // Every input is in and the child has not settled: what it has drawn is what
+                // there is to capture.
+                break;
+            };
+            let why = awaited(line).map_or(
+                "the screen never stood still long enough to type".to_string(),
+                |(row, _)| format!("no row ever held {row:?}"),
+            );
+            panic!(
+                "the drive waited {patience:?} to send {line:?} (input {} of {}) and gave up: \
+                 {why}; the screen stood:\n{}",
+                inputs.len() - pending.len() + 1,
+                inputs.len(),
+                rows_of(&parser).join("\n"),
+            );
+        }
         // SAFETY: `master` is open, and the buffer outlives the call.
         let read = unsafe {
             let mut poll = libc::pollfd {
@@ -380,16 +437,28 @@ fn pump_from(master: RawFd, inputs: &[&str], kitty: bool, columns: u16, drawn: b
         } else if read == 0 {
             break;
         }
+        // Nothing is typed before the child has drawn. Until it takes its terminal into its own
+        // hands the pty is still canonical, and the canonical line discipline takes the submit's
+        // carriage return for a line break, so the composer receives a newline where an Enter was
+        // meant and the turn never opens: the marker behind the next input then never arrives, and
+        // the loss is found screens away as a capture that holds too little. What is typed before
+        // the draw is echoed back over the very rows a capture is about to read.
+        if !drawn {
+            // "Drawn" means the screen the child draws on its own: the status row at its bottom,
+            // under the composer, is what it puts there once it has taken the terminal. Any
+            // non-empty row is a weaker gate, since echoed input or an early banner would open
+            // the composer before the child is ready to receive it, so the last non-empty row
+            // must be that bottom row.
+            drawn = rows_of(&parser)
+                .last()
+                .is_some_and(|row| is_bottom_row(row));
+        }
         // Judged whether or not bytes arrived: the working row's spinner has the child writing
         // every frame of a turn, and a capture mid-turn is what some tests are for.
-        if last_activity.elapsed() > quiet_needed {
+        if drawn && last_activity.elapsed() > quiet_needed {
             let rows = rows_of(&parser);
-            // The screen draws only once it has made the terminal raw: a line typed sooner meets
-            // the line discipline, which turns its Enter into a line feed.
-            drawn = drawn || rows.last().is_some_and(|row| is_bottom_row(row));
             let ready = match pending.last() {
                 None => true,
-                Some(_) if !drawn => false,
                 Some(line) => match awaited(line) {
                     Some((row_text, _)) => rows.iter().any(|row| row.contains(row_text)),
                     None => {
@@ -422,6 +491,7 @@ fn pump_from(master: RawFd, inputs: &[&str], kitty: bool, columns: u16, drawn: b
                     }
                     last_activity = Instant::now();
                     quiet_needed = Duration::from_millis(1500);
+                    sent = Instant::now();
                 }
                 // Everything sent and the child has gone quiet: it has exited or is idle, and
                 // either way there is nothing left to capture.
@@ -433,6 +503,8 @@ fn pump_from(master: RawFd, inputs: &[&str], kitty: bool, columns: u16, drawn: b
     Run {
         screens,
         terminals,
+        // Unreaped until `drive_run_sized` waits for the child; a later pump's run carries
+        // `None`, because its child is still the screen under test.
         exit: None,
         enhanced,
         clipboard: last_clipboard_write(&raw),
@@ -2368,9 +2440,10 @@ fn leaving_during_a_turn_stops_it() {
     let install = screen_install("read", "", "");
     install.write_script(LONG_TURN);
     let run = drive_run(&install, &["go", &format!("{INTO_THE_TURN}/exit")], false);
-    assert!(
-        run.exit.is_some(),
-        "Meka was still running the turn after the screen left: {:#?}",
+    assert_eq!(
+        run.exit,
+        Some(0),
+        "the turn was stopped and the run left cleanly rather than working on headless: {:#?}",
         run.screens
     );
 }
@@ -2983,14 +3056,20 @@ fn marker(tag: &str) -> String {
 
 /// The pids whose command line carries `marker`.
 fn processes_running(marker: &str) -> Vec<i32> {
-    // `/proc` where there is one; macOS has none, and `ps` answers the same question there.
+    // `/proc` where it is mounted; macOS has none, and `ps` answers the same question there.
+    // An unmounted procfs is an empty directory, and reading that as "no processes at all" is
+    // how this check lied on FreeBSD, so the scan only counts when pids are in it.
     if let Ok(entries) = std::fs::read_dir("/proc") {
         let mut found = Vec::new();
+        let mut pids = 0;
+        let mut unreadable = 0;
         for entry in entries.flatten() {
             let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
                 continue;
             };
+            pids += 1;
             let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                unreadable += 1;
                 continue;
             };
             if String::from_utf8_lossy(&cmdline)
@@ -3000,10 +3079,19 @@ fn processes_running(marker: &str) -> Vec<i32> {
                 found.push(pid);
             }
         }
-        return found;
+        // A mounted `/proc` whose cmdlines could not be read says nothing: returning the empty
+        // `found` would report "nothing running" for processes the scan never saw. Fall through
+        // to `ps`, which answers the same question on the same host.
+        if pids > 0 && (unreadable == 0 || !found.is_empty()) {
+            return found;
+        }
     }
+    // `-x` is not decoration: the commands being looked for run in their own sessions without
+    // a controlling terminal, and BSD ps drops every process without one however the other
+    // flags are spelled. The keywords come without `=headers` because BSD ps reads everything
+    // after `=` as header text: `pid=,args=` is one column whose rows carry no command at all.
     let Ok(listed) = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=,args="])
+        .args(["-Ax", "-o", "pid,args"])
         .output()
     else {
         return Vec::new();
