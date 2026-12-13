@@ -724,6 +724,30 @@ pub(crate) async fn evaluate_gate(
     let probe = run_probe(&gate.probe, timeout, cwd, tools, session_id).await?;
     apply_predicate(&gate.predicate, &probe, gate.last_output.as_deref())
 }
+
+/// The refusal a gate's probe meets when the session's working directory is a WSL directory, or a
+/// WSL-looking spelling that does not classify as one: the probe is not run and the caller is told
+/// why. A WSL path must not silently become a native directory for a gate — no fallback to the
+/// process directory, no `current_dir`, and no tool call against it — so the refusal is the
+/// probe-error shape, which reads as "the probe could not run", never as the condition passing or
+/// failing.
+fn wsl_probe_refusal(cwd: Option<&std::path::Path>) -> Option<String> {
+    let cwd = cwd?;
+    match meka_base::paths::WslDirectory::from_run_directory(cwd) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(format!(
+            "the gate's session directory '{}' is a WSL directory; gate probes run only against a \
+             native directory and cannot run there",
+            cwd.display()
+        )),
+        Err(reason) => Some(format!(
+            "the gate's session directory '{}' is not a valid WSL directory ({reason}); gate probes \
+             cannot run there",
+            cwd.display()
+        )),
+    }
+}
+
 /// Obtain the value a gate judges, without judging it.
 pub(crate) async fn run_probe(
     probe: &GateProbe,
@@ -732,6 +756,11 @@ pub(crate) async fn run_probe(
     tools: Option<&dyn GateTools>,
     session_id: Option<uuid::Uuid>,
 ) -> Result<ProbeOutcome, String> {
+    // One choke point for both probes: a gate's session directory that is a WSL directory (or a
+    // malformed WSL spelling) never becomes a native directory for a probe.
+    if let Some(refusal) = wsl_probe_refusal(cwd) {
+        return Err(refusal);
+    }
     match probe {
         GateProbe::Shell { command } => run_shell_probe(command, timeout, cwd).await,
         GateProbe::Tool { name, arguments } => {
@@ -762,6 +791,13 @@ pub(crate) async fn run_shell_probe(
     /// How long a probe's output is waited for once its command has ended: a process it started
     /// and left behind can hold the pipe open, and the probe is not held for it.
     const GATE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+    // Before the directory check and its fallback: a WSL session directory (or a malformed WSL
+    // spelling) is refused rather than skipped past into the process's own directory, and nothing
+    // is spawned at all.
+    if let Some(refusal) = wsl_probe_refusal(cwd) {
+        return Err(refusal);
+    }
 
     let mut builder = gate_command_builder(command);
     // The creating session's directory, not the host process's. A gate is almost always written by

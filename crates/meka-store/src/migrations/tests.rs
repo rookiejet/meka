@@ -618,6 +618,7 @@ fn the_ledger_is_append_only() {
             8772862175996257174_u64,
         ),
         ("stops_record_their_explanation", 1765779841476605064_u64),
+        ("memories_carry_scope", 14371866563334397535_u64),
     ];
     /// Every column-zero item of `production` that a step can name, by a call, as a value or
     /// as a constant it reads, whatever its visibility, with its text: an item the digest

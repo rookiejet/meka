@@ -6,7 +6,10 @@
 //! [`SkillCache::delete`]. The doors are made once, as the process is opened, and handed out as
 //! clones; the built-in tools are built at each ask.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -491,6 +494,19 @@ impl Installation {
     /// answers out of the settings and would otherwise read what failed to load as nothing.
     pub fn require_readable_config(&self) -> Result<()> {
         self.config.require_readable_config()
+    }
+
+    /// The canonical spelling and managed WSL admission of a working directory, through the same
+    /// door a session's creation or change asks. Hosts name this rather than resolving a WSL share
+    /// themselves.
+    pub async fn prepare_working_directory(&self, path: &Path) -> Result<PathBuf> {
+        crate::assembly::prepare_working_directory(self.config.as_ref(), path).await
+    }
+
+    /// The distribution a managed WSL working directory must name, omitted when this installation
+    /// admits none. `GET /v1/info` states it to a token that can see session directories.
+    pub fn admitted_wsl_distribution(&self) -> Option<&str> {
+        self.config.admitted_wsl_distribution()
     }
 
     /// `[serve].inbox_retry_ceiling` as the settings have it, the default when it is unset: how
@@ -1097,9 +1113,12 @@ impl BuiltinTools {
                 ..config.subagents.clone()
             },
         };
-        let cells = meka_tools::session::SessionCells::new(
+        let cwd = std::env::current_dir()?;
+        #[cfg(windows)]
+        let managed_wsl_cwd = cwd.clone();
+        let mut cells = meka_tools::session::SessionCells::new(
             shared_permission,
-            meka_base::workspace::SharedCwd::new(PathBuf::from(".")),
+            meka_base::workspace::SharedCwd::new(cwd),
             meka_base::workspace::SharedRoots::default(),
             meka_provider::PublishedProfile::unbound(),
             Arc::new(meka_base::ports::Unattended),
@@ -1107,6 +1126,13 @@ impl BuiltinTools {
             Arc::new(meka_base::ports::Unattended),
             &config.directories,
         );
+        cells.ssh_targets = config
+            .session_ssh()?
+            .into_iter()
+            .map(|(name, target)| (name, Arc::new(target)))
+            .collect();
+        #[cfg(windows)]
+        cells.set_managed_wsl(config.managed_wsl(Some(&managed_wsl_cwd))?.map(Arc::new));
         let unopened = Arc::new(Unopened);
         let registry = meka_tools::ToolRegistry::build_default(
             &materials,
@@ -1153,22 +1179,29 @@ impl BuiltinTools {
         ),
     ) -> crate::view::ConfiguredToolView {
         let override_entry = self.filter.permission_overrides.get(&name).copied();
+        let permission =
+            meka_tools::effective_permission(&self.filter.permission_overrides, &name, required);
+        let overridden = override_entry.is_some()
+            || (meka_base::subshell::is_tool(&name) && permission != required);
         let enabled = self.filter.admits(&name)
             && (self.agent_family_registered
                 || !meka_tools::subagent::AGENT_TOOL_NAMES.contains(&name.as_str()))
             && (self.web_fetch_registered || name != "web_fetch");
+        let routes = self.registry.command_routes();
+        let tool = crate::view::ToolView::new(name.clone(), description, permission, deferred);
+        let tool = if name == "shell_execute" && !routes.is_empty() {
+            tool.with_routes(
+                routes
+                    .iter()
+                    .map(crate::view::CommandRouteView::from_route)
+                    .collect(),
+            )
+        } else {
+            tool
+        };
         crate::view::ConfiguredToolView {
-            tool: crate::view::ToolView::new(
-                name,
-                description,
-                override_entry.unwrap_or(required),
-                deferred,
-            ),
-            permission_source: if override_entry.is_some() {
-                "override"
-            } else {
-                "builtin"
-            },
+            tool,
+            permission_source: if overridden { "override" } else { "builtin" },
             enabled,
         }
     }

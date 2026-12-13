@@ -740,6 +740,13 @@ const MIGRATIONS: &[Migration] = &[
         name: "stops_record_their_explanation",
         step: Step::Rust(stops_record_their_explanation),
     },
+    // A memory records where its fact applies: a Windows host, one WSL distribution, one
+    // configured SSH target, or portable on every target. Empty means portable, which is what
+    // every memory written before this migration reads as.
+    Migration {
+        name: "memories_carry_scope",
+        step: Step::Rust(memories_carry_scope),
+    },
 ];
 
 /// The explanation `stated` holds, as the wires read one from 0.100 on: a string with something
@@ -3389,7 +3396,7 @@ const HEAD_TABLES: &[&str] = &[
 
 /// The shape of the schema at head, as [`schema_fingerprint`] computes it. Pinned by
 /// `the_head_schema_fingerprint_is_pinned`, so a new migration updates this alongside the ledger.
-const HEAD_SCHEMA_FINGERPRINT: u64 = 7_471_482_584_958_421_530;
+const HEAD_SCHEMA_FINGERPRINT: u64 = 8_007_475_826_351_669_054;
 
 /// A digest of every table's columns, independent of how the table came to have them.
 ///
@@ -5811,6 +5818,17 @@ fn memories_carry_load_references_source_verification_and_expiry(
     Ok(())
 }
 
+/// Where a memory's fact applies: a Windows host, a particular WSL distro, a configured SSH
+/// target, or portable. The column is empty for portable, which is every memory written before
+/// this migration and the default for new ones.
+fn memories_carry_scope(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    if !table_has_column(transaction, "memories", "scope")? {
+        transaction
+            .execute_batch("ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT ''")?;
+    }
+    Ok(())
+}
+
 /// `projects` holds the projects, `sessions` and `memories` record the one they are on, and a
 /// memory's name is unique within its tier rather than across the store.
 ///
@@ -6589,14 +6607,14 @@ fn background_reports_name_only_their_tasks(
 /// Bring the frontmatter of a memory export file written at format `from` to `current`, the
 /// version this build writes, reporting whether `from` is one this build reads. An export is not
 /// the store, so the ledger never reaches it; this is the export's one conversion, and the
-/// versions it converts live here and nowhere else. The format has had one version, so there is
-/// nothing to rewrite yet: `frontmatter` is what the first conversion will edit.
+/// versions it converts live here and nowhere else. Version 1 named no `scope`, and the reader
+/// takes an absent scope as portable, so a version 1 file needs no rewrite to read at version 2.
 pub fn bring_memory_file_forward(
     _frontmatter: &mut yaml_serde::Value,
     from: u32,
     current: u32,
 ) -> bool {
-    from == current
+    from == current || (from == 1 && current == 2)
 }
 
 /// Bring a session archive written by an older Meka to the current shape, reporting whether it

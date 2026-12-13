@@ -51,6 +51,8 @@ async fn add_force_without_a_body_keeps_the_existing_one() {
 
         source: None,
 
+        scope: None,
+
         expires: None,
 
         verified: false,
@@ -88,6 +90,8 @@ async fn add_refuses_an_existing_name_without_force() {
         references: &[],
 
         source: None,
+
+        scope: None,
 
         expires: None,
 
@@ -869,7 +873,7 @@ async fn an_export_imports_back_as_it_was() {
         .expect("export");
     assert_eq!(
         std::fs::read_to_string(directory.join(memory::MEMORY_EXPORT_MANIFEST)).expect("manifest"),
-        "format_version = 1\n"
+        "format_version = 2\n"
     );
     assert!(directory.join("ops").join("deploy.md").is_file());
 
@@ -916,7 +920,7 @@ async fn an_export_imports_back_as_it_was() {
     );
     std::fs::write(
         bare.join(memory::MEMORY_EXPORT_MANIFEST),
-        "format_version = 2\n",
+        "format_version = 3\n",
     )
     .expect("manifest");
     let refused = run_import(&importing.memories(), &bare, true)
@@ -924,7 +928,7 @@ async fn an_export_imports_back_as_it_was() {
         .expect_err("a version this build does not read");
     assert_eq!(
         refused.to_string(),
-        "unsupported memory export format_version 2 (this build supports 1)"
+        "unsupported memory export format_version 3 (this build supports 2)"
     );
     assert!(
         target

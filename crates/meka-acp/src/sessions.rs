@@ -331,9 +331,11 @@ impl Host {
         }
     }
 
-    /// What a session opened with `directory` and `roots` the editor named is opened with. Opened
+    /// What a session opened with `directory` and `roots` the editor named is opened with. The
+    /// directory has already had its canonical spelling and managed WSL admission checked. Opened
     /// again once it has been let go for idleness, it takes them from its row, which another
-    /// process may have moved meanwhile ([`Self::open`]).
+    /// process may have moved meanwhile; activation re-admits a recorded WSL spelling
+    /// ([`Self::open`]).
     pub(super) fn opened_with(&self, directory: PathBuf, roots: Vec<PathBuf>) -> OpenOptions {
         OpenOptions {
             workspace: Some(Workspace { directory, roots }),

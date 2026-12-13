@@ -171,6 +171,7 @@ async fn an_account_is_not_added_on_a_base_url_the_backend_cannot_build_requests
             base_url: Some("127.0.0.1:8080"),
             settings: &OAuthSettings::default(),
             endpoint: EndpointSettings::default(),
+            headers: Vec::new(),
         },
         None,
         &token_store,

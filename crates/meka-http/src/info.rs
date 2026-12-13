@@ -62,11 +62,13 @@ pub(crate) async fn info(
     State(state): State<ServeState>,
     scoped: scope::Scoped<scope::AnyRead>,
 ) -> Json<InfoResponse> {
-    let levels = state.runtime.installation().levels();
+    let installation = state.runtime.installation();
+    let levels = installation.levels();
     Json(InfoResponse::new(
         &scoped.principal,
         levels.default,
         &levels.enabled,
+        installation.admitted_wsl_distribution(),
     ))
 }
 
@@ -392,6 +394,25 @@ pub(crate) struct InfoResponse {
     /// UTF-8.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) default_working_directory: Option<String>,
+    /// The managed execution targets a working directory may name, so a client learns what a
+    /// creation or working-directory setting will admit before naming one. Scoped like
+    /// [`Self::default_working_directory`], and omitted when the server admits none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) working_directory_targets: Option<WorkingDirectoryTargets>,
+}
+
+/// The managed execution targets a session's working directory can be admitted through.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct WorkingDirectoryTargets {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wsl: Option<WslDirectoryTarget>,
+}
+
+/// A working directory is admitted only inside this WSL distribution, and only when the whole
+/// managed target is enabled.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct WslDirectoryTarget {
+    pub(crate) distribution: String,
 }
 
 /// The default directory as the answer states it: left out, and said in the log, when the server
@@ -433,18 +454,29 @@ impl InfoResponse {
         principal: &Principal,
         default: meka_base::permission::Permission,
         enabled: &meka_base::permission::EnabledPermissions,
+        wsl_distribution: Option<&str>,
     ) -> Self {
         let mut scopes: Vec<String> = principal.scopes.to_vec();
         scopes.sort_unstable();
-        let default_working_directory = sees_session_directories(principal)
+        let sees_directories = sees_session_directories(principal);
+        let default_working_directory = sees_directories
             .then(super::sessions::default_working_directory)
             .and_then(stated_directory);
+        let working_directory_targets =
+            wsl_distribution
+                .filter(|_| sees_directories)
+                .map(|distribution| WorkingDirectoryTargets {
+                    wsl: Some(WslDirectoryTarget {
+                        distribution: distribution.to_string(),
+                    }),
+                });
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             default_permission: default.to_string(),
             enabled_permissions: enabled.iter().map(|p| p.to_string()).collect(),
             scopes,
             default_working_directory,
+            working_directory_targets,
         }
     }
 }

@@ -68,6 +68,89 @@ async fn detach(agent: &Agent) -> meka_tools::ToolOutput {
         .await
 }
 
+/// A run whose row a stop recorded before its start was claimed never runs its work: the claim
+/// is the serialization point, so the row the stop moved to `stopping` ends as the stop's, and
+/// the work's side effects never happen. The stop is recorded before the run is handed over, so
+/// the race has one winner by construction.
+#[tokio::test]
+async fn a_run_a_stop_recorded_first_never_starts_its_work() {
+    use meka_tools::Detachable as _;
+
+    let store = Store::for_test().await;
+    let session = store
+        .create_session(None, "test-profile".to_string())
+        .await
+        .expect("a session");
+    let tool = Arc::new(meka_tools::DetachableForTest(Arc::new(Fixture {
+        level: Permission::Read,
+    })));
+    let context = meka_tools::ToolContext::for_test(CancellationToken::new());
+    let meka_tools::Started::Running(work) = tool
+        .start(serde_json::json!({}), &context)
+        .await
+        .expect("started")
+    else {
+        panic!("the fixture's start leaves work to run");
+    };
+    let task = meka_base::task::BackgroundTask {
+        id: Uuid::new_v4().to_string(),
+        session_id: session,
+        tool: <dyn meka_tools::Tool>::definition(&*tool).name,
+        label: "fixture".to_string(),
+        status: meka_base::task::TaskStatus::Running,
+        outcome: None,
+        scratchpad_entry: None,
+        started_at: store.clock().now(),
+        finished_at: None,
+        announced_at: None,
+        delivered_at: None,
+        subagent_id: None,
+    };
+    let background = store.background_store();
+    background
+        .start_background_task(&task)
+        .await
+        .expect("row recorded");
+    background
+        .request_stop_background_tasks(vec![task.id.clone()])
+        .await
+        .expect("stop recorded first");
+
+    let run = Run {
+        task: task.clone(),
+        tool,
+        work,
+        context,
+        store: store.clone(),
+        requested_entry: None,
+        inherited_names: Vec::new(),
+    };
+    run.finish(|is_error| async move {
+        if is_error {
+            meka_base::task::TaskStatus::Canceled
+        } else {
+            meka_base::task::TaskStatus::Completed
+        }
+    })
+    .await;
+
+    let row = background
+        .background_task_by_id(&task.id)
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.status, meka_base::task::TaskStatus::Canceled);
+    let outcome = row.outcome.as_deref().unwrap_or_default();
+    assert!(
+        outcome.contains("before the work began"),
+        "a run that never started says so: {outcome}"
+    );
+    assert!(
+        !outcome.contains("done"),
+        "the work never ran, so its output is nowhere: {outcome}"
+    );
+}
+
 /// A detached call is admitted against the slots its session's calls hold before anyone is asked
 /// to approve it: at a full ceiling, the prompt would put a question whose yes could not start
 /// the call.

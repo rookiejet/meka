@@ -1169,10 +1169,11 @@ fn a_nested_parameter_is_written_whole_and_a_key_meka_writes_inside_is_refused()
                     account = \"work\"\nmodel = \"m\"\n";
     let set = |literal: &str| {
         let mut document = good.parse::<toml_edit::DocumentMut>().expect("parse");
-        set_profile_parameters(
+        set_profile_subtable(
             &mut document,
             "work",
-            &ParametersChange::Field(
+            "parameters",
+            &SubtableChange::Field(
                 "generation_config".to_string(),
                 Some(parameter_from_literal("generation_config", literal).expect("a literal")),
             ),

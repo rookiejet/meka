@@ -39,6 +39,34 @@ fn only_a_sessions_scope_shows_where_sessions_work() {
     ])));
 }
 
+/// The managed WSL distribution is stated only to a token that can already see where sessions
+/// work, and omitted for one that cannot or for a server that admits no distribution.
+#[test]
+fn info_states_the_admitted_wsl_distribution_to_session_readers() {
+    let enabled = meka_base::permission::EnabledPermissions::DEFAULT;
+    let default = meka_base::permission::Permission::Read;
+    let info = InfoResponse::new(
+        &principal(&["sessions:r"]),
+        default,
+        &enabled,
+        Some("Ubuntu"),
+    );
+    let document = serde_json::to_value(&info).expect("serializes");
+    assert_eq!(
+        document["working_directory_targets"]["wsl"]["distribution"],
+        "Ubuntu"
+    );
+
+    let without_scope =
+        InfoResponse::new(&principal(&["config:r"]), default, &enabled, Some("Ubuntu"));
+    let document = serde_json::to_value(&without_scope).expect("serializes");
+    assert!(document.get("working_directory_targets").is_none());
+
+    let no_target = InfoResponse::new(&principal(&["sessions:r"]), default, &enabled, None);
+    let document = serde_json::to_value(&no_target).expect("serializes");
+    assert!(document.get("working_directory_targets").is_none());
+}
+
 use meka_mcp::ServerState;
 
 /// A server's state once it failed to connect.

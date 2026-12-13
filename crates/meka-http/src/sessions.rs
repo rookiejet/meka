@@ -63,7 +63,7 @@ pub(crate) async fn create(
     let body: CreateSessionRequest = serde_json::from_slice(&raw_body)
         .map_err(|error| ProblemDetail::invalid_body("session creation", error))?;
     let directory = match body.working_directory {
-        Some(path) => accepted_cwd(&path)?,
+        Some(path) => accepted_cwd(&state, &path).await?,
         None => default_working_directory().map_err(no_default_directory)?,
     };
     let levels = state.runtime.installation().levels();
@@ -399,11 +399,10 @@ pub(crate) async fn fork(
     raw_body: Bytes,
 ) -> Result<(StatusCode, Json<SessionResponse>), ProblemDetail> {
     let body = fork_body(&raw_body)?;
-    let directory = body
-        .working_directory
-        .as_deref()
-        .map(accepted_cwd)
-        .transpose()?;
+    let directory = match body.working_directory.as_deref() {
+        Some(path) => Some(accepted_cwd(&state, path).await?),
+        None => None,
+    };
     let unless_changed = unless_changed(&state, id, &headers).await?;
     let catalog = state.runtime.catalog();
     // The source's, which its copy takes with it.
@@ -496,7 +495,14 @@ pub(crate) async fn tools(
     Ok(Json(ToolsResponse {
         tools: tools
             .into_iter()
-            .map(|tool| ToolView::new(tool.name, tool.description, tool.permission, tool.deferred))
+            .map(|tool| {
+                let view =
+                    ToolView::new(tool.name, tool.description, tool.permission, tool.deferred);
+                match tool.routes {
+                    Some(routes) => view.with_routes(routes),
+                    None => view,
+                }
+            })
             .collect(),
     }))
 }
@@ -829,10 +835,20 @@ pub(crate) fn requested_level(
     }
 }
 
-/// A caller's `cwd` through the one acceptor, refused as a 422 like every other field of the body.
-pub(crate) fn accepted_cwd(path: &std::path::Path) -> Result<std::path::PathBuf, ProblemDetail> {
+/// A caller's working directory through the one admission: canonical spelling, the managed WSL
+/// rules, and a bounded runner preflight for a WSL directory. Refused as a 422 like every other
+/// field of the body.
+pub(crate) async fn accepted_cwd(
+    state: &ServeState,
+    path: &std::path::Path,
+) -> Result<std::path::PathBuf, ProblemDetail> {
     // A cwd refusal carries no provider text, so the relay flag has nothing to decide.
-    meka_base::workspace::accept_cwd(path).map_err(|error| ProblemDetail::for_error(&error, false))
+    state
+        .runtime
+        .installation()
+        .prepare_working_directory(path)
+        .await
+        .map_err(|error| ProblemDetail::for_error(&error, false))
 }
 
 /// Body for `POST /v1/sessions/{id}/fork`. Every field is optional; omitted means "inherit from

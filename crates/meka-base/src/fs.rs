@@ -7,10 +7,13 @@
 
 use std::{
     fs::{File, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use crate::error::{MekaError, Result};
+use crate::{
+    error::{MekaError, Result},
+    paths::Directories,
+};
 
 /// Resolve `path` through a final-component symlink, leaving anything else untouched.
 ///
@@ -85,6 +88,273 @@ pub(crate) fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentit
         (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
     ))
 }
+
+/// The Windows providers whose file identity a caller may trust: a local fixed NTFS or ReFS
+/// volume, and nothing else. Those are the providers where an identity is stable, a no-replace
+/// rename fails on a name that exists, and a held open handle denies the deletion and rename of
+/// what it holds. A DrvFS or network-backed name, a FAT volume and anything unrecognized cannot
+/// promise those, so they are refused at the door rather than trusted to behave.
+#[cfg(windows)]
+pub fn file_identity_provider_allows(fs_name: &str, drive_type: u32) -> bool {
+    /// `GetDriveTypeW`'s fixed local volume.
+    const DRIVE_FIXED: u32 = 3;
+    drive_type == DRIVE_FIXED && matches!(fs_name, "NTFS" | "ReFS")
+}
+
+/// Refuse a path whose volume cannot promise a stable file identity, naming what cannot be
+/// established there.
+#[cfg(windows)]
+pub fn require_file_identity_volume(
+    target: &Path,
+    purpose: &str,
+) -> std::result::Result<(), String> {
+    require_volume(
+        target,
+        purpose,
+        file_identity_provider_allows,
+        "a local fixed NTFS or ReFS volume",
+    )
+}
+
+#[cfg(windows)]
+fn require_volume(
+    target: &Path,
+    purpose: &str,
+    allows: fn(&str, u32) -> bool,
+    promise: &str,
+) -> std::result::Result<(), String> {
+    use std::{os::windows::ffi::OsStrExt as _, path::Component};
+
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+    // The volume root is the prefix and root components, like `C:\`; the API classifies a root,
+    // not a deep path, so the target's own depth plays no part in the judgement.
+    let root: PathBuf = target
+        .components()
+        .take_while(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+        .collect();
+    if root.as_os_str().is_empty() {
+        return Err(format!("{} has no volume root to judge", target.display()));
+    }
+    let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
+    if !root.to_string_lossy().ends_with(['\\', '/']) {
+        wide.push(u16::from(b'\\'));
+    }
+    wide.push(0);
+    let mut fs_name = [0u16; 64];
+    let mut flags = 0u32;
+    // SAFETY: the buffers are writable for the lengths passed and the root is NUL-terminated.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut flags),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    let fs_name = if ok == 0 {
+        "unknown".to_string()
+    } else {
+        let length = fs_name
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(fs_name.len());
+        String::from_utf16_lossy(fs_name.get(..length).unwrap_or_default())
+    };
+    // SAFETY: the root is NUL-terminated; the call only classifies it.
+    let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+    if !allows(&fs_name, drive_type) {
+        return Err(format!(
+            "{} is not on {} ({}); {} cannot be established there",
+            target.display(),
+            promise,
+            fs_name,
+            purpose
+        ));
+    }
+    Ok(())
+}
+
+/// `(volume serial, low 64, high 64)` of an open file's identity at full width. The high half is
+/// zero on NTFS, while ReFS keeps a wider index whose halves fold into the index a guest sees.
+pub type FileIdentity128 = (u64, u64, u64);
+
+/// Read the identity of an already-open file at full width, from the descriptor rather than the
+/// path.
+#[cfg(unix)]
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the host reads this identity; the guest reads the wire form"
+    )
+)]
+pub fn file_identity_128(file: &File) -> std::io::Result<FileIdentity128> {
+    let (volume_serial, index) = file_identity(file)?;
+    Ok((volume_serial, index, 0))
+}
+
+#[cfg(windows)]
+pub fn file_identity_128(file: &File) -> std::io::Result<FileIdentity128> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    // SAFETY: `FILE_ID_INFO` is plain data with no niche, so an all-zero value is a valid one to
+    // hand out for filling.
+    let mut information: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is borrowed from a live `File` for the duration of the call, and the
+    // pointer is to a stack local of exactly the type the call expects. `FileIdInfo` is the class
+    // that fills `FILE_ID_INFO`, and the length is that struct's.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileIdInfo,
+            &mut information as *mut FILE_ID_INFO as _,
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let id = information.FileId.Identifier;
+    let mut low = [0u8; 8];
+    low.copy_from_slice(&id[..8]);
+    let mut high = [0u8; 8];
+    high.copy_from_slice(&id[8..]);
+    Ok((
+        information.VolumeSerialNumber,
+        u64::from_le_bytes(low),
+        u64::from_le_bytes(high),
+    ))
+}
+
+/// The canonical spelling of an already-open file's path, in the case the volume stores it, read
+/// from the descriptor rather than by resolving the name again. `GetFinalPathNameByHandleW` walks
+/// the file object's own names, so the spelling this returns and the identity the same handle
+/// reports come from one open object with no lookup in between. The `\\?\` verbatim prefix is
+/// stripped, so the result compares as the same directory a grant spells.
+#[cfg(windows)]
+pub fn file_final_path(file: &File) -> std::io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle};
+
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is borrowed from a live `File` for the duration of the call, and the
+        // buffer is writable for the length passed.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as _,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        };
+        if length == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // A full buffer reports the length it needs, terminating NUL included; a successful copy
+        // reports the length it copied, not including the NUL, which always fits.
+        if length as usize >= buffer.len() {
+            buffer.resize(length as usize, 0);
+            continue;
+        }
+        buffer.truncate(length as usize);
+        return Ok(strip_verbatim(PathBuf::from(
+            std::ffi::OsString::from_wide(&buffer),
+        )));
+    }
+}
+
+/// How many directory entries name this file. Windows keeps the count in the file's handle
+/// information and exposes no stable `Metadata` method for it; the number is what tells a staged
+/// or exported file apart from one another name can change.
+#[cfg(windows)]
+pub fn hard_link_count(path: &Path) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = std::fs::File::open(path)?;
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is plain data with no niche, so an all-zero value is a
+    // valid one to hand out for filling.
+    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is borrowed from a live `File` for the duration of the call, and the
+    // pointer is to a stack local of exactly the type the call expects.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut information) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(information.nNumberOfLinks)
+}
+
+/// Meka's own config and data directories, canonicalized and existing only.
+///
+/// A workspace grant, a copy source or a known file may never name one of these: the config file
+/// and the credential store live there. Kept below `workspace` so a module that cannot reach the
+/// workspace layer can still ask the question.
+pub fn private_directories(directories: &Directories) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for candidate in [directories.config_dir(), directories.data_dir()]
+        .into_iter()
+        .flatten()
+    {
+        let Ok(directory) = std::fs::canonicalize(candidate).map(strip_verbatim) else {
+            continue;
+        };
+        if directory.is_dir() && !found.contains(&directory) {
+            found.push(directory);
+        }
+    }
+    found
+}
+
+/// A canonical Windows path without its `\\?\` verbatim prefix, so a path the OS returned and a
+/// grant the operator wrote compare as the same directory. On other platforms it is the path
+/// itself.
+pub fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut components = path.components();
+        // Rebuilt from the remaining components rather than by trimming the rendered string. A
+        // path is a sequence of `OsStr`s, not text: `to_string_lossy` would replace any unpaired
+        // surrogate in a Windows filename with U+FFFD, and comparing a boundary against a path
+        // that has silently changed is exactly the class of bug this function exists to fix.
+        let designator = match components.next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                // An ASCII drive letter by construction, so this part can be built as text.
+                Prefix::VerbatimDisk(letter) => {
+                    Some(std::ffi::OsString::from(format!("{}:", letter as char)))
+                }
+                Prefix::VerbatimUNC(server, share) => {
+                    let mut designator = std::ffi::OsString::from(r"\\");
+                    designator.push(server);
+                    designator.push(r"\");
+                    designator.push(share);
+                    Some(designator)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(designator) = designator {
+            let mut rebuilt = PathBuf::from(designator);
+            rebuilt.extend(components);
+            return rebuilt;
+        }
+    }
+    path
+}
+
 /// How many times [`lock_path`] will re-take a lock whose resource was replaced underneath it.
 ///
 /// A retake costs one extra wait, and each one needs the resource to have been replaced while this
