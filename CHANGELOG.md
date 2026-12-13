@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- FreeBSD: `shell_execute` at `read` and `workspace` runs in a jail `jailbrokerd` builds.
+- `[shell].jailbroker_socket` names the socket that daemon listens on.
+
+### Fixed
+
+- Builds on FreeBSD.
 ## [0.97.3] - 2026-12-10
 
 ### Changed
