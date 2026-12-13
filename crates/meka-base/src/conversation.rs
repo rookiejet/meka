@@ -3599,7 +3599,9 @@ pub(crate) fn write_message_markdown(
 pub const REDACTED_THINKING: &str = "[redacted thinking]";
 
 /// The text block that stands in for an assistant message left with no content, which every wire
-/// refuses: the converter's placeholder for an empty message.
+/// refuses: each converter's placeholder for an empty message, so a kept tail's reasoning-only
+/// message, stripped at a compaction boundary, stays empty in the store and is stood in for only
+/// on the wire.
 pub const NO_MESSAGE_CONTENT: &str = "[No message content]";
 
 /// What the tests of a type a store row or an archive holds share, in whichever crate owns it.

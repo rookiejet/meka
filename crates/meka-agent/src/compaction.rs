@@ -184,17 +184,42 @@ pub(super) fn strip_reasoning(content: &mut Vec<ContentBlock>) {
     });
 }
 
-/// Take the thinking Claude checks out of a compaction's own copy of the conversation, for a
-/// request Claude rejected over a thinking block's signature. Returns whether there was any.
-fn remove_claude_thinking(messages: &mut [Message]) -> bool {
-    let mut removed = false;
-    for message in messages {
-        if let Some(without) = message.without_claude_thinking() {
-            *message = without;
-            removed = true;
-        }
+/// Drop the reasoning a kept tail carries across a compaction boundary **that no wire can use
+/// again**, and nothing else.
+///
+/// Anthropic binds each replayed thinking block to the prefix it was produced under: the system
+/// prompt, the tools array and the messages before it. A compaction replaces that prefix with a
+/// summary, so the tail's signed blocks can never validate again: the failure is "Invalid
+/// `signature` in `thinking` block... bound to a different conversation", and the API's own remedy
+/// for it is "Remove the block". Asking the API to drop them instead (`thinking.block_binding`) is
+/// not enough, because a gateway that strips the setting before it reaches Anthropic leaves the
+/// request exactly as broken as one that never sent it, and an endpoint that honors it drops the
+/// block server-side anyway. Either way that reasoning is lost the moment the head is replaced, so
+/// `Signed` blocks and Claude's `RedactedThinking` (whose sealed chain is bound the same way, and
+/// which no other wire replays) are left behind.
+///
+/// The other two `OpaqueReasoning` shapes stay, because they are not dead on their wires: `Sealed`
+/// is the Responses API's resume state, and `Verbatim` is the Chat Completions `reasoning_content`
+/// that DeepSeek's thinking mode *rejects* a tool request without (`OpaqueReasoning`'s own doc).
+/// The Claude wire is unaffected either way: its converter sends only signed blocks to begin with.
+/// Rounds keep their `tool_use`/`tool_result` pairs, and an assistant turn whose reasoning is
+/// absent is accepted even mid tool loop. An assistant message left with no content stays empty
+/// here: each converter already stands a placeholder in for an empty message on the wire, so
+/// nothing is persisted into the stored tail.
+pub(super) fn strip_kept_reasoning(message: &mut Message) {
+    if message.role != Role::Assistant {
+        return;
     }
-    removed
+    message.content.retain(|block| {
+        !matches!(
+            block,
+            ContentBlock::RedactedThinking { .. }
+                | ContentBlock::Thinking {
+                    opaque: Some(meka_base::conversation::OpaqueReasoning::Signed { .. }),
+                    ..
+                }
+        )
+    });
 }
 
 /// The section of a summary message that quotes the request a running turn is answering, every
@@ -851,13 +876,21 @@ impl Agent {
         // budget (~10% of the window, capped), snapped back to a clean user boundary so
         // tool_use/tool_result pairs are never orphaned. Taken here, before the summarizer
         // consumes the head.
-        let (to_summarize, to_keep, retained) = split_and_retain(
+        let (to_summarize, mut to_keep, retained) = split_and_retain(
             messages.as_slice(),
             kept,
             request.trigger != CompactionTrigger::Retention,
             request.request_in_flight.as_deref(),
             self.context_window(),
         );
+        // The kept tail is about to be re-appended under a summary that replaces its prefix, which
+        // is exactly the move that strands its signed reasoning; see `strip_kept_reasoning`. Done
+        // here rather than at the converter because the store is the one place that knows when the
+        // prefix moved, so every later request (the running turn's continuation included)
+        // replays rounds without dead blocks instead of gambling on the endpoint dropping them.
+        for message in &mut to_keep {
+            strip_kept_reasoning(message);
+        }
         // The list the boundary carries: as it stood before the kept tail. The replay that
         // recovers the list starts from the boundary and applies the tail's calls after it, so a
         // boundary holding the live list, which those calls already built, would have them
@@ -1288,6 +1321,14 @@ impl Agent {
         };
 
         let mut checkpoint_messages: Vec<Message> = messages.as_slice().to_vec();
+        // The checkpoint answers under its own system prompt and a narrower tool set, so every
+        // reasoning block in this copy is bound to a prefix the request does not carry; strip them
+        // before the first send, as the summarizer does, rather than spending a round on a
+        // rejection to learn it. `strip_reasoning` drops readable reasoning too, which a summary
+        // does not need.
+        for message in &mut checkpoint_messages {
+            strip_reasoning(&mut message.content);
+        }
 
         // Deliver the instruction as a trailing text block on an existing user message when the
         // conversation already ends with one, and only otherwise as a message of its own.
@@ -1595,40 +1636,24 @@ impl Agent {
         } else {
             cancellation
         };
-        let mut thinking_removed = false;
         let mut asked_again = false;
         loop {
-            let completed = loop {
-                let completed = self
-                    .complete_with_retry(
-                        "the summarizer's provider call",
-                        CompletionRequest::new(&system_prompt, &compact_messages, &[])
-                            .attributed(self.compaction_attribution(request)),
-                        None,
-                        cancellation,
-                        attempt_cancellation,
-                    )
-                    .await;
-                // The reasoning is stripped before the request (see [`strip_reasoning`]), since
-                // this request has its own system prompt and no tools and every block in it is
-                // bound to another conversation, which an account that enforces Claude's check
-                // rejects. A rejection that names the signature is still answered with a retry
-                // without the thinking, whatever the strip left to remove: one request spent on a
-                // summary beats failing the compaction over a body that claims to hold no thinking
-                // at all. The copy is thrown away after, so the retry costs this one summary
-                // alone.
-                match completed {
-                    Err(error) if error.rejects_thinking_signature() && !thinking_removed => {
-                        remove_claude_thinking(&mut compact_messages);
-                        thinking_removed = true;
-                        tracing::warn!(
-                            "provider rejected a thinking block's signature; summarizing without the \
-                             thinking"
-                        );
-                    }
-                    completed => break completed,
-                }
-            };
+            // The reasoning is stripped before the request (see [`strip_reasoning`]), since this
+            // request has its own system prompt and no tools and every block in it is bound to
+            // another conversation, which an account that enforces Claude's check rejects. A
+            // rejection that still names a thinking block's signature therefore has nothing left
+            // to strip and fails the compaction: once the body holds no thinking, the complaint
+            // is about something else.
+            let completed = self
+                .complete_with_retry(
+                    "the summarizer's provider call",
+                    CompletionRequest::new(&system_prompt, &compact_messages, &[])
+                        .attributed(self.compaction_attribution(request)),
+                    None,
+                    cancellation,
+                    attempt_cancellation,
+                )
+                .await;
             let meka_provider::Completion {
                 message: summary_message,
                 stop,
