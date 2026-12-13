@@ -155,6 +155,27 @@ fn a_resume_falls_back_to_the_launch_directory_when_the_recording_cannot_serve()
     assert_eq!(resume_working_directory(Some(file), &launch, None), launch);
 }
 
+/// A recorded WSL spelling is canonical history: an older alias is put in the one form and a
+/// WSL-looking path that cannot be classified is kept as recorded, never replaced by the launch
+/// directory.
+#[cfg(windows)]
+#[test]
+fn a_recorded_wsl_directory_keeps_its_spelling_without_a_fallback() {
+    let launch = std::path::Path::new(".");
+    let recorded = std::path::PathBuf::from(r"\\wsl$\Ubuntu\home\dev\project");
+    let canonical = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\project");
+    assert_eq!(
+        resume_working_directory(Some(recorded), launch, None),
+        canonical
+    );
+
+    let invalid = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu");
+    assert_eq!(
+        resume_working_directory(Some(invalid.clone()), launch, None),
+        invalid
+    );
+}
+
 /// What a person typed is swept by the shorter of the two windows: an entry older than the
 /// turn window goes, one younger stays, and with neither window set nothing is swept.
 #[tokio::test]

@@ -33,6 +33,7 @@ A memory is in one of two tiers: **global**, which every session sees, or a **pr
 | `description` | One line used in the bounded index. Make it stand on its own. |
 | `priority` | `0`–`9`, default `5`: how important the note is, not whether it loads. See [Priority](#priority). |
 | `load` | How the memory reaches the context: `inline`, `index` (default) or `search`. See [Loading](#loading). |
+| `scope` | Which machine the note applies to: `""`/`portable` (every session), `windows`, `wsl:<distro>` or `ssh:<target>`. See [Scope](#scope). |
 | `tags` | Lowercase labels (`[a-z0-9-]`, at most 10) for grouping and filtering. |
 | `body` | Detail, loaded on demand by `memory_read`, or in context every turn when `load` is `inline`. |
 | `references` | What the memory depends on: memory names, paths, URLs, external ids. See [References and backlinks](#references-and-backlinks). |
@@ -53,7 +54,7 @@ The rule is enforced by the `INSERT ... ON CONFLICT DO UPDATE` statement itself,
 
 ### Omitting a field keeps what is there
 
-`memory_write`'s `body`, `tags`, `priority`, `load`, `references`, `source` and `expires` are all optional, and omitting any of them **keeps whatever the memory already had**. That makes a metadata-only update (a reworded description, say) a single call that cannot cost the note its contents, its labels, its rank, its dependencies or its deadline. To clear the body, the source or the expiry, pass `""`; to clear a list, pass `[]`. A blank in any other field is the field omitted.
+`memory_write`'s `body`, `tags`, `priority`, `load`, `scope`, `references`, `source` and `expires` are all optional, and omitting any of them **keeps whatever the memory already had**. That makes a metadata-only update (a reworded description, say) a single call that cannot cost the note its contents, its labels, its rank, its dependencies, its target or its deadline. To clear the body, the source, the scope or the expiry, pass `""` (for the scope, `portable` says the same thing); to clear a list, pass `[]`. A blank in any other field is the field omitted.
 
 `PUT /v1/memories/{name}` and `meka memory add <name> --force` follow the same rule.
 
@@ -89,6 +90,34 @@ Because the agent picks a priority at write time and everything feels important 
 | `search` | Nothing. The memory is reached by `memory_search` alone: a runbook, a reference note, anything worth keeping that is not worth a line every turn. |
 
 The index ends with a count of the memories it lists nowhere, the search-only ones and the [expired](#expiry) ones, so the agent knows there is more than it can see. On upgrade from a release before `load`, every priority-0 memory becomes `inline` and everything else `index`, which is what the priority used to mean.
+
+## Scope
+
+`scope` says which machine a note applies to. It is independent of `load`: `load` says how a memory
+reaches the context, `scope` says where the fact holds. A note about the build server's toolchain is
+not a fact about a laptop with no build server.
+
+| Value | Applies in |
+|---|---|
+| `""` (portable, the default) | every session. |
+| `portable` | the same thing, spelled out; stored as `""`, so an export of a portable memory carries no `scope` key. |
+| `windows` | a session running the Windows build. |
+| `wsl:<distro>` | a session with that WSL target, e.g. `wsl:voidlinux-glibc`. |
+| `ssh:<target>` | a session with that configured SSH target, e.g. `ssh:build`. |
+
+`<distro>` and `<target>` are the names the configuration uses: 1–64 characters, trimmed, with no
+control characters, quotes or slashes, and not starting with `-`. Spaces are allowed where the
+name has them, so a distro registered as `Ubuntu 22.04` is scoped `wsl:Ubuntu 22.04`. Anything
+else is refused where it is written, by `memory_write`, by `meka memory add --scope` and by
+`meka memory import`, with the spellings that would have been accepted: a scope no session can
+match would store a note that is listed forever and never applies to a target. Matching is exact
+against the name as stored, case and spacing included, and a stored spelling the write doors would
+rewrite or refuse is never reinterpreted as portable or as another target.
+
+Scope is carried by an export and restored by an import, so a backup taken on one machine puts each
+note back on the machine it belongs to. `meka memory export` checks the same rule before it writes,
+so a stored scope that an older version accepted cannot be carried into a backup a later import
+refuses. The HTTP API writes portable memories and leaves the scope of an existing memory untouched.
 
 ## The inline budget
 
@@ -287,7 +316,7 @@ On the screen, `/memory` is a picker of what is saved, by name and description, 
 
 ## Export and import
 
-`meka memory export` writes one `<name>.md` per memory: YAML frontmatter carrying `description`, `project` for a project memory, `priority` and `load` when they are not the defaults, `created`, `verified` when it differs from `created`, `expires`, `source`, `read_count`, `references` and `tags` when they are set, followed by the body. A project's memories go under a directory of the project's name, so two projects holding one name write two files; the global tier is at the root. Beside the files sits `export.toml`, carrying the snapshot's `format_version`. `--project <name>` exports one tier. That is the `grep`, git and backup answer now that memories live in the store rather than in files.
+`meka memory export` writes one `<name>.md` per memory: YAML frontmatter carrying `description`, `project` for a project memory, `priority` and `load` when they are not the defaults, `scope` when it is not portable, `created`, `verified` when it differs from `created`, `expires`, `source`, `read_count`, `references` and `tags` when they are set, followed by the body. A project's memories go under a directory of the project's name, so two projects holding one name write two files; the global tier is at the root. Beside the files sits `export.toml`, carrying the snapshot's `format_version`. `--project <name>` exports one tier. That is the `grep`, git and backup answer now that memories live in the store rather than in files.
 
 `read_count` is there because it is the one value a file cannot otherwise reconstruct. Descriptions, bodies and dates are all in the note; how often the agent has actually opened it is not, and a restored backup with every counter at zero would silently lose each memory's accumulated ranking weight.
 
@@ -303,7 +332,7 @@ What lands on disk is byte-exact: bodies, tags, priorities and recorded dates ar
 
 Descriptions are the one field normalized rather than preserved: every write door collapses a description to a single line before storing it, so what comes back is what was stored. A description that says nothing once control and format characters are left out, which no write door accepts, is one the import would refuse, so `meka memory export` refuses the whole run and names it rather than writing a snapshot that would not read back.
 
-An export reads back with any tool that understands YAML frontmatter, and `meka memory import <dir>` reads it back into a store: every file of the snapshot in one transaction, so nothing lands unless everything does. The project of each memory is read from its frontmatter and must exist, so `meka project add <name>` comes first on the other installation; `created`, `verified` and `read_count` are restored as written, which is what makes the import a restore rather than a copy. A memory the store already holds in the same tier is refused by name until `--force`, which overwrites it with the file; a name a global memory and a project memory would then share is refused outright, since no tier may hold the other's name; and the inline budget holds over the whole import as it holds over a write. The manifest is read first: a snapshot an older Meka wrote at another `format_version` is brought forward in one place, the migration module, or refused by version.
+An export reads back with any tool that understands YAML frontmatter, and `meka memory import <dir>` reads it back into a store: every file of the snapshot in one transaction, so nothing lands unless everything does. The project of each memory is read from its frontmatter and must exist, so `meka project add <name>` comes first on the other installation; `created`, `verified`, `read_count` and `scope` are restored as written, which is what makes the import a restore rather than a copy, and a file naming a scope no session can match is refused with the spellings that would have been accepted. A memory the store already holds in the same tier is refused by name until `--force`, which overwrites it with the file; a name a global memory and a project memory would then share is refused outright, since no tier may hold the other's name; and the inline budget holds over the whole import as it holds over a write. The manifest is read first: a snapshot an older Meka wrote at another `format_version` is brought forward in one place, the migration module, or refused by version.
 
 The store stays the one source of truth. An export is a snapshot nothing reads until you import it, and an import is a one-time act, the way a session archive's is; Meka never watches the directory.
 

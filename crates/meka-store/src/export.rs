@@ -135,8 +135,15 @@ pub struct ImportInstallation<'a> {
     /// The rule every door that records a directory holds one to, answering its canonical
     /// spelling, or why it is not a directory here in words that follow the path; a directory it
     /// refuses is not recorded. Handed in because the module that defines it sits above the
-    /// store.
+    /// store. Judges a workspace root, where a WSL spelling is refused outright: a root is a
+    /// grant, and portable history is not authority.
     pub accept_directory: fn(&std::path::Path) -> std::result::Result<std::path::PathBuf, String>,
+    /// The rule the session's own directory is held to, which is the session acceptor rather than
+    /// the worker one: a WSL spelling is history here and is kept in its canonical form — never a
+    /// grant, re-admitted at activation — where [`Self::accept_directory`] would drop it along
+    /// with the record of where the session worked.
+    pub accept_session_directory:
+        fn(&std::path::Path) -> std::result::Result<std::path::PathBuf, String>,
 }
 #[cfg(any(test, feature = "testing"))]
 impl ImportInstallation<'static> {
@@ -152,6 +159,7 @@ impl ImportInstallation<'static> {
             permission: meka_base::permission::Permission::Read,
             approvals: false,
             accept_directory: |directory| Ok(directory.to_path_buf()),
+            accept_session_directory: |directory| Ok(directory.to_path_buf()),
         }
     }
 }
@@ -815,22 +823,26 @@ pub fn plan_import(
             }
         };
         // A directory this installation would refuse from a client is left out rather than
-        // recorded: a row without a working directory opens where its host does.
-        let accepted = |noun: &str, directory: &std::path::Path| match (installation
-            .accept_directory)(
-            directory
-        ) {
-            Ok(canonical) => Some(canonical),
-            Err(reason) => {
-                tracing::info!(
-                    "session {id} in the archive is imported without its {noun} '{path}', \
+        // recorded: a row without a working directory opens where its host does. The session's
+        // own directory is judged by the session rule — a WSL spelling is kept as history in its
+        // canonical form, since portable history is not authority and activation re-admits —
+        // while the roots are judged by the worker rule, which refuses a WSL spelling rather than
+        // let an archive grant one.
+        let accepted =
+            |noun: &str,
+             judge: fn(&std::path::Path) -> std::result::Result<std::path::PathBuf, String>,
+             directory: &std::path::Path| match judge(directory) {
+                Ok(canonical) => Some(canonical),
+                Err(reason) => {
+                    tracing::info!(
+                        "session {id} in the archive is imported without its {noun} '{path}', \
                          which {reason}",
-                    id = session.id,
-                    path = directory.display()
-                );
-                None
-            }
-        };
+                        id = session.id,
+                        path = directory.display()
+                    );
+                    None
+                }
+            };
         // Refused rather than written, as a profile is: a row naming a project this installation
         // lacks is a session every resume refuses by name.
         if !session.project.is_empty() && !installation.projects.contains(&session.project) {
@@ -843,10 +855,13 @@ pub fn plan_import(
             new_id,
             new_parent_id,
             created_at: session.created_at,
-            cwd: session
-                .working_directory
-                .as_deref()
-                .and_then(|directory| accepted("working directory", directory)),
+            cwd: session.working_directory.as_deref().and_then(|directory| {
+                accepted(
+                    "working directory",
+                    installation.accept_session_directory,
+                    directory,
+                )
+            }),
             permission,
             approvals: installation.approvals,
             capabilities_json: session
@@ -857,7 +872,9 @@ pub fn plan_import(
             additional_roots: session
                 .additional_workspace_directories
                 .iter()
-                .filter_map(|root| accepted("workspace directory", root))
+                .filter_map(|root| {
+                    accepted("workspace directory", installation.accept_directory, root)
+                })
                 .collect(),
             subagent_spec_json: session.subagent_spec_json,
             profile,

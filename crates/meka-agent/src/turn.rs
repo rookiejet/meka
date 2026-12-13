@@ -1295,6 +1295,10 @@ impl Agent {
         } else {
             Vec::new()
         };
+        let shell = self.tool_registry.required_permission_for("shell_execute");
+        let active_scopes = self
+            .cells
+            .active_memory_scopes(shell, permission, self.cells.network);
         let mut current = prompt::WorldSnapshot::new(
             &catalog,
             &skills,
@@ -1303,6 +1307,7 @@ impl Agent {
             &scheduled,
             self.store.clock().now(),
         )
+        .with_active_scopes(active_scopes)
         .with_inline_max_bytes(self.memories.inline_max_bytes())
         .with_gate_authority(
             self.store.scheduler_memory(),

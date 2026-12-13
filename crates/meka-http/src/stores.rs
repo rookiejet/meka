@@ -697,6 +697,11 @@ pub(crate) struct WriteMemoryRequest {
     /// would share is refused.
     #[serde(default)]
     pub(crate) project: Option<String>,
+    /// Where the fact applies: `portable` (or `""`), `windows`, `wsl:<distro>` or
+    /// `ssh:<target>`. Omit to keep an existing memory's scope; send `""` to clear it to
+    /// portable.
+    #[serde(default)]
+    pub(crate) scope: Option<String>,
 }
 
 impl WriteMemoryRequest {
@@ -714,6 +719,7 @@ impl WriteMemoryRequest {
             load: self.load,
             references: self.references,
             source: self.source,
+            scope: self.scope,
             expires: self.expires,
             verified: self.verified.unwrap_or(false),
             if_exists: meka_runtime::doors::IfExists::Replace,

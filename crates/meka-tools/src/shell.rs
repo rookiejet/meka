@@ -18,6 +18,20 @@ use meka_provider::ToolDefinition;
 
 use super::{Tool, ToolOutput, util::require_str};
 
+mod ssh;
+mod subshell;
+#[cfg(windows)]
+mod transfer;
+mod wsl;
+
+#[cfg(not(windows))]
+use self::subshell::subshell_error;
+#[cfg(windows)]
+pub(crate) use self::subshell::{
+    SubshellCloseTool, SubshellExecuteTool, SubshellExportTool, SubshellOpenTool,
+};
+use self::wsl::SubshellRoute;
+
 /// `timeout_ms` when the caller passes none. Single source of truth for both the parameter unwrap
 /// and the description shown to the agent.
 const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -267,6 +281,9 @@ pub fn unsandboxed_for_test(site: crate::session::ToolSite) -> Arc<dyn Tool> {
     Arc::new(ExecuteCommandTool {
         #[cfg(windows)]
         windows_grants: Arc::new(meka_base::sandbox::windows::WindowsGrants::default()),
+        #[cfg(windows)]
+        wsl_target: None,
+        ssh_targets: std::collections::BTreeMap::new(),
         scope: meka_base::workspace::WriteScope::unconfined(),
         sandbox_capability: meka_base::sandbox::SandboxCapability::Unavailable,
         sandbox_backend: meka_base::config::SandboxBackend::Landlock,
@@ -280,6 +297,14 @@ pub fn unsandboxed_for_test(site: crate::session::ToolSite) -> Arc<dyn Tool> {
 
 #[derive(Clone)]
 pub(crate) struct ExecuteCommandTool {
+    /// The managed WSL target this shell may route a literal invocation through, when one is
+    /// configured. The channel is call-bound: created and destroyed within one `shell_execute`
+    /// call, never a general-purpose endpoint. `None` keeps the native shell only.
+    #[cfg(windows)]
+    pub(crate) wsl_target: Option<Arc<meka_base::subshell::Target>>,
+    /// Named SSH targets this shell may reach, when configured. The SSH transport requires
+    /// `unrestricted`.
+    pub(crate) ssh_targets: std::collections::BTreeMap<String, Arc<meka_base::subshell::SshTarget>>,
     /// The process's workspace-ACE ledger on Windows.
     ///
     /// A handle on the one `process_grants()` singleton, not a per-tool ledger. It reads as a
@@ -367,41 +392,92 @@ impl Tool for ExecuteCommandTool {
     }
 
     fn definition(&self) -> ToolDefinition {
+        let mut properties = serde_json::Map::new();
+        properties.insert(
+            "command".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "description": "The shell command to execute."
+            }),
+        );
+        properties.insert(
+            "timeout_ms".to_string(),
+            serde_json::json!({
+                "type": "integer",
+                "default": DEFAULT_TIMEOUT.as_millis(),
+                "description": format!(
+                    "Timeout in milliseconds. Default: {} ({} seconds).",
+                    DEFAULT_TIMEOUT.as_millis(),
+                    DEFAULT_TIMEOUT.as_secs(),
+                )
+            }),
+        );
+        properties.insert(
+            "scratchpad".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "description": "If provided, save the output to the scratchpad under this name instead of returning it inline."
+            }),
+        );
+        #[cfg(windows)]
+        if self.wsl_target.is_some() {
+            properties.insert(
+                "wsl".to_string(),
+                serde_json::json!({
+                    "type": "object",
+                    "description": "Route this command through the managed WSL target as a one-shot confined call instead of the native shell. The channel is call-bound: it is created and destroyed within this call, never a persistent endpoint.",
+                    "properties": {
+                        "working_directory": {"type": "string", "description": "A granted WSL directory to mount at /workspace."},
+                        "workspace": {"type": "array", "items": {"type": "string"}, "description": "Additional workspace grants, mounted at /workspaces/0, /workspaces/1, etc."},
+                        "readable": {"type": "array", "items": {"type": "string"}, "description": "Additional read-only grants, mounted at /references/0, /references/1, etc."},
+                        "read_only": {"type": "boolean", "default": false, "description": "Mount everything read-only."}
+                    },
+                    "required": ["working_directory"]
+                }),
+            );
+        }
+        if !self.ssh_targets.is_empty() {
+            properties.insert(
+                "ssh".to_string(),
+                serde_json::json!({
+                    "type": "object",
+                    "description": "Route this command through a named SSH target. The transport requires unrestricted permission and `[permissions].network = \"host\"`: the local client dials whatever address the target names, so a remote-only setting cannot be enforced for it. The command is interpreted by the remote login shell, not by this host's shell.",
+                    "properties": {
+                        "target": {"type": "string", "enum": self.ssh_targets.keys().cloned().collect::<Vec<_>>(), "description": "The name of the SSH target from [shell.ssh]."},
+                        "working_directory": {"type": "string", "description": "An absolute path on the remote host for command placement. Not a sandbox boundary."}
+                    },
+                    "required": ["target"]
+                }),
+            );
+        }
         ToolDefinition {
             name: "shell_execute".to_string(),
-            description: format!(
-                "{} Each call starts in the session's working directory; shell state does not \
-                 persist between calls. At restricted levels a suitable sandbox is required. \
-                 Background execution keeps `timeout_ms` unchanged. A command that prints more \
-                 than {} is stopped.",
-                if cfg!(windows) {
-                    "Run PowerShell syntax via `powershell.exe -Command`. Do not nest another `powershell -Command`."
+            description: {
+                #[cfg(windows)]
+                let wsl_note = if self.wsl_target.is_some() {
+                    " With `wsl`, the command runs in the managed WSL target instead of the native shell."
                 } else {
-                    "Run a POSIX shell command via `sh -c`. Use POSIX quoting."
-                },
-                meka_base::text::format_size(MAX_OUTPUT_BYTES),
-            ),
+                    ""
+                };
+                #[cfg(not(windows))]
+                let wsl_note = "";
+                format!(
+                    "{} Each call starts in the session's working directory; shell state does not \
+                     persist between calls. At restricted levels a suitable sandbox is required. \
+                     Background execution keeps `timeout_ms` unchanged. A command that prints more \
+                     than {} is stopped.{}",
+                    if cfg!(windows) {
+                        "Run PowerShell syntax via `powershell.exe -Command`. Do not nest another `powershell -Command`."
+                    } else {
+                        "Run a POSIX shell command via `sh -c`. Use POSIX quoting."
+                    },
+                    meka_base::text::format_size(MAX_OUTPUT_BYTES),
+                    wsl_note,
+                )
+            },
             parameters: serde_json::json!({
                 "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "The shell command to execute."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "default": DEFAULT_TIMEOUT.as_millis(),
-                        "description": format!(
-                            "Timeout in milliseconds. Default: {} ({} seconds).",
-                            DEFAULT_TIMEOUT.as_millis(),
-                            DEFAULT_TIMEOUT.as_secs(),
-                        )
-                    },
-                    "scratchpad": {
-                        "type": "string",
-                        "description": "If provided, save the output to the scratchpad under this name instead of returning it inline."
-                    }
-                },
+                "properties": properties,
                 "required": ["command"]
             }),
             ..Default::default()
@@ -409,12 +485,19 @@ impl Tool for ExecuteCommandTool {
     }
 
     fn required_permission(&self) -> Permission {
-        if self.sandbox_enabled
+        let native = self.sandbox_enabled
             && !matches!(
                 self.sandbox_capability,
                 meka_base::sandbox::SandboxCapability::Unavailable
-            )
-        {
+            );
+        // A route confines itself, so a session with one is a `read` session even when no native
+        // backend can run: the dispatcher's gate must let the call reach `refusal_at_level`, which
+        // judges the route it names and refuses a native command that has nothing to confine it.
+        #[cfg(windows)]
+        let routed = self.wsl_target.is_some() || !self.ssh_targets.is_empty();
+        #[cfg(not(windows))]
+        let routed = !self.ssh_targets.is_empty();
+        if native || routed {
             Permission::Read
         } else {
             Permission::Unrestricted
@@ -422,12 +505,19 @@ impl Tool for ExecuteCommandTool {
     }
 
     /// The level and the configuration decide whether anything can confine a command; the command
-    /// itself and the user's answer do not.
+    /// itself and the user's answer do not. A routed call is judged by its route: a WSL target
+    /// confines itself, an SSH target runs only at `unrestricted`, and neither depends on a native
+    /// sandbox backend the route does not use.
     async fn refusal_at_level(
         &self,
         level: Permission,
-        _input: &serde_json::Value,
+        input: &serde_json::Value,
     ) -> Option<ToolOutput> {
+        match Self::selected_route(input) {
+            Err(error) => return Some(ToolOutput::from_error(&error)),
+            Ok(Some(route)) => return self.route_refusal(level, route),
+            Ok(None) => {}
+        }
         let confinement = meka_base::sandbox::Confinement::resolve(
             self.sandbox_enabled,
             level,
@@ -464,9 +554,29 @@ impl crate::Detachable for ExecuteCommandTool {
         _context: &crate::ToolContext,
     ) -> Result<crate::Started> {
         let command = require_str(&input, "command", "shell_execute")?;
-        let timeout = super::util::optional_u64(&input, "timeout_ms", "shell_execute")?
+        let timeout = crate::util::optional_u64(&input, "timeout_ms", "shell_execute")?
             .map(std::time::Duration::from_millis)
             .unwrap_or(DEFAULT_TIMEOUT);
+        match Self::selected_route(&input)? {
+            Some(SubshellRoute::Wsl) => {
+                #[cfg(windows)]
+                {
+                    let wsl = crate::util::optional_object(&input, "wsl", "shell_execute")?
+                        .cloned()
+                        .unwrap_or_default();
+                    return self.start_wsl(command, timeout, &serde_json::Value::Object(wsl));
+                }
+                #[cfg(not(windows))]
+                return Err(subshell_error(
+                    "shell_execute",
+                    "the managed WSL route is available on Windows only",
+                ));
+            }
+            Some(SubshellRoute::Ssh(ssh)) => {
+                return self.start_ssh(command, timeout, &serde_json::Value::Object(ssh.clone()));
+            }
+            None => {}
+        }
         let permission = self.site.permission.get();
         // Three states, resolved once: the run asks the `Confinement` rather than re-deriving "is
         // it sandboxed" from the level, which is how the read-only and workspace-writable cases
@@ -496,7 +606,10 @@ impl ExecuteCommandTool {
         confinement: meka_base::sandbox::Confinement,
         context: crate::ToolContext,
     ) -> Result<ToolOutput> {
+        #[cfg(any(windows, target_os = "freebsd"))]
         let cancellation = context.cancellation.clone();
+        #[cfg(not(any(windows, target_os = "freebsd")))]
+        let _ = &context.cancellation;
         let sandboxed = confinement.is_sandboxed();
 
         // Windows + AppContainer: the policy is Meka's own model of this call, encoded per
@@ -849,30 +962,12 @@ impl ExecuteCommandTool {
             message: format!("failed to spawn command: {error}"),
         })?;
 
-        let budget = Arc::new(meka_base::process::OutputBudget::new(MAX_OUTPUT_BYTES));
-        let finished = meka_base::process::run(
-            child,
-            command_capture(&budget, OutputRelay::for_call(&context)),
-            Some(timeout),
-            Some(meka_base::process::Stop::Graceful(&cancellation)),
-            DRAIN_TIMEOUT,
-        )
-        .await
-        .map_err(wait_failed)?;
-        let drained = DrainedOutput::from(finished.drained);
-        match finished.ended {
-            meka_base::process::Ended::Stopped => Err(MekaError::Interrupted),
-            meka_base::process::Ended::OutputBound => {
-                Ok(killed_command_output(&drained, &output_bound_reason()))
-            }
-            meka_base::process::Ended::TimedOut => Ok(killed_command_output(
-                &drained,
-                &timed_out_reason(timeout, &budget),
-            )),
-            meka_base::process::Ended::Exited(status) => {
-                Ok(finish_command(&status, &drained, &budget))
-            }
-        }
+        wsl::run_command_tree(child, timeout, &context)
+            .await
+            .map_err(|failure| match failure {
+                wsl::CommandTreeError::Interrupted => MekaError::Interrupted,
+                wsl::CommandTreeError::Wait(error) => wait_failed(error),
+            })
     }
 }
 

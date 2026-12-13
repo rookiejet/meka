@@ -40,7 +40,7 @@ use meka_store::{
     SessionPatch, SessionSummary, SourceLock, Store, SubAgentLocks, export::SessionExport,
     inbox::Withdrawal as StoreWithdrawal,
 };
-use meka_tools::subagent::ChildEnding;
+use meka_tools::{session::CoreMaterials, subagent::ChildEnding};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::{JoinError, JoinHandle},
@@ -50,7 +50,10 @@ use uuid::Uuid;
 
 use super::{
     arrivals::{SessionArrivals, Take},
-    assembly::{refuse_a_spawned_session, release_what_the_deleted_held},
+    assembly::{
+        prepare_working_directory, publish_working_directory, refuse_a_spawned_session,
+        release_what_the_deleted_held,
+    },
     edits::{self, Compact, Compacted, Fork, ForkedCopy, RewindTo, Rewound, Transcript},
     event::{
         Answer as PromptAnswer, Asked, ChildEvent, CompactionEvent, Event, EventId, HighWaterMark,
@@ -73,6 +76,7 @@ use super::{
         ChildNews, ChildTurn, Children, RUNNING_ITS_TURN, RunRequest, RunTable, RunsStopped,
         record_stopped, says_the_same,
     },
+    view::CommandRouteView,
 };
 
 // What the process lends a turn.
@@ -175,6 +179,9 @@ pub(crate) struct SessionParts {
     /// The engine, built on the sink whose channel `reports` reads, with its cells holding
     /// `settings`.
     pub(crate) agent: Arc<Agent>,
+    /// The registry materials of this process, for republishing the managed command scope after a
+    /// working-directory move.
+    pub(crate) core: CoreMaterials,
     pub(crate) store: Store,
     pub(crate) conversation: Conversation,
     /// The settings the session was opened with, which it holds from here on.
@@ -782,6 +789,7 @@ enum Landed {
 
 struct Session {
     agent: Arc<Agent>,
+    core: CoreMaterials,
     store: Store,
     intake: Intake,
     publisher: Publisher,
@@ -881,6 +889,16 @@ struct Session {
     held: Vec<(HeldAt, Hold)>,
 }
 
+/// The bar a working-directory move holds from its claim until its replacement scope is
+/// published. Its drop opens the door again on every refusal in between.
+struct ScopeBar(meka_tools::session::ScopeSwitch);
+
+impl Drop for ScopeBar {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 impl Session {
     fn new(
         parts: SessionParts,
@@ -890,6 +908,7 @@ impl Session {
     ) -> Self {
         let SessionParts {
             agent,
+            core,
             store,
             conversation,
             settings,
@@ -924,6 +943,7 @@ impl Session {
         let fit_told = profiles.fit(&settings.profile);
         let session = Self {
             agent,
+            core,
             store,
             intake,
             publisher,
@@ -1039,7 +1059,7 @@ impl Session {
                 () = absence(self.give_up_at) => self.give_up_on_the_stopped_turn(),
                 () = absence(self.record_owed_at) => self.tell_the_record_owed().await,
                 task = self.runs.next_end(), if self.runs.is_running() => self.run_ended(task).await,
-                () = absence(runs_give_up_at) => self.give_up_on_the_runs(),
+                () = absence(runs_give_up_at) => self.give_up_on_the_runs().await,
             }
         }
         self.close().await;
@@ -1600,16 +1620,22 @@ impl Session {
         if matches!(self.state, State::Closing { .. }) {
             return Err(MekaError::SessionClosed);
         }
+        let routes = self.agent.tool_registry().command_routes();
         Ok(self
             .agent
             .tool_registry()
             .tool_catalog()
             .into_iter()
-            .map(|(name, description, permission, deferred)| ToolEntry {
-                name,
-                description,
-                permission,
-                deferred,
+            .map(|(name, description, permission, deferred)| {
+                let routes = (name == "shell_execute" && !routes.is_empty())
+                    .then(|| routes.iter().map(CommandRouteView::from_route).collect());
+                ToolEntry {
+                    name,
+                    description,
+                    permission,
+                    deferred,
+                    routes,
+                }
             })
             .collect())
     }
@@ -1839,9 +1865,18 @@ impl Session {
             return owed.answer(Err(MekaError::ChildrenAtWork { children }));
         }
         let store = self.store.clone();
+        let config = Arc::clone(&self.config);
         let claimant = self.residency.claimant();
         self.begin_edit(Owing::Fork(owed), move |conversation| async move {
-            let forked = edits::fork(&store, id, fork, SourceLock::HeldByCaller, claimant).await;
+            let forked = edits::fork(
+                &store,
+                config.as_ref(),
+                id,
+                fork,
+                SourceLock::HeldByCaller,
+                claimant,
+            )
+            .await;
             (conversation, Box::new(Done::Forked(forked)))
         });
     }
@@ -2517,32 +2552,46 @@ impl Session {
                 profile: self.fit(),
             });
         }
-        let row = match self.id.get().copied() {
-            Some(id) => {
-                self.store
-                    .update_session(id, Checked::patch_all(&checked))
-                    .await?;
-                match self.row().await {
-                    Ok(row) => row,
-                    Err(error) => {
-                        tracing::warn!(
-                            "failed to read the session's row after a change; its record is told \
-                             again once the row reads: {error}"
-                        );
-                        self.record_owed_at = Some(Instant::now() + ROW_READ_AGAIN);
-                        None
+        let directory_move = checked.iter().rev().find_map(|checked| match checked {
+            Checked::Directory(directory) => Some(directory.clone()),
+            _ => None,
+        });
+        let moving = directory_move.is_some();
+        let row = if let Some(path) = directory_move {
+            self.commit_working_directory(&checked, path).await?
+        } else {
+            match self.id.get().copied() {
+                Some(id) => {
+                    self.store
+                        .update_session(id, Checked::patch_all(&checked))
+                        .await?;
+                    match self.row().await {
+                        Ok(row) => row,
+                        Err(error) => {
+                            tracing::warn!(
+                                "failed to read the session's row after a change; its record is \
+                                 told again once the row reads: {error}"
+                            );
+                            self.record_owed_at = Some(Instant::now() + ROW_READ_AGAIN);
+                            None
+                        }
                     }
                 }
+                // Held: the engine writes the row from the cells at the first turn, and the title
+                // and the pin once it has ([`Self::row_written`]).
+                None => None,
             }
-            // Held: the engine writes the row from the cells at the first turn, and the title and
-            // the pin once it has ([`Self::row_written`]).
-            None => None,
         };
         let moves_the_window = checked
             .iter()
             .any(|checked| matches!(checked, Checked::Profile(_)));
         for checked in checked {
-            checked.apply(&self.agent);
+            // A directory move published its replacement scope and cwd together, after the row
+            // write; applying the checked path again would move the cell separately.
+            match checked {
+                Checked::Directory(_) if moving => {}
+                checked => checked.apply(&self.agent),
+            }
         }
         if moves_the_window {
             self.show_gauge();
@@ -2560,6 +2609,73 @@ impl Session {
         Ok(record)
     }
 
+    /// Commit a working-directory move in the one order every door commits one: bar new starts,
+    /// refuse to overtake work still holding the old scope, take the durable write, and only then
+    /// publish the replacement scope and admit work again. The caller has prepared the directory
+    /// and knows no turn is in flight. A refusal leaves the old cwd, its scope and its handles
+    /// intact.
+    async fn commit_working_directory(
+        &mut self,
+        checked: &[Checked],
+        path: PathBuf,
+    ) -> Result<Option<SessionSummary>> {
+        let switch = self.agent.cells().scope_switch.clone();
+        switch.bar();
+        let bar = ScopeBar(switch);
+        if self.scope_holds_work() {
+            return Err(MekaError::TurnInFlight {
+                doing: "change the session's working directory",
+            });
+        }
+        let row = match self.id.get().copied() {
+            Some(id) => {
+                self.store
+                    .update_session(id, Checked::patch_all(checked))
+                    .await?;
+                match self.row().await {
+                    Ok(row) => row,
+                    Err(error) => {
+                        tracing::warn!(
+                            "failed to read the session's row after a change; its record is told \
+                             again once the row reads: {error}"
+                        );
+                        self.record_owed_at = Some(Instant::now() + ROW_READ_AGAIN);
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        publish_working_directory(
+            self.config.as_ref(),
+            &self.core,
+            self.agent.cells(),
+            self.agent.tool_registry(),
+            path,
+        );
+        drop(bar);
+        Ok(row)
+    }
+
+    /// Whether detached calls or running subshell handles still hold the scope a working-directory
+    /// move is about to retire. A running turn is not counted: the change's own idle check has
+    /// already refused it.
+    fn scope_holds_work(&self) -> bool {
+        #[cfg_attr(
+            not(windows),
+            allow(
+                unused_mut,
+                reason = "only managed WSL handles add to the count, and they are windows-only"
+            )
+        )]
+        let mut holders = self.runs.unstopped();
+        #[cfg(windows)]
+        if let Some(handles) = self.agent.tool_registry().subshell_handles() {
+            holders += handles.outstanding();
+        }
+        holders > 0
+    }
+
     /// `change`, checked by the rule a dormant session's is checked by, against what this session
     /// holds: refused while anything is in flight for a setting that waits for idle, in the words
     /// of what is in flight ([`Self::busy`]).
@@ -2569,6 +2685,7 @@ impl Session {
             // The cell's own set, the one its every other setter refuses by.
             enabled: self.agent.cells().permission.enabled(),
             profiles: self.profiles.as_ref(),
+            config: self.config.as_ref(),
             store: &self.store,
             session: self.id.get().copied(),
         })
@@ -3011,7 +3128,7 @@ impl Session {
         let task = owned_task(&self.store, session, task).await?;
         let background = self.store.background_store();
         let moved = background
-            .stop_background_tasks(vec![task.clone()], TaskStatus::Canceled)
+            .request_stop_background_tasks(vec![task.clone()])
             .await?;
         let row = background
             .background_task_by_id(&task)
@@ -3076,7 +3193,7 @@ impl Session {
         let recorded = self
             .store
             .background_store()
-            .stop_background_tasks(ids, TaskStatus::Canceled)
+            .request_stop_background_tasks(ids)
             .await?;
         let stopped = RunsStopped {
             recorded: recorded.len(),
@@ -3144,15 +3261,41 @@ impl Session {
         }
     }
 
-    /// The runs a close told to stop have not ended within their grace: each is aborted, its row
-    /// saying interrupted already.
-    fn give_up_on_the_runs(&mut self) {
+    /// The runs a close told to stop have not ended within their grace: each is aborted, and the
+    /// stop's own unconfirmed teardown is the outcome the host can honestly report.
+    async fn give_up_on_the_runs(&mut self) {
         self.runs_give_up_at = None;
         let left = self.runs.held();
         if let State::Closing { release, .. } = &mut self.state {
             release.runs_given_up += left;
         }
-        self.runs.give_up();
+        let ids = self.runs.give_up();
+        let background = self.store.background_store();
+        let teardown = meka_store::background::Teardown {
+            started: true,
+            confirmed: false,
+            route: meka_store::background::RouteEvidence::Unrecorded,
+            reason: Some(meka_store::background::StopReason::HostRelease),
+        };
+        let mut rows = Vec::new();
+        for id in ids {
+            if let Err(error) = background
+                .finish_background_task_observed(&id, TaskStatus::Interrupted, None, None, teardown)
+                .await
+            {
+                tracing::warn!("failed to record the abandoned task {id}: {error}");
+                continue;
+            }
+            match background.background_task_by_id(&id).await {
+                Ok(Some(row)) => rows.push(row),
+                Ok(None) => tracing::debug!("task {id} is gone as its abort is told"),
+                Err(error) => tracing::warn!("failed to read task {id}: {error}"),
+            }
+        }
+        for row in rows {
+            self.told(row);
+        }
+        self.show_tasks();
     }
 
     /// Show how many runs run here that no stop has reached, where that changed.
@@ -4505,11 +4648,13 @@ async fn absence(deadline: Option<Instant>) {
 }
 
 /// What a change of a setting is checked against: whether the session is idle, the levels the
-/// installation enables, its profiles, the store and the session's id once it has a row.
+/// installation enables, its profiles, the effective configuration for a working directory, the
+/// store and the session's id once it has a row.
 pub(super) struct Checking<'a> {
     pub(super) idle: bool,
     pub(super) enabled: EnabledPermissions,
     pub(super) profiles: &'a dyn Profiles,
+    pub(super) config: &'a ResolvedConfig,
     pub(super) store: &'a Store,
     pub(super) session: Option<Uuid>,
 }
@@ -4518,12 +4663,14 @@ pub(super) struct Checking<'a> {
 /// and on a dormant one alike. A sub-agent's session takes a label and nothing else, its other
 /// settings being its parent's terms; a setting that waits for idle is refused while a turn runs;
 /// a level is refused unless enabled, a profile unless the installation resolves it, a project
-/// unless the store has it, and a directory unless it is one.
+/// unless the store has it, and a directory unless its canonical spelling and managed WSL
+/// admission both answer.
 pub(super) async fn check_change(change: SettingChange, checking: Checking<'_>) -> Result<Checked> {
     let Checking {
         idle,
         enabled,
         profiles,
+        config,
         store,
         session,
     } = checking;
@@ -4563,7 +4710,7 @@ pub(super) async fn check_change(change: SettingChange, checking: Checking<'_>) 
         }
         SettingChange::Directory(directory) => {
             when_idle("change the session's working directory")?;
-            Checked::Directory(meka_base::workspace::accept_cwd(&directory)?)
+            Checked::Directory(prepare_working_directory(config, &directory).await?)
         }
     })
 }

@@ -229,12 +229,17 @@ impl meka_tools::Detachable for SlowStart {
         Ok(meka_tools::Started::running_for_test(
             None,
             move |context| async move {
-                saw_its_stop.store(context.cancellation.is_cancelled(), Ordering::SeqCst);
+                let stopped = context.cancellation.is_cancelled();
+                saw_its_stop.store(stopped, Ordering::SeqCst);
                 ran.notify_one();
-                Ok(meka_tools::ToolOutput::text(
-                    "started late".to_string(),
-                    false,
-                ))
+                if stopped {
+                    Err(MekaError::Interrupted)
+                } else {
+                    Ok(meka_tools::ToolOutput::text(
+                        "started late".to_string(),
+                        false,
+                    ))
+                }
             },
         ))
     }
@@ -296,6 +301,20 @@ async fn told_until(
             return seen;
         }
     }
+}
+
+/// `seen` with whatever `subscription` tells up to the record of task `id` in `status`, read from
+/// the subscription only when `seen` has not reached it already.
+async fn seen_until(
+    mut seen: Vec<Arc<Event>>,
+    subscription: &mut Subscription,
+    id: &str,
+    status: TaskStatus,
+) -> Vec<Arc<Event>> {
+    if !told_of(&seen, id).iter().any(|task| task.status == status) {
+        seen.extend(told_until(subscription, id, status).await);
+    }
+    seen
 }
 
 /// The id of the one task of `session` its row says is running.
@@ -434,6 +453,17 @@ async fn row(store: &Store, id: &str) -> BackgroundTask {
         .await
         .expect("the store answers")
         .expect("the task's row")
+}
+
+/// The row of task `id` once it reaches `status`, under a caller's bounded wait.
+async fn row_until(store: &Store, id: &str, status: TaskStatus) -> BackgroundTask {
+    loop {
+        let found = row(store, id).await;
+        if found.status == status {
+            return found;
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 /// Start a turn on `words` and see it to its end.
@@ -587,8 +617,8 @@ async fn a_run_is_told_as_it_starts_and_as_it_ends() {
     );
 }
 
-/// A run canceled through its session is told once as canceled: its end, which moves its record
-/// no further, tells nothing more.
+/// A run canceled through its session is told the stop as an open request, then once as canceled
+/// when its own interrupted result ends the row.
 #[tokio::test(start_paused = true)]
 async fn a_canceled_run_is_told_canceled_once() {
     let run = Build::new(true);
@@ -607,6 +637,7 @@ async fn a_canceled_run_is_told_canceled_once() {
         .await
         .expect("canceled");
     within(run.stopped.notified()).await;
+    seen.extend(told_until(&mut events, &task.id, TaskStatus::Canceled).await);
     // The close waits for the run's end, so whatever its end tells is told ahead of the close.
     let released = session.handle.release(Undelivered::Stay);
     seen.extend(until_closed(&mut events).await);
@@ -615,7 +646,11 @@ async fn a_canceled_run_is_told_canceled_once() {
         .iter()
         .map(|task| task.status)
         .collect();
-    assert_eq!(statuses, vec![TaskStatus::Running, TaskStatus::Canceled]);
+    assert_eq!(statuses, vec![
+        TaskStatus::Running,
+        TaskStatus::Stopping,
+        TaskStatus::Canceled
+    ]);
 }
 
 /// A session that runs nothing but a run is not let go while the run runs, and is let go an idle
@@ -984,9 +1019,14 @@ async fn a_run_that_ignores_its_stop_is_aborted_at_the_grace() {
     within(released)
         .await
         .expect("released once it is given up on");
-    assert_eq!(
-        row(&session.store, &task.id).await.status,
-        TaskStatus::Interrupted
+    let ended = row(&session.store, &task.id).await;
+    assert_eq!(ended.status, TaskStatus::Interrupted);
+    assert!(
+        ended
+            .outcome
+            .as_deref()
+            .is_some_and(|outcome| outcome.contains("local teardown is unconfirmed")),
+        "an aborted run cannot confirm its own teardown: {ended:?}"
     );
 }
 
@@ -1116,11 +1156,11 @@ async fn a_run_waiting_on_its_prompt_does_not_hold_its_closing_session() {
     }
 }
 
-/// A call stopped while its start step runs is told to stop as it starts: its run sees its stop,
-/// its row says canceled, and it is told once, as canceled, never as running. The engine asks the
-/// session what arrives, as a process builds it, so the boundary that claims the outcome is served
-/// behind the detach on the session's channel: an engine that reads the store itself stamps the
-/// row delivered whenever its own store call lands, ahead of the detach's record or behind it.
+/// A call stopped while its start step runs sees the stop as it starts: its row records the stop
+/// as open, and the run's own interrupted result ends it as canceled. The engine asks the session
+/// what arrives, as a process builds it, so the boundary that claims the outcome is served behind
+/// the detach on the session's channel: an engine that reads the store itself stamps the row
+/// delivered whenever its own store call lands, ahead of the detach's record or behind it.
 #[tokio::test(start_paused = true)]
 async fn a_call_stopped_while_it_starts_runs_stopped() {
     let slow = SlowStart::new(false);
@@ -1141,9 +1181,15 @@ async fn a_call_stopped_while_it_starts_runs_stopped() {
         .expect("served")
         .expect("stopped");
     assert_eq!(stopped.recorded, 1);
+    assert_eq!(
+        row(&session.store, &row_id).await.status,
+        TaskStatus::Stopping,
+        "the stop is recorded as intent before the run answers it"
+    );
     slow.open.notify_one();
     within(slow.ran.notified()).await;
     let mut seen = until_ended(&mut events).await.0;
+    seen = seen_until(seen, &mut events, &row_id, TaskStatus::Canceled).await;
     assert!(
         slow.saw_its_stop.load(Ordering::SeqCst),
         "the run ran under the stop it was reserved with"
@@ -1594,9 +1640,9 @@ async fn with_a_run(
     (handle, id, task)
 }
 
-/// A cancel of a task that runs here stops its run; one of a task that has finished says so, and
-/// is no refusal; one of a task whose session is dormant here records it, with nothing to stop;
-/// one of no task is refused.
+/// A cancel of a task that runs here stops its run and waits for its result; one of a finished
+/// task says so; one of a task whose session is dormant here records an open stop, with nothing to
+/// signal; one of no task is refused.
 #[tokio::test(start_paused = true)]
 async fn a_cancel_answers_by_where_its_task_is() {
     let install = Install::with("\n[background]\nenabled = true\n");
@@ -1605,11 +1651,13 @@ async fn a_cancel_answers_by_where_its_task_is() {
     let runtime = door(&install, &scripts, vec![run.detachable()]).await;
     let (_handle, id, task) = with_a_run(&install, &scripts, &runtime).await;
     within(run.reached.notified()).await;
+    let store = runtime.store_for_test();
 
     let tasks = runtime.tasks();
     let canceled = within(tasks.cancel(&task)).await.expect("canceled");
     assert!(matches!(canceled, Canceled::Stopping(_)), "{canceled:?}");
     within(run.stopped.notified()).await;
+    within(row_until(&store, &task, TaskStatus::Canceled)).await;
     let again = within(tasks.cancel(&task)).await.expect("no refusal");
     assert!(matches!(again, Canceled::Finished(_)), "{again:?}");
     let shown = within(tasks.resolve(&task[..8], Some(id)))
@@ -1618,11 +1666,10 @@ async fn a_cancel_answers_by_where_its_task_is() {
     assert_eq!(shown.status, TaskStatus::Canceled);
 
     let dormant = stored(&install, &runtime).await;
-    let store = runtime.store_for_test();
     let left = meka_store::background::testing::task_fixture(&store, dormant, "left running").await;
     let recorded = within(tasks.cancel(&left.id)).await.expect("recorded");
     assert!(matches!(recorded, Canceled::Recorded(_)), "{recorded:?}");
-    assert_eq!(row(&store, &left.id).await.status, TaskStatus::Canceled);
+    assert_eq!(row(&store, &left.id).await.status, TaskStatus::Stopping);
 
     assert!(matches!(
         within(tasks.cancel("no such task")).await,
@@ -1692,10 +1739,10 @@ async fn a_task_prefix_resolves_in_its_session_or_across_every_session() {
     assert_eq!(found.id, task.id);
 }
 
-/// A cancel through the session tells the record as canceled by the time it is answered, though
-/// the run, which ignores its stop, has not ended.
+/// A cancel through the session records the stop as intent, and the run's own later result is the
+/// outcome: a run that ignores its stop and completes keeps `completed`, not a guessed cancel.
 #[tokio::test(start_paused = true)]
-async fn a_cancel_through_its_session_tells_the_record_as_it_is_answered() {
+async fn a_cancel_through_its_session_waits_for_the_runs_own_result() {
     let install = Install::with("\n[background]\nenabled = true\n");
     let scripts = Scripts::new();
     let run = Build::new(false);
@@ -1703,28 +1750,39 @@ async fn a_cancel_through_its_session_tells_the_record_as_it_is_answered() {
     let (handle, _id, task) = with_a_run(&install, &scripts, &runtime).await;
     within(run.reached.notified()).await;
     let mut events = watch(&handle).await;
+    let store = runtime.store_for_test();
 
     let canceled = within(runtime.tasks().cancel(&task))
         .await
         .expect("canceled");
     assert!(matches!(canceled, Canceled::Stopping(_)), "{canceled:?}");
+    assert_eq!(row(&store, &task).await.status, TaskStatus::Stopping);
     let told: Vec<TaskStatus> = told_of(&waiting(&mut events), &task)
         .iter()
         .map(|task| task.status)
         .collect();
-    assert_eq!(told, vec![TaskStatus::Canceled]);
+    assert_eq!(told, vec![TaskStatus::Stopping]);
+
+    run.open.notify_one();
+    let told = told_until(&mut events, &task, TaskStatus::Completed).await;
+    assert_eq!(
+        told_of(&told, &task).last().map(|task| task.status),
+        Some(TaskStatus::Completed)
+    );
+    assert_eq!(row(&store, &task).await.status, TaskStatus::Completed);
 }
 
-/// A cancel of every task of a session resident here records its run and the rows of it that
-/// nothing here runs, and counts both.
+/// A cancel of every task of a session resident here records the stop for its run and for the rows
+/// nothing here runs, and counts both. Only an outcome from each owner ends those rows.
 #[tokio::test(start_paused = true)]
 async fn a_cancel_of_every_task_records_the_rows_its_session_does_not_run() {
     let install = Install::with("\n[background]\nenabled = true\n");
     let scripts = Scripts::new();
     let run = Build::new(true);
     let runtime = door(&install, &scripts, vec![run.detachable()]).await;
-    let (_handle, id, task) = with_a_run(&install, &scripts, &runtime).await;
+    let (handle, id, task) = with_a_run(&install, &scripts, &runtime).await;
     within(run.reached.notified()).await;
+    let mut events = watch(&handle).await;
     let store = runtime.store_for_test();
     let left = meka_store::background::testing::task_fixture(&store, id, "left running").await;
 
@@ -1732,11 +1790,51 @@ async fn a_cancel_of_every_task_records_the_rows_its_session_does_not_run() {
         .await
         .expect("canceled");
     assert_eq!(canceled, 2);
+    assert_eq!(row(&store, &left.id).await.status, TaskStatus::Stopping);
+    within(row_until(&store, &task, TaskStatus::Canceled)).await;
+
+    within(run.stopped.notified()).await;
+    let seen = seen_until(
+        waiting(&mut events),
+        &mut events,
+        &task,
+        TaskStatus::Canceled,
+    )
+    .await;
+    let told: Vec<TaskStatus> = told_of(&seen, &task)
+        .iter()
+        .map(|task| task.status)
+        .collect();
+    assert_eq!(
+        told,
+        vec![TaskStatus::Stopping, TaskStatus::Canceled],
+        "the live run reports its own end"
+    );
     assert_eq!(row(&store, &task).await.status, TaskStatus::Canceled);
-    assert_eq!(row(&store, &left.id).await.status, TaskStatus::Canceled);
+
+    // A row with no run here is ended by the owner-loss sweep, whose report is an outcome too.
+    assert_eq!(
+        store
+            .background_store()
+            .sweep_interrupted_background_tasks(id)
+            .await
+            .expect("sweep"),
+        1,
+        "only the row with no owner left is retired"
+    );
+    let ended = row(&store, &left.id).await;
+    assert_eq!(ended.status, TaskStatus::Interrupted);
+    assert!(
+        ended
+            .outcome
+            .as_deref()
+            .is_some_and(|outcome| outcome.contains("local teardown is unconfirmed")),
+        "the missing owner cannot confirm teardown: {ended:?}"
+    );
 }
 
-/// A cancel of every task of a session dormant here records its running rows, and counts them.
+/// A cancel of every task of a session dormant here records an open stop for its rows, and counts
+/// them.
 #[tokio::test(start_paused = true)]
 async fn a_cancel_of_every_task_of_a_dormant_session_records_its_rows() {
     let install = Install::with("\n[background]\nenabled = true\n");
@@ -1750,7 +1848,7 @@ async fn a_cancel_of_every_task_of_a_dormant_session_records_its_rows() {
         .await
         .expect("canceled");
     assert_eq!(canceled, 1);
-    assert_eq!(row(&store, &left.id).await.status, TaskStatus::Canceled);
+    assert_eq!(row(&store, &left.id).await.status, TaskStatus::Stopping);
 }
 
 /// A cancel sent right behind a release is answered from what the close recorded: finished, never
@@ -1796,7 +1894,7 @@ async fn a_cancel_its_session_closes_under_is_answered_from_the_row() {
     within(released).await.expect("released");
     let canceled = within(canceled).await.expect("answered from the row");
     assert!(matches!(canceled, Canceled::Recorded(_)), "{canceled:?}");
-    assert_eq!(row(&store, &left.id).await.status, TaskStatus::Canceled);
+    assert_eq!(row(&store, &left.id).await.status, TaskStatus::Stopping);
 }
 
 /// Every session's runs are stopped and counted; a cancel of every task of one session counts what
@@ -1816,6 +1914,13 @@ async fn every_run_is_stopped_and_counted() {
             .expect("stopped"),
         2
     );
+    let store = runtime.store_for_test();
+    let all = within(runtime.tasks().list(TaskFilter::default()))
+        .await
+        .expect("the tasks");
+    for task in all {
+        within(row_until(&store, &task.id, TaskStatus::Canceled)).await;
+    }
     assert_eq!(
         within(runtime.tasks().cancel_every(first))
             .await
@@ -1866,9 +1971,14 @@ async fn a_shutdown_ends_a_session_whose_turn_and_run_ignore_their_stops_within_
     assert!(report.aborted.is_empty(), "{:?}", report.aborted);
     assert_eq!(report.released.len(), 1);
     let store = install.store_again().await;
-    assert_eq!(
-        row(&store, &tasks[0].id).await.status,
-        TaskStatus::Interrupted
+    let ended = row(&store, &tasks[0].id).await;
+    assert_eq!(ended.status, TaskStatus::Interrupted);
+    assert!(
+        ended
+            .outcome
+            .as_deref()
+            .is_some_and(|outcome| outcome.contains("local teardown is unconfirmed")),
+        "the aborted run could not report its own teardown: {ended:?}"
     );
 }
 
@@ -4318,9 +4428,8 @@ async fn finished_unannounced(store: &Store, id: Uuid) -> String {
     task.id
 }
 
-/// A task of a session not resident here, canceled by its row alone, is told on the process
-/// stream: one canceled by its id, and each one a cancel of every running task of the session
-/// recorded.
+/// A task of a session not resident here, stopped by its row alone, is told as an open request on
+/// the process stream: one stopped by its id, and each open row a cancel of every task re-signals.
 #[tokio::test(start_paused = true)]
 async fn a_task_canceled_by_its_row_alone_is_told_on_the_process_stream() {
     let install = Install::new();
@@ -4359,16 +4468,18 @@ async fn a_task_canceled_by_its_row_alone_is_told_on_the_process_stream() {
         within(runtime.tasks().cancel_every(id))
             .await
             .expect("canceled"),
-        2
+        3,
+        "a row already stopping is re-signaled"
     );
     let mut told = Vec::new();
     while let Some(Some(published)) = futures::FutureExt::now_or_never(process.next()) {
         if let ProcessEvent::Task(task) = &*published.event {
-            assert_eq!(task.status, TaskStatus::Canceled, "{task:?}");
+            assert_eq!(task.status, TaskStatus::Stopping, "{task:?}");
             told.push(task.id.clone());
         }
     }
     told.sort();
+    told.dedup();
     let mut expected: Vec<String> = tasks.iter().map(|task| task.id.clone()).collect();
     expected.sort();
     assert_eq!(told, expected);
@@ -5344,7 +5455,7 @@ fn task_cancel_of(session: &Opened) -> Arc<dyn meka_tools::Tool> {
 }
 
 /// `task_cancel` asked of a session of the runtime reaches the session's own cancel: the run is
-/// told to stop, and its record is told canceled.
+/// told to stop, its record is told stopping, and the run's own result ends it as canceled.
 #[tokio::test(start_paused = true)]
 async fn task_cancel_stops_its_run_through_its_session() {
     let run = Build::new(true);
@@ -5366,11 +5477,22 @@ async fn task_cancel_stops_its_run_through_its_session() {
 
     assert!(said.starts_with("Asked task"), "{said}");
     within(run.stopped.notified()).await;
-    let told: Vec<TaskStatus> = told_of(&waiting(&mut events), &task.id)
+    let seen = seen_until(
+        waiting(&mut events),
+        &mut events,
+        &task.id,
+        TaskStatus::Canceled,
+    )
+    .await;
+    let told: Vec<TaskStatus> = told_of(&seen, &task.id)
         .iter()
         .map(|task| task.status)
         .collect();
-    assert_eq!(told, vec![TaskStatus::Canceled]);
+    assert_eq!(told, vec![TaskStatus::Stopping, TaskStatus::Canceled]);
+    assert_eq!(
+        row(&session.store, &task.id).await.status,
+        TaskStatus::Canceled
+    );
 }
 
 /// A run whose work ends between the tool's read of its row and the session's cancel of it is
@@ -5422,7 +5544,7 @@ async fn task_cancel_of_a_run_that_ends_before_its_session_serves_it_says_it_fin
 }
 
 /// `task_cancel` with `all` in a session the runtime opened reaches its session through the ports
-/// its engine was built with: every run is told to stop, and recorded canceled.
+/// its engine was built with: every run is told to stop, and its own result ends its open row.
 #[tokio::test(start_paused = true)]
 async fn task_cancel_of_every_task_in_a_runtime_session_stops_its_runs() {
     let install = Install::with("\n[background]\nenabled = true\n");
@@ -5452,7 +5574,8 @@ async fn task_cancel_of_every_task_in_a_runtime_session_stops_its_runs() {
     let task = running.first().expect("the run's row").id.clone();
     let mut events = watch(&handle).await;
 
-    let seen = turn_on(&handle, &mut events, "stop it").await;
+    let mut seen = turn_on(&handle, &mut events, "stop it").await;
+    seen = seen_until(seen, &mut events, &task, TaskStatus::Canceled).await;
 
     let told: Vec<TaskStatus> = told_of(&seen, &task)
         .iter()
@@ -5460,15 +5583,20 @@ async fn task_cancel_of_every_task_in_a_runtime_session_stops_its_runs() {
         .collect();
     assert_eq!(
         told.first(),
+        Some(&TaskStatus::Stopping),
+        "the stop is told as intent: {told:?}"
+    );
+    assert_eq!(
+        told.last(),
         Some(&TaskStatus::Canceled),
-        "told canceled within the turn: {told:?}"
+        "the run's own result ends it: {told:?}"
     );
     within(run.stopped.notified()).await;
     assert_eq!(row(&store, &task).await.status, TaskStatus::Canceled);
 }
 
 /// `task_cancel` with `all` records the session's run and a row of the session's still running
-/// that nothing runs, and says two: the run told to stop, and both recorded canceled.
+/// that nothing runs, and says two. Each row stays open until its work or its sweep reports an end.
 #[tokio::test(start_paused = true)]
 async fn task_cancel_of_every_task_counts_the_rows_nothing_here_runs() {
     let run = Build::new(true);
@@ -5492,9 +5620,49 @@ async fn task_cancel_of_every_task_counts_the_rows_nothing_here_runs() {
 
     assert!(said.starts_with("Asked 2 background task(s)"), "{said}");
     assert!(run.told_to_stop());
-    for task in [&task.id, &left.id] {
-        assert_eq!(row(&session.store, task).await.status, TaskStatus::Canceled);
-    }
+    assert_eq!(
+        row(&session.store, &left.id).await.status,
+        TaskStatus::Stopping,
+        "a stop request is not an outcome"
+    );
+    within(row_until(&session.store, &task.id, TaskStatus::Canceled)).await;
+
+    within(run.stopped.notified()).await;
+    let seen = seen_until(
+        waiting(&mut events),
+        &mut events,
+        &task.id,
+        TaskStatus::Canceled,
+    )
+    .await;
+    assert_eq!(
+        told_of(&seen, &task.id).last().map(|task| task.status),
+        Some(TaskStatus::Canceled)
+    );
+    assert_eq!(
+        row(&session.store, &task.id).await.status,
+        TaskStatus::Canceled
+    );
+
+    assert_eq!(
+        session
+            .store
+            .background_store()
+            .sweep_interrupted_background_tasks(id)
+            .await
+            .expect("sweep"),
+        1,
+        "only the row with no owner left is retired"
+    );
+    let ended = row(&session.store, &left.id).await;
+    assert_eq!(ended.status, TaskStatus::Interrupted);
+    assert!(
+        ended
+            .outcome
+            .as_deref()
+            .is_some_and(|outcome| outcome.contains("local teardown is unconfirmed")),
+        "the missing owner cannot confirm teardown: {ended:?}"
+    );
 }
 
 /// `task_cancel` with `all` tells no run to stop whose row it did not move: one whose work has
@@ -5614,18 +5782,22 @@ async fn task_cancel_whose_session_is_gone_is_made_by_the_rows() {
         .await
         .expect("made by the rows");
 
-    assert_eq!(every, 1);
+    assert_eq!(every, 2, "a row already stopping is re-signaled");
     for task in [&one, &two] {
-        assert_eq!(row(&store, &task.id).await.status, TaskStatus::Canceled);
+        assert_eq!(row(&store, &task.id).await.status, TaskStatus::Stopping);
     }
     let mut told = Vec::new();
     while let Some(Some(published)) = futures::FutureExt::now_or_never(process.next()) {
         if let ProcessEvent::Task(task) = &*published.event {
-            assert_eq!(task.status, TaskStatus::Canceled, "{task:?}");
+            assert_eq!(task.status, TaskStatus::Stopping, "{task:?}");
             told.push(task.id.clone());
         }
     }
-    assert_eq!(told, [one.id.clone(), two.id.clone()]);
+    told.sort();
+    told.dedup();
+    let mut expected = [one.id.clone(), two.id.clone()];
+    expected.sort();
+    assert_eq!(told, expected);
     let gone = SessionRuns::new(sender, store.clone(), WeakRuntime::gone_for_test());
     assert!(matches!(
         meka_tools::task_tools::Tasks::cancel(&gone, &one).await,

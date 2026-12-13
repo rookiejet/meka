@@ -720,15 +720,15 @@ async fn an_export_is_imported_file_by_file_and_one_that_does_not_read_moves_not
         text: text.to_string(),
     };
 
-    let refused = memories.import(2, vec![file(&text)], false).await;
+    let refused = memories.import(3, vec![file(&text)], false).await;
     assert_eq!(
         refused
             .expect_err("a version this build does not read")
             .to_string(),
-        "unsupported memory export format_version 2 (this build supports 1)"
+        "unsupported memory export format_version 3 (this build supports 2)"
     );
     let refused = memories
-        .import(1, vec![file("no frontmatter")], false)
+        .import(2, vec![file("no frontmatter")], false)
         .await;
     assert_eq!(
         refused.expect_err("a file that does not read").to_string(),
@@ -741,10 +741,26 @@ async fn an_export_is_imported_file_by_file_and_one_that_does_not_read_moves_not
 
     assert_eq!(
         memories
-            .import(1, vec![file(&text)], false)
+            .import(2, vec![file(&text)], false)
             .await
             .expect("an import"),
         1
+    );
+    // A version 1 file names no scope and reads as portable, so it imports whole.
+    memories
+        .delete("tone", &MemoryView::All)
+        .await
+        .expect("deleted");
+    assert_eq!(
+        memories
+            .import(1, vec![file(&text)], false)
+            .await
+            .expect("a version 1 import"),
+        1
+    );
+    assert_eq!(
+        stored(&installation, "tone").await.expect("imported").scope,
+        ""
     );
     assert_eq!(
         stored(&installation, "tone")

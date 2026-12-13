@@ -1997,7 +1997,14 @@ async fn an_outcome_a_stop_recorded_first_writes_no_entry() {
         2,
         "precondition: an image and a spill to write"
     );
-    record_background_outcome(&store, &task.id, TaskStatus::Completed, recorded).await;
+    record_background_outcome(
+        &store,
+        &task.id,
+        TaskStatus::Completed,
+        recorded,
+        meka_store::background::Teardown::RECORDED,
+    )
+    .await;
 
     let entries = store
         .list_scratchpad_entries(session_id)

@@ -80,7 +80,7 @@ pub(super) async fn serve<T>(
             {
                 let host = Arc::clone(&host);
                 async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
-                    new_session(&host, request, responder, &cx)
+                    new_session(&host, request, responder, &cx).await
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -103,7 +103,7 @@ pub(super) async fn serve<T>(
                         request.cwd,
                         request.additional_directories,
                     );
-                    reopen(&host, &id, &cwd, roots, &cx, Opening::Load, responder)
+                    reopen(&host, &id, &cwd, roots, &cx, Opening::Load, responder).await
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -117,7 +117,7 @@ pub(super) async fn serve<T>(
                         request.cwd,
                         request.additional_directories,
                     );
-                    reopen(&host, &id, &cwd, roots, &cx, Opening::Resume, responder)
+                    reopen(&host, &id, &cwd, roots, &cx, Opening::Resume, responder).await
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -126,7 +126,7 @@ pub(super) async fn serve<T>(
             {
                 let host = Arc::clone(&host);
                 async move |request: ForkSessionRequest, responder, cx: ConnectionTo<Client>| {
-                    fork(&host, request, responder, &cx)
+                    fork(&host, request, responder, &cx).await
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -193,14 +193,19 @@ pub(super) async fn serve<T>(
 }
 
 /// `session/new`: a session created in the editor's directory, its row written at once.
-fn new_session(
+async fn new_session(
     host: &Arc<Host>,
     request: NewSessionRequest,
     responder: Responder<agent_client_protocol::v1::schema::NewSessionResponse>,
     cx: &ConnectionTo<Client>,
 ) -> Result<(), agent_client_protocol::Error> {
     let relay = host.serving.relay_provider_errors;
-    let cwd = match meka_base::workspace::accept_cwd(&request.cwd) {
+    let cwd = match host
+        .runtime
+        .installation()
+        .prepare_working_directory(&request.cwd)
+        .await
+    {
         Ok(cwd) => cwd,
         Err(error) => return responder.respond_with_error(acp_error_for(&error, false)),
     };
@@ -244,7 +249,7 @@ fn new_session(
 /// `session/load` and `session/resume`: session `session_id` opened in the editor's directory and
 /// roots, `opening` saying what the editor is told of it. Refused for a session the editor has
 /// open.
-fn reopen<R>(
+async fn reopen<R>(
     host: &Arc<Host>,
     session_id: &agent_client_protocol::v1::schema::SessionId,
     cwd: &std::path::Path,
@@ -263,7 +268,12 @@ where
     if host.is_open(id) {
         return responder.respond_with_error(already_loaded());
     }
-    let cwd = match meka_base::workspace::accept_cwd(cwd) {
+    let cwd = match host
+        .runtime
+        .installation()
+        .prepare_working_directory(cwd)
+        .await
+    {
         Ok(cwd) => cwd,
         Err(error) => return responder.respond_with_error(acp_error_for(&error, false)),
     };
@@ -279,7 +289,7 @@ where
 
 /// `session/fork`: a copy of the source in the editor's directory and roots, opened; refused
 /// before anything is copied for a sub-agent's session, whose copy could not be opened.
-fn fork(
+async fn fork(
     host: &Arc<Host>,
     request: ForkSessionRequest,
     responder: Responder<agent_client_protocol::v1::schema::ForkSessionResponse>,
@@ -290,7 +300,12 @@ fn fork(
         Ok(source) => source,
         Err(error) => return responder.respond_with_error(error),
     };
-    let cwd = match meka_base::workspace::accept_cwd(&request.cwd) {
+    let cwd = match host
+        .runtime
+        .installation()
+        .prepare_working_directory(&request.cwd)
+        .await
+    {
         Ok(cwd) => cwd,
         Err(error) => return responder.respond_with_error(acp_error_for(&error, false)),
     };

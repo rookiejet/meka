@@ -53,6 +53,9 @@ pub(crate) struct AddArgs<'a> {
     pub(crate) load: Option<memory::Load>,
     pub(crate) references: &'a [String],
     pub(crate) source: Option<&'a str>,
+    /// Where the fact applies: `portable`, `windows`, `wsl:<distro>` or `ssh:<target>`. `None`
+    /// keeps the stored scope.
+    pub(crate) scope: Option<&'a str>,
     /// `Some("")` clears the expiry, as the tool's `expires: ""` does.
     pub(crate) expires: Option<&'a str>,
     pub(crate) verified: bool,
@@ -161,6 +164,9 @@ pub(crate) async fn run_get(
         ("verified", memory::render_age(entry.verified_at, now)),
         ("read count", entry.read_count.to_string()),
     ];
+    if !entry.scope.is_empty() {
+        fields.push(("scope", entry.scope.clone()));
+    }
     if let Some(expires) = entry.expires_at {
         fields.push(("expires", memory::render_expiry(expires, now)));
     }
@@ -260,6 +266,7 @@ pub(crate) async fn run_add(memories: &Memories, args: AddArgs<'_>) -> Result<()
             load: args.load,
             references: (!args.references.is_empty()).then(|| args.references.to_vec()),
             source: args.source.map(str::to_string),
+            scope: args.scope.map(str::to_string),
             expires: args.expires.map(str::to_string),
             verified: args.verified,
             if_exists: if args.force {
@@ -593,6 +600,15 @@ pub(crate) async fn run_export(
                     "{} (its description says nothing once control and format characters are \
                      left out, so it would not read back)",
                     memory.name
+                ));
+            }
+            // A stored scope no current rule can spell would export as a file the import reads
+            // back to a scope no session ever matches: a note that silently stops applying.
+            if let Err(reason) = memory::normalize_scope(&memory.scope) {
+                return Some(format!(
+                    "{} ({}; repair its scope with `meka memory add <name> --force --scope \
+                     portable`, or name an existing target)",
+                    memory.name, reason
                 ));
             }
             None
@@ -966,6 +982,7 @@ pub(crate) async fn run_memory_subcommand(
             load,
             references,
             source,
+            scope,
             expires,
             verified,
             force,
@@ -980,6 +997,7 @@ pub(crate) async fn run_memory_subcommand(
                 load: *load,
                 references,
                 source: source.as_deref(),
+                scope: scope.as_deref(),
                 expires: expires.as_deref(),
                 verified: *verified,
                 force: *force,

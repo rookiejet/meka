@@ -613,6 +613,7 @@ fn the_ledger_is_append_only() {
         ("subagent_specs_name_every_term", 13751603330655265190_u64),
         ("redacted_images_name_their_item", 14672477052295132740_u64),
         ("tool_gates_name_their_arguments", 16095113386428739851_u64),
+        ("memories_carry_scope", 14371866563334397535_u64),
     ];
     /// Every column-zero item of `production` that a step can name, by a call, as a value or
     /// as a constant it reads, whatever its visibility, with its text: an item the digest

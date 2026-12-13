@@ -9,67 +9,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The append renderer: `--renderer append`, or `[display].renderer = "append"`, runs the session
-  as rows that print once into the terminal's normal buffer. Its scrollback and selection keep
-  working, nothing is redrawn, and no mouse is captured.
-- The append composer carries the screen's status row under its input line: the permission level
-  always opens it, then whatever `[display].status_row` lists, redrawn in place with the line
-  being typed and never printed into the terminal's buffer.
-- The append composer takes a multi-line paste as one prompt (bracketed paste), sent intact.
-  Alt+Enter and Ctrl+J type a line break, and it grows a row for each line of the prompt.
-- The append composer shows a working row above its input while a turn runs: the spinner, what
-  the agent is doing, the seconds it has run and `Esc to stop`. It says the turn is waiting for an
-  answer while a question is open, and clears when the turn ends.
-- Append mode folds MCP tool progress reports onto the call's own row, as the screen does, and
-  completes slash commands and their arguments on Tab.
-- Append rows print flush left: the gutter is dropped so the terminal's own selection copies what
-  is on the screen, and what the gutter said is kept as status lines in the stream — an act `•`,
-  an error `■`, a warning its `!`, a prompt `>`, a boundary its `→←` — each in its kind's color
-  over the dim that marks the screen's own words. A tool call's result prints flush under its
-  call's status line, a folded code line prints whole again, and a sent prompt's status line
-  states the level and class its bar carried in color.
-- Three `opencode-go` backends, one per protocol, for OpenCode Go's subscription. An account that
-  names no `base_url` — `meka account add`'s empty answer — goes to the gateway's own URL.
-- OpenCode Go requests carry the required `x-opencode-session` header per conversation.
-- `meka account usage` reports an OpenCode Go subscription's dollar-budget windows.
-- FreeBSD: `shell_execute` at `read` and `workspace` runs in a jail `jailbrokerd` builds.
-- `[shell].jailbroker_socket` names the socket that daemon listens on.
-- Custom request headers on accounts and profiles, as `headers`: sent as written on every request
-  to the model, a profile's entry overriding the account's under one name, and a `${VAR}` in a
-  value resolved at send. Listings show the names alone, since a value may hold a secret.
+- Windows: `subshell_open`, `subshell_execute`, `subshell_export` and `subshell_close`.
+- Windows: a scratch handle stages a snapshot of an admitted source under a quota.
+- Windows: `shell_execute` takes a `wsl` route through the managed WSL target.
+- `[shell.ssh]` targets with a pinned `host_key`; `shell_execute` takes an `ssh` route.
+- `[shell.wsl]` names a managed WSL distribution and its trusted Linux runner path.
+- `[serve].command_targets` names the targets a served session may reach.
+- Windows releases bundle the WSL guest runner and deployment loader.
+- Windows: a session may open in a managed WSL directory.
+- `GET /v1/sessions/{id}/tools` reports `shell_execute`'s command routes.
+- Memory `scope` (`windows`, `wsl:<distro>`, `ssh:<target>`; empty is portable).
+- Scoped memories apply only where the session holds that route.
+- The append renderer (`--renderer append`).
+- The append composer: status row, bracketed paste, working row.
+- Append mode folds MCP progress and completes slash commands.
+- Three `opencode-go` backends, one per protocol.
+- `meka account usage` reports OpenCode Go dollar-budget windows.
+- Custom request `headers` on accounts and profiles.
+- A session header that sends empty, a refusal when it cannot expand.
+- FreeBSD: `shell_execute` runs confined by `jailbrokerd` at `read`/`workspace`.
+- `[shell].jailbroker_socket` names the jailbroker daemon's socket.
+- Builds on FreeBSD.
+- The `binding_drop_past_reasoning` account key.
+- A WSL share path parses to its distribution and POSIX guest path.
 
 ### Changed
 
-- A response's unordered list items open with a dash (`–`), not the `•` an act's status rows wear,
-  so a list's rows are never read as tool calls where both sit at column 0.
+- **Breaking:** a background stop is recorded intent; the row stays `stopping`.
+- A subshell handle's mounts follow the session's live permission.
+- A managed WSL command holds `[permissions].network` narrowed to what the guest holds: `host`
+  shares the distro's network, `remote` and `none` cut it off whole.
+- `subshell_export` takes no `overwrite` and writes fresh names only.
+- The managed WSL runner speaks one exact wire version, protocol 1.
+- Exports publish only to local fixed NTFS and ReFS volumes.
+- A Windows-backed mount is admitted at `read`, read-only there.
+- The working directory is a derived grant for the managed WSL target.
+- A grant at or under a private directory is refused; containing it masks it.
+- A routed shell is admitted when the native sandbox is unavailable.
+- WSL directory grants do not apply to native tools.
+- A stopped WSL command reports what its end proved.
+- WSL transfers enforce declared per-file and total byte budgets.
+- A response's list items open with a dash, not an act's `•`.
 
 ### Fixed
 
-- A multi-line paste into the append renderer sends one prompt on Windows as everywhere else:
-  crossterm reports no bracketed paste there, so the terminal is read as a raw VT stream, where
-  the paste markers that make one prompt of a run are visible.
-- Esc stops a running turn in the append renderer, as its working row promises and the screen's
-  Esc does.
-
-- Builds on FreeBSD.
-- Adaptive thinking no longer fails with "Invalid signature in thinking block" after the request
-  prefix changes: the Messages provider sends `block_binding` under its beta header, so the
-  API can bind reasoning blocks to the turns they came from.
-- Budgeted thinking on Sonnet 5.5 and Haiku 5.5 strips reasoning from past turns, since the API
-  accepts `block_binding` on those models only with adaptive thinking.
-- Compaction requests send no reasoning blocks, so the summarizer no longer fails when it sends
-  no tools.
-- A compaction that keeps recent rounds no longer replays their signed thinking blocks, whose
-  signatures the rewrite has invalidated: the request that followed the summary failed with
-  "Invalid `signature` in `thinking` block", and the `block_binding` remedy above does not survive
-  every gateway. The dead reasoning is left behind at the boundary; reasoning other wires can
-  still use (Chat Completions' `reasoning_content`, the Responses API's sealed state) stays.
-- A dropped stream can recover up to three times per turn, even if only reasoning arrived.
-- A stream failure says what cut the connection (dropped, timed out, truncated) instead of only
-  'error decoding response body'.
-- Streaming replies are asked for uncompressed, so a stream error can never be the decompressor's.
-- A provider connection is dropped from the pool before a gateway's idle close can leave it
-  half-closed, and a pooled one is probed so a dead peer is found before the next request.
+- Adaptive thinking drops a stale reasoning block instead of failing.
+- Budgeted thinking on Sonnet/Haiku 5.5 drops past turns' reasoning.
+- Compaction strips reasoning before its first send; a kept tail placeholder is not persisted.
+- Compaction sends no reasoning blocks to the summarizer.
+- A stream failure names its transport cause and request ids.
+- Streaming replies are asked for uncompressed bodies.
+- A pooled connection is dropped or probed before reuse.
+- `meka serve` binds no listener on a refused `[serve]` configuration.
+- Below `unrestricted`, Meka's directories read by a second path are refused.
 
 ## [0.97.3] - 2026-12-10
 

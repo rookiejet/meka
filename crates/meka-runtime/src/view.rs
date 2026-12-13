@@ -16,7 +16,7 @@ use std::{
 };
 
 use meka_base::{
-    config::{AccountConfig, McpServerConfig, ProfileConfig},
+    config::{AccountConfig, McpServerConfig, Network, ProfileConfig},
     error::MekaError,
     memory::Memory,
     permission::Permission,
@@ -718,6 +718,10 @@ pub struct MemoryDetail {
     /// The project whose tier the memory is in; empty for the global tier.
     pub project: String,
     pub description: String,
+    /// Where the fact applies: `windows`, `wsl:<distro>` or `ssh:<target>`. Omitted when the
+    /// memory is portable, which is how every memory predating the field reads.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub scope: String,
     /// 0..=9, lower first. Unlike a skill's, a memory's priority is shown to the model, because it
     /// says how heavily to weigh a note the model is already reasoning from.
     pub priority: u8,
@@ -763,6 +767,7 @@ impl MemoryDetail {
             name: memory.name.clone(),
             project: memory.project.clone(),
             description: memory.description.clone(),
+            scope: memory.scope.clone(),
             priority: memory.priority,
             load: memory.load,
             updated_at: chrono::DateTime::<chrono::Utc>::from(memory.updated_at).to_rfc3339(),
@@ -782,6 +787,54 @@ impl MemoryDetail {
     }
 }
 
+/// One command route `shell_execute` offers, as the configuration states it: the selector a call
+/// names and the alias it is configured under, with what a call through it requires. No
+/// credentials, no addresses, and nothing inferred about whether the target answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "serve", derive(utoipa::ToSchema))]
+pub struct CommandRouteView {
+    /// The selector a call names on `shell_execute`: `wsl`, or `ssh` with its `target` value.
+    pub route: String,
+    /// The configured alias: the managed WSL distribution, or the SSH target's name from
+    /// `[shell.ssh]`.
+    pub alias: String,
+    /// The least permission a call through this route takes: `read` for a self-confining route,
+    /// `unrestricted` for the SSH transport.
+    #[cfg_attr(feature = "serve", schema(value_type = String))]
+    pub required_permission: Permission,
+    /// The network setting a call through this route requires; omitted where any setting serves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "serve", schema(value_type = String))]
+    pub required_network: Option<Network>,
+}
+
+impl CommandRouteView {
+    /// The view of one route, as `ToolRegistry::command_routes` reports it.
+    pub fn new(
+        route: &str,
+        alias: String,
+        required_permission: Permission,
+        required_network: Option<Network>,
+    ) -> Self {
+        Self {
+            route: route.to_string(),
+            alias,
+            required_permission,
+            required_network,
+        }
+    }
+
+    /// The view of one registry route.
+    pub fn from_route(route: &meka_tools::CommandRoute) -> Self {
+        Self::new(
+            route.route,
+            route.alias.clone(),
+            route.required_permission,
+            route.required_network,
+        )
+    }
+}
+
 /// One entry of a tool catalog: what `GET /v1/sessions/{id}/tools` answers with, and the core of
 /// what `meka tool list` prints.
 #[derive(Debug, Clone, Serialize)]
@@ -795,6 +848,10 @@ pub struct ToolView {
     /// Whether the tool is deferred: present in the catalog by name but with its schema withheld
     /// until the model calls `tool_load`.
     pub deferred: bool,
+    /// The command routes this tool offers, when it has any. Omitted on every other tool and on a
+    /// `shell_execute` with no configured route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routes: Option<Vec<CommandRouteView>>,
 }
 
 impl ToolView {
@@ -810,7 +867,14 @@ impl ToolView {
             description,
             required_permission,
             deferred,
+            routes: None,
         }
+    }
+
+    /// This entry's command routes, for the one tool that has any.
+    pub fn with_routes(mut self, routes: Vec<CommandRouteView>) -> Self {
+        self.routes = Some(routes);
+        self
     }
 }
 

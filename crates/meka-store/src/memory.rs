@@ -975,6 +975,9 @@ pub struct WriteRequest {
     pub load: Option<meka_base::memory::Load>,
     pub references: Option<Vec<String>>,
     pub source: Option<String>,
+    /// Where the fact applies: `None` keeps the stored scope, `Some("")` clears it to portable,
+    /// anything else names a target.
+    pub scope: Option<String>,
     /// Outer `None` keeps the stored expiry; `Some(None)` clears it.
     pub expires_at: Option<Option<SystemTime>>,
     /// Whether this write verifies the fact holds, which is the one thing that moves
@@ -1000,6 +1003,9 @@ pub struct MemoryWrite {
     pub load: Option<meka_base::memory::Load>,
     pub references: Option<Vec<String>>,
     pub source: Option<String>,
+    /// Where the fact applies: `portable`, `windows`, `wsl:<distro>` or `ssh:<target>`. `None`
+    /// keeps the stored scope; `Some("")` clears it to portable.
+    pub scope: Option<String>,
     /// RFC 3339, or `YYYY-MM-DD` for the whole of that day; a blank clears the expiry.
     pub expires: Option<String>,
     pub verified: bool,
@@ -1055,6 +1061,7 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
         name: row.get(0)?,
         project: row.get(13)?,
         description: row.get(1)?,
+        scope: row.get(14)?,
         tags: tags
             .split_whitespace()
             .map(keepable_tag)
@@ -1081,7 +1088,7 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
 /// a string or a number that would survive being put in the wrong slot.
 const MEMORY_COLUMNS: &str = "name, description, tags, priority, created_at, updated_at, \
                               read_count, body, load, reference_list, source, verified_at, \
-                              expires_at, project";
+                              expires_at, project, scope";
 
 /// The references a stored row holds, or none when the column is not the JSON array of one-line
 /// strings every write door stores.
@@ -1524,7 +1531,7 @@ impl MemoryStore {
                 let mut statement = connection.prepare(&format!(
                     "SELECT name, description, tags, priority, created_at, updated_at, read_count,
                             CASE WHEN load = ?1 THEN body ELSE NULL END,
-                            load, reference_list, source, verified_at, expires_at, project
+                            load, reference_list, source, verified_at, expires_at, project, scope
                      FROM memories
                      WHERE 1 {clause}
                      ORDER BY priority ASC, created_at DESC, name ASC"
@@ -1552,7 +1559,8 @@ impl MemoryStore {
             .call(move |connection| -> rusqlite::Result<_> {
                 let mut statement = connection.prepare(&format!(
                     "SELECT name, description, tags, priority, created_at, updated_at, read_count,
-                            NULL, load, reference_list, source, verified_at, expires_at, project
+                            NULL, load, reference_list, source, verified_at, expires_at, project,
+                            scope
                      FROM memories
                      WHERE 1 {clause}
                      ORDER BY priority ASC, created_at DESC, name ASC"
@@ -1841,6 +1849,12 @@ impl MemoryStore {
             .map(memory::normalize_source)
             .transpose()
             .map_err(MekaError::Usage)?;
+        let scope = write
+            .scope
+            .as_deref()
+            .map(memory::normalize_scope)
+            .transpose()
+            .map_err(MekaError::Usage)?;
         let expires_at = match write.expires.as_deref() {
             None => None,
             Some(raw) if meka_base::text::is_blank(raw) => Some(None),
@@ -1860,6 +1874,7 @@ impl MemoryStore {
             load: write.load,
             references,
             source,
+            scope,
             expires_at,
             verified: write.verified,
         };
@@ -1961,10 +1976,11 @@ impl MemoryStore {
                     // "clear it" and "not mentioned" and the flag tells them apart.
                     "INSERT INTO memories
                          (name, project, description, tags, body, priority, created_at,
-                          updated_at, load, reference_list, source, verified_at, expires_at)
+                          updated_at, load, reference_list, source, scope, verified_at, expires_at)
                      VALUES (?1, ?15, COALESCE(?2, ''), COALESCE(?3, ''), COALESCE(?4, ''),
                              COALESCE(?5, ?7), ?6, ?6,
-                             COALESCE(?8, ?9), COALESCE(?10, '[]'), COALESCE(?11, ''), ?6, ?12)
+                             COALESCE(?8, ?9), COALESCE(?10, '[]'), COALESCE(?11, ''),
+                             COALESCE(?16, ''), ?6, ?12)
                      ON CONFLICT(project, name) DO UPDATE SET
                          description    = COALESCE(?2, memories.description),
                          tags           = COALESCE(?3, memories.tags),
@@ -1974,6 +1990,7 @@ impl MemoryStore {
                          load           = COALESCE(?8, memories.load),
                          reference_list = COALESCE(?10, memories.reference_list),
                          source         = COALESCE(?11, memories.source),
+                         scope          = COALESCE(?16, memories.scope),
                          verified_at    = CASE WHEN ?14 THEN excluded.updated_at
                                                ELSE memories.verified_at END,
                          expires_at     = CASE WHEN ?13 THEN ?12 ELSE memories.expires_at END",
@@ -1996,6 +2013,7 @@ impl MemoryStore {
                         request.expires_at.is_some(),
                         request.verified,
                         tier.project,
+                        request.scope,
                     ],
                 )?;
                 if let Some(refusal) = inline_budget_refusal(
@@ -2085,9 +2103,9 @@ impl MemoryStore {
                     transaction.execute(
                         "INSERT INTO memories
                              (name, project, description, tags, body, priority, created_at,
-                              updated_at, read_count, load, reference_list, source, verified_at,
-                              expires_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                              updated_at, read_count, load, reference_list, source, scope,
+                              verified_at, expires_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                          ON CONFLICT(project, name) DO UPDATE SET
                              description    = excluded.description,
                              tags           = excluded.tags,
@@ -2099,6 +2117,7 @@ impl MemoryStore {
                              load           = excluded.load,
                              reference_list = excluded.reference_list,
                              source         = excluded.source,
+                             scope          = excluded.scope,
                              verified_at    = excluded.verified_at,
                              expires_at     = excluded.expires_at",
                         rusqlite::params![
@@ -2114,6 +2133,7 @@ impl MemoryStore {
                             entry.load.name(),
                             references_column(&entry.references),
                             entry.source,
+                            entry.scope,
                             meka_base::memory::render_stamp(entry.verified_at),
                             entry.expires_at.map(meka_base::memory::render_stamp),
                         ],

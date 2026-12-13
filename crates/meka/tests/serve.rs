@@ -16057,21 +16057,40 @@ fn canceling_a_running_background_task_stops_it() {
         .expect("send");
     assert_eq!(cancel.status(), 204, "the full id names the task");
 
-    let after: serde_json::Value = harness
-        .request(reqwest::Method::GET, &format!("/v1/tasks?session={id}"))
-        .send()
-        .expect("send")
-        .json()
-        .expect("parse");
-    let task = after["tasks"]
-        .as_array()
-        .expect("tasks")
-        .iter()
-        .find(|task| task["id"] == task_id.as_str())
-        .expect("the task must still be listed");
-    assert_eq!(
-        task["status"], "canceled",
-        "the cancellation must be recorded, not just signaled: {after}"
+    // The request is recorded before the signal: the row is `stopping`, not `canceled`, until the
+    // work this process signaled reports how it ended.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let task = loop {
+        let after: serde_json::Value = harness
+            .request(reqwest::Method::GET, &format!("/v1/tasks?session={id}"))
+            .send()
+            .expect("send")
+            .json()
+            .expect("parse");
+        let task = after["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .find(|task| task["id"] == task_id.as_str())
+            .expect("the task must still be listed")
+            .clone();
+        if task["status"] == "canceled" {
+            break task;
+        }
+        assert!(
+            matches!(task["status"].as_str(), Some("stopping" | "running")),
+            "a stop request is not an outcome: {after}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the task did not report: {after}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let outcome = task["outcome"].as_str().unwrap_or_default();
+    assert!(
+        outcome.contains("local teardown is confirmed"),
+        "the signaled work must have reported its own end: {task}"
     );
 }
 
@@ -16321,6 +16340,37 @@ fn an_outcome_rides_its_turn_after_the_client_hangs_up() {
         .send()
         .expect("send");
     assert_eq!(cancel.status(), 204, "the task must cancel");
+    // The request is recorded before the signal, and the row stays `stopping`, not `canceled`,
+    // until the work this process signaled reports how it ended, which takes as long as the
+    // process group is given to die. A turn claims only an outcome, so what the next turn is to
+    // carry is waited for here rather than raced.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let listed: serde_json::Value = harness
+            .request(reqwest::Method::GET, &format!("/v1/tasks?session={id}"))
+            .send()
+            .expect("send")
+            .json()
+            .expect("parse");
+        let task = listed["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .find(|task| task["id"] == task_id.as_str())
+            .expect("the task must still be listed");
+        if task["status"] == "canceled" {
+            break;
+        }
+        assert!(
+            matches!(task["status"].as_str(), Some("stopping" | "running")),
+            "a stop request is not an outcome: {listed}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the task did not report: {listed}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     support::wait_until("the first turn to end", Duration::from_secs(30), || {
         let session: serde_json::Value = harness
             .request(reqwest::Method::GET, &format!("/v1/sessions/{id}"))
@@ -30495,4 +30545,98 @@ fn each_field_changed_on_a_session_that_cannot_be_opened_is_answered_as_made_and
             }
         }
     }
+}
+/// Naming `wsl` in `[serve].command_targets` hands a served session the managed WSL target over
+/// its own working directory, and with it the `subshell_*` family.
+#[cfg(windows)]
+#[test]
+fn a_served_session_gets_the_subshell_tools_when_command_targets_names_wsl() {
+    let harness = ServeTestHarness::spawn_with_prelude(
+        "[shell.wsl]\ndistribution = \"Test Linux\"\n",
+        "command_targets = [\"wsl\"]\n",
+        serde_json::json!([]),
+    );
+    let id = create_session_id(&harness);
+    let tools: serde_json::Value = harness
+        .request(reqwest::Method::GET, &format!("/v1/sessions/{id}/tools"))
+        .send()
+        .expect("tools")
+        .json()
+        .expect("parse");
+    let names: Vec<&str> = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for name in [
+        "subshell_open",
+        "subshell_execute",
+        "subshell_export",
+        "subshell_close",
+    ] {
+        assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+}
+
+/// What `command_targets` does not name, a served session does not reach: the list is the whole
+/// reach, so an empty one leaves the `subshell_*` family out whatever `[shell.wsl]` configures.
+#[cfg(windows)]
+#[test]
+fn a_served_session_gets_no_subshell_tools_when_command_targets_names_nothing() {
+    let harness = ServeTestHarness::spawn_with_prelude(
+        "[shell.wsl]\ndistribution = \"Test Linux\"\n",
+        "command_targets = []\n",
+        serde_json::json!([]),
+    );
+    let id = create_session_id(&harness);
+    let tools: serde_json::Value = harness
+        .request(reqwest::Method::GET, &format!("/v1/sessions/{id}/tools"))
+        .send()
+        .expect("tools")
+        .json()
+        .expect("parse");
+    let names: Vec<&str> = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for name in [
+        "subshell_open",
+        "subshell_execute",
+        "subshell_export",
+        "subshell_close",
+    ] {
+        assert!(
+            !names.contains(&name),
+            "{name} reached a session naming no target"
+        );
+    }
+}
+
+/// `shell_execute` declares `read` when a route confines it, so a served session that reaches a
+/// named SSH target carries the route even with the native sandbox off.
+#[test]
+fn a_served_session_reaches_the_ssh_targets_command_targets_names() {
+    let harness = ServeTestHarness::spawn_with_prelude(
+        "[shell]\nsandbox = false\n\n[shell.ssh.build]\nhost = \"build.example\"\nuser = \"dev\"\n\
+         key = \"C:\\\\key\"\nhost_key = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest\"\n",
+        "command_targets = [\"ssh:build\"]\n",
+        serde_json::json!([]),
+    );
+    let id = create_session_id(&harness);
+    let tools: serde_json::Value = harness
+        .request(reqwest::Method::GET, &format!("/v1/sessions/{id}/tools"))
+        .send()
+        .expect("tools")
+        .json()
+        .expect("parse");
+    let shell = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == "shell_execute")
+        .expect("shell_execute registered");
+    assert_eq!(shell["required_permission"], "read", "{shell}");
 }
