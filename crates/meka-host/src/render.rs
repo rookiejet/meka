@@ -44,7 +44,7 @@ pub use self::{history::nudge_direction, output::*, status::*, tool_params::rend
 ///
 /// A terminal this narrow wraps Meka's chrome whatever the width says, so composing at the
 /// narrowest width that still works costs nothing that was not already lost.
-pub(crate) const MIN_OUTPUT_WIDTH: usize = 20;
+pub const MIN_OUTPUT_WIDTH: usize = 20;
 
 /// Which fenced code block a run of markdown lines is in, by CommonMark's rule: a fence of three
 /// or more backticks or tildes opens one, and only a run of its own character at least as long

@@ -1,9 +1,10 @@
 //! The interactive host: the screen ([`screen`]), which owns the terminal and runs the one loop,
-//! over the session it holds on the runtime ([`held`]).
+//! over the session it holds on the runtime ([`held`]), or the append writer ([`append`]), which
+//! prints every row once into the terminal's normal buffer.
 //!
-//! The screen draws what the session tells ([`model`]), reads the keyboard and the mouse, asks the
-//! holder for what the person typed, and takes what the holder posts to its channel ([`channel`])
-//! between frames.
+//! Either renderer draws what the session tells ([`model`]), reads the keyboard, asks the holder
+//! for what the person typed, and takes what the holder posts to its channel ([`channel`]) between
+//! frames or rows.
 
 // A test panics on failure by design, so the workspace's `[workspace.lints.clippy]` panic lints
 // are relaxed for test builds alone.
@@ -22,19 +23,33 @@
     )
 )]
 
+/// The append renderer: the same host loop below, with a task that prints each row once to the
+/// terminal's normal buffer in place of the screen's.
+pub(crate) mod append;
 pub(crate) mod channel;
 pub(crate) mod commands;
+/// The write-once terminal the append renderer prints through.
+pub(crate) mod console;
 pub(crate) mod held;
 pub(crate) mod input;
 pub(crate) mod model;
 pub(crate) mod panel;
 pub(crate) mod screen;
 pub(crate) mod view;
+/// The Windows reader that turns a raw VT byte stream into those events, standing in for
+/// `EventStream` where that would lose the bracketed paste.
+#[cfg(windows)]
+pub(crate) mod vt_input;
+/// crossterm's VT parser, vendored so a raw byte stream can be turned back into events on Windows,
+/// where crossterm's own input never reports bracketed paste. Compiled everywhere in tests, which
+/// hold its key and paste behavior still.
+#[cfg(any(windows, test))]
+pub(crate) mod vt_parse;
 
 use std::{path::PathBuf, sync::Arc};
 
 use meka_base::{
-    config::ResolvedConfig,
+    config::{Renderer, ResolvedConfig},
     conversation::ContentBlock,
     error::{AlreadyReported, MekaError},
     permission::Permission,
@@ -167,14 +182,15 @@ pub fn setup(
     Ok((setup, launching))
 }
 
-/// Run the screen on `opened`'s runtime: hold the session the run asks for, open the screen on it,
-/// opening the first turn on `opening`, and take the way out the screen leaves by, the runtime's
-/// shutdown included, hearing Ctrl+C and a signal throughout.
+/// Run the interactive renderer on `opened`'s runtime: hold the session the run asks for, open the
+/// screen or the append writer on it, opening the first turn on `opening`, and take the way out
+/// the renderer leaves by, the runtime's shutdown included, hearing Ctrl+C and a signal throughout.
 pub async fn run(
     opened: Opened,
     launching: Launching,
     opening: Option<ContentBlock>,
     mut interruptions: Interruptions,
+    renderer: Renderer,
 ) -> anyhow::Result<()> {
     let Opened {
         runtime,
@@ -184,7 +200,16 @@ pub async fn run(
     for warning in &warnings {
         tracing::warn!("{warning}");
     }
-    match go(&runtime, launching, sandbox, opening, &mut interruptions).await {
+    match go(
+        &runtime,
+        launching,
+        sandbox,
+        opening,
+        &mut interruptions,
+        renderer,
+    )
+    .await
+    {
         Ok(leaving) => leaving.result,
         // Refused before the screen opened: whatever the opening left resident goes with the
         // runtime.
@@ -203,6 +228,7 @@ async fn go(
     sandbox: SandboxState,
     opening: Option<ContentBlock>,
     interruptions: &mut Interruptions,
+    renderer: Renderer,
 ) -> anyhow::Result<Leaving> {
     let Launching {
         logs,
@@ -356,14 +382,25 @@ async fn go(
         pick_project,
     };
     interruptions.listen();
-    // Run inline, so that a screen that panics still leaves through the way out below: its hook
-    // has given the terminal back, and the panic is reported once the way out is taken.
-    let ran = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(screen::run_screen(
-        launch,
-        &mut held,
-        interruptions,
-    )))
-    .await;
+    // Run inline, so that a renderer that panics still leaves through the way out below: its hook
+    // has given the terminal back, and the panic is reported once the way out is taken. Both
+    // renderers take the same launcher and holder; append prints each row once instead of drawing
+    // a screen.
+    let ran = if renderer == Renderer::Append {
+        futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(append::run_append(
+            launch,
+            &mut held,
+            interruptions,
+        )))
+        .await
+    } else {
+        futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(screen::run_screen(
+            launch,
+            &mut held,
+            interruptions,
+        )))
+        .await
+    };
     let leaving = held.leave(interruptions).await;
     Ok(ended(ran, leaving))
 }
