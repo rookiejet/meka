@@ -349,6 +349,10 @@ pub struct AccountView {
     /// The longest tool name the endpoint takes, when the account states it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) max_tool_name_bytes: Option<usize>,
+    /// The request headers the account states, as their names alone: a value there may be a
+    /// secret, and knowing which names are set is the diagnostic.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) header_keys: Vec<String>,
     /// `yes`, `no`, or `unreadable`: the same three answers as the plain column, because a row
     /// Meka cannot deserialize is neither logged in nor logged out.
     pub authenticated: &'static str,
@@ -368,6 +372,11 @@ impl AccountView {
             prompt_cache_key: account.prompt_cache_key,
             stream_usage: account.stream_usage,
             max_tool_name_bytes: account.max_tool_name_bytes,
+            header_keys: account
+                .headers
+                .as_ref()
+                .map(|headers| headers.names())
+                .unwrap_or_default(),
             authenticated,
         }
     }
@@ -416,6 +425,10 @@ pub struct ProfileDetailView {
     pub(crate) reasoning_summary: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cyber_access_program: Option<String>,
+    /// The request headers the profile states, as their names alone: a value there may be a
+    /// secret, and knowing which names are set is the diagnostic.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) header_keys: Vec<String>,
     /// The request fields sent as written, as the file states them. Load holds every profile's to
     /// values JSON can carry, on a backend that sends them or not.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -458,6 +471,11 @@ impl ProfileDetailView {
             encrypted_reasoning: profile.encrypted_reasoning,
             reasoning_summary: profile.reasoning_summary,
             cyber_access_program: profile.cyber_access_program.clone(),
+            header_keys: profile
+                .headers
+                .as_ref()
+                .map(|headers| headers.names())
+                .unwrap_or_default(),
             parameters: profile
                 .parameters
                 .clone()

@@ -74,6 +74,29 @@ async fn an_account_resolves_its_own_provider_without_a_profile() {
         provider.fetch_usage().await.expect("asked").is_none(),
         "an API-key account has no usage to report"
     );
+    // An account view carries the account's headers too: an unset reference fails closed where
+    // the account is asked, before any build.
+    let gated = crate::ProviderRegistry::for_test_over(
+        [("gated".to_string(), meka_base::config::AccountConfig {
+            backend: "anthropic-messages".to_string(),
+            headers: Some(
+                toml::from_str("x-gate = \"${MEKA_TEST_GATED_UNSET}\"").expect("a headers table"),
+            ),
+            ..Default::default()
+        })]
+        .into_iter()
+        .collect(),
+        std::collections::BTreeMap::new(),
+        store.token_store(),
+    );
+    let refused = match gated.resolve_account("gated").await {
+        Ok(_) => panic!("an unset reference must fail closed"),
+        Err(refused) => refused,
+    };
+    assert!(
+        refused.to_string().contains("MEKA_TEST_GATED_UNSET"),
+        "{refused}"
+    );
     let Err(refused) = registry.resolve_account("nope").await else {
         panic!("a name no account is configured under must be refused");
     };

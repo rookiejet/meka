@@ -105,6 +105,46 @@ fn a_profile_view_omits_the_backend_of_a_missing_account_however_it_is_built() {
     }
 }
 
+/// A header value may be a secret, so the views carry the names alone: which are set is the
+/// diagnostic, what they say is the leak.
+#[test]
+fn a_view_carries_the_header_names_and_never_their_values() {
+    let headers = meka_base::config::RequestHeaders::from_pairs([
+        ("x-trace".to_string(), "1".to_string()),
+        ("x-token".to_string(), "hunter2".to_string()),
+    ])
+    .expect("headers");
+    let account = AccountConfig {
+        backend: "anthropic-messages".to_string(),
+        headers: Some(headers.clone()),
+        ..Default::default()
+    };
+    let profile = ProfileConfig {
+        account: "work".to_string(),
+        headers: Some(headers),
+        ..Default::default()
+    };
+    let accounts: BTreeMap<String, AccountConfig> =
+        [("work".to_string(), account)].into_iter().collect();
+    let listing =
+        serde_json::to_value(AccountView::new("work", &accounts["work"], "yes")).expect("json");
+    let detail = serde_json::to_value(ProfileDetailView::from_config(
+        "work", &profile, &accounts, false,
+    ))
+    .expect("json");
+    for document in [&listing, &detail] {
+        assert_eq!(
+            document["header_keys"],
+            serde_json::json!(["x-trace", "x-token"]),
+            "{document}"
+        );
+        assert!(
+            !document.to_string().contains("hunter2"),
+            "a value may be a secret and must not reach the document: {document}"
+        );
+    }
+}
+
 /// A gate's command is disclosed only to a reader allowed to see it, and the gate's kind and
 /// condition survive either way.
 #[test]

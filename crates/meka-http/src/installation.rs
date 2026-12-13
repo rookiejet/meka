@@ -512,6 +512,11 @@ pub(crate) async fn create_account(
         account::validate_backend(&body.backend).map_err(|error| refused(error.sentence()))?;
     let name = body.name.clone();
     let credential = body.credential()?;
+    let headers = match &body.headers {
+        Some(headers) => profile::headers_from_json(headers)
+            .map_err(refusal(&state, "failed to read the headers"))?,
+        None => Vec::new(),
+    };
     let account = AccountToAdd {
         name: name.clone(),
         backend,
@@ -521,6 +526,7 @@ pub(crate) async fn create_account(
             oauth_token_url: body.oauth_token_url,
             client_id: body.client_id,
         },
+        headers,
     };
     apply(
         &state,
@@ -846,7 +852,7 @@ pub(crate) async fn create_profile(
         .map_err(|error| ProblemDetail::invalid_body("profile", error))?;
     let tuning = body
         .tuning()
-        .map_err(refusal(&state, "failed to read the parameters"))?;
+        .map_err(refusal(&state, "failed to read the profile settings"))?;
     let name = body.name;
     let account = body.account;
     state
@@ -898,7 +904,7 @@ pub(crate) async fn patch_profile(
     let to = body.name.clone();
     let changes = body
         .into_changes()
-        .map_err(refusal(&state, "failed to read the parameters"))?;
+        .map_err(refusal(&state, "failed to read the profile settings"))?;
     if to.is_some() && (default || !changes.is_empty()) {
         return Err(rename_alone_refused());
     }
@@ -1439,6 +1445,9 @@ pub(crate) struct CreateAccountRequest {
     pub(crate) stream_usage: Option<bool>,
     /// The longest tool name the endpoint takes, in bytes, read by the four API-key backends.
     pub(crate) max_tool_name_bytes: Option<usize>,
+    /// Request headers sent as written, each a string value.
+    #[schema(value_type = Option<Object>)]
+    pub(crate) headers: Option<serde_json::Map<String, serde_json::Value>>,
     /// The key an API-key backend presents, stored in the database and never in `config.toml`.
     /// Required on such a backend, refused on one that logs in through the browser.
     #[serde(
@@ -1878,6 +1887,9 @@ pub(crate) struct CreateProfileRequest {
         deserialize_with = "meka_base::text::deserialize_blank_as_none"
     )]
     pub(crate) cyber_access_program: Option<String>,
+    /// Request headers sent as written, each a string value.
+    #[schema(value_type = Option<Object>)]
+    pub(crate) headers: Option<serde_json::Map<String, serde_json::Value>>,
     /// Request fields sent as written, each a top-level field of the request body.
     #[schema(value_type = Option<Object>)]
     pub(crate) parameters: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1888,7 +1900,7 @@ pub(crate) struct CreateProfileRequest {
 
 impl CreateProfileRequest {
     /// The settings the body states beside the profile's account and model, as the door takes
-    /// them: refused for `parameters` TOML cannot hold.
+    /// them: refused for a value TOML cannot hold or a header value that is not a string.
     pub(crate) fn tuning(&self) -> meka_base::error::Result<profile::ProfileTuning> {
         Ok(profile::ProfileTuning {
             fallbacks: self.fallbacks.clone(),
@@ -1905,6 +1917,10 @@ impl CreateProfileRequest {
             encrypted_reasoning: self.encrypted_reasoning,
             reasoning_summary: self.reasoning_summary,
             cyber_access_program: self.cyber_access_program.clone(),
+            headers: match &self.headers {
+                Some(headers) => profile::headers_from_json(headers)?,
+                None => Vec::new(),
+            },
             parameters: match &self.parameters {
                 Some(parameters) => profile::parameters_from_json(parameters)?,
                 None => Vec::new(),
@@ -1973,6 +1989,10 @@ pub(crate) struct PatchProfileRequest {
     #[serde(default)]
     #[schema(value_type = Option<String>)]
     pub(crate) cyber_access_program: Patch<String>,
+    /// The request headers sent as written, replaced whole; `null` removes them all.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub(crate) headers: Patch<serde_json::Map<String, serde_json::Value>>,
     /// The request fields sent as written, replaced whole; `null` removes them all.
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
@@ -1981,14 +2001,25 @@ pub(crate) struct PatchProfileRequest {
 
 impl PatchProfileRequest {
     /// The changes the body asks for, as the edit door takes them. The door reads each value and
-    /// refuses one no profile may carry, in the words `meka profile set` would; a `parameters`
-    /// value TOML cannot hold is refused here, on its way into the file's terms.
+    /// refuses one no profile may carry, in the words `meka profile set` would; a `headers` entry
+    /// that is not a string and a `parameters` value TOML cannot hold are refused here, on their
+    /// way into the file's terms.
     pub(crate) fn into_changes(self) -> meka_base::error::Result<profile::ProfileChanges> {
+        let headers = match &self.headers {
+            Patch::Keep => profile::SubtableChange::Keep,
+            Patch::Remove => profile::SubtableChange::Remove,
+            Patch::Set(headers) => profile::SubtableChange::Replace(
+                profile::headers_from_json(headers)?
+                    .into_iter()
+                    .map(|(name, value)| (name, toml_edit::Value::from(value)))
+                    .collect(),
+            ),
+        };
         let parameters = match &self.parameters {
-            Patch::Keep => profile::ParametersChange::Keep,
-            Patch::Remove => profile::ParametersChange::Remove,
+            Patch::Keep => profile::SubtableChange::Keep,
+            Patch::Remove => profile::SubtableChange::Remove,
             Patch::Set(parameters) => {
-                profile::ParametersChange::Replace(profile::parameters_from_json(parameters)?)
+                profile::SubtableChange::Replace(profile::parameters_from_json(parameters)?)
             }
         };
         Ok(profile::ProfileChanges {
@@ -2007,6 +2038,7 @@ impl PatchProfileRequest {
             encrypted_reasoning: self.encrypted_reasoning,
             reasoning_summary: self.reasoning_summary,
             cyber_access_program: self.cyber_access_program,
+            headers,
             parameters,
         })
     }

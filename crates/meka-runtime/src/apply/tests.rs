@@ -90,6 +90,7 @@ fn an_api_key_account(name: &str, key: &str) -> InstallationEdit {
             base_url: Some("http://127.0.0.1:9/".to_string()),
             settings: OAuthSettings::default(),
             endpoint: EndpointSettings::default(),
+            headers: Vec::new(),
         },
         credential: Some(GivenCredential::ApiKey(key.to_string())),
     }
@@ -1282,6 +1283,7 @@ async fn an_edit_from_outside_carried_by_a_device_id_s_write_reads_as_unread() {
             base_url: None,
             settings: OAuthSettings::default(),
             endpoint: EndpointSettings::default(),
+            headers: Vec::new(),
         },
         credential: None,
     };

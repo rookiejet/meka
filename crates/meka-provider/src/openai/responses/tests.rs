@@ -295,7 +295,7 @@ async fn a_generic_responses_request_carries_no_session_header() {
 /// decompressor looks exactly like one the gateway truncated.
 #[tokio::test]
 async fn a_streaming_responses_request_asks_for_identity_encoding() {
-    let (local, head_receiver) = crate::opencode::mock_endpoint_capturing_the_head().await;
+    let (local, head_receiver) = crate::mock_endpoint_capturing_the_head().await;
     let provider = OpenAiResponsesProvider::from_settings(
         "test-key".to_string(),
         crate::ProviderBuilder::new(
