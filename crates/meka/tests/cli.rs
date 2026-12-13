@@ -157,6 +157,21 @@ fn run_isolated(install: &Install, args: &[&str]) -> std::process::Output {
         .unwrap_or_else(|err| panic!("failed to spawn meka {args:?}: {err}"))
 }
 
+/// [`run_isolated`] with the sandbox's advisories kept off stderr, for a test that reads every line
+/// of it: they are facts about the kernel the suite runs on (a FreeBSD runner with no jailbrokerd
+/// says one on every start that probes the sandbox), not about what the command did.
+fn run_isolated_without_sandbox_advisories(
+    install: &Install,
+    args: &[&str],
+) -> std::process::Output {
+    install
+        .meka(args)
+        .env("MEKA_MOCK_PROVIDER", "0")
+        .env("RUST_LOG", WITHOUT_SANDBOX_ADVISORIES)
+        .output()
+        .unwrap_or_else(|err| panic!("failed to spawn meka {args:?}: {err}"))
+}
+
 /// `Conversation::rewind(0)` returns `None` unconditionally, so without an explicit guard the
 /// caller reports it as the session having "fewer than 0 turn(s)". Rejected before the session is
 /// even looked up, which is why a nonexistent id still produces the argument error. The HTTP
@@ -4782,7 +4797,7 @@ fn the_tool_listing_warns_of_a_stale_tools_entry_and_of_no_sub_agent_entry() {
          disabled_servers = [\"ghost\"]\ndisabled_tools = [\"no_such_tool\"]\n"
     ));
     for args in [&["tool", "list"][..], &["tool", "show", "file_read"]] {
-        let output = run_isolated(&install, args);
+        let output = run_isolated_without_sandbox_advisories(&install, args);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{args:?}: {stderr}");
         let warnings: Vec<&str> = stderr
@@ -6539,14 +6554,14 @@ fn the_listings_start_no_configured_mcp_server() {
         .chain(tool_forms.into_iter().map(<[&str]>::to_vec));
     let starts_nothing = |args: &[&str]| {
         let command = args.join(" ");
-        let listed = run_isolated(&install, args);
+        let listed = run_isolated_without_sandbox_advisories(&install, args);
         assert!(
             listed.status.success(),
             "{}",
             String::from_utf8_lossy(&listed.stderr)
         );
         assert!(!marker.exists(), "`{command}` started the server");
-        let plain = run_isolated(&without, args);
+        let plain = run_isolated_without_sandbox_advisories(&without, args);
         assert_eq!(
             (
                 String::from_utf8_lossy(&listed.stdout),
