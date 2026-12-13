@@ -44,6 +44,9 @@ pub(crate) struct OpenAiChatCompletionsProvider {
     stream_usage: bool,
     /// See [`meka_base::config::ProfileConfig::parameters`].
     parameters: serde_json::Map<String, serde_json::Value>,
+    /// See [`meka_base::config::ProfileConfig::headers`] and
+    /// [`meka_base::config::AccountConfig::headers`], as the request carries them.
+    headers: reqwest::header::HeaderMap,
 }
 
 impl OpenAiChatCompletionsProvider {
@@ -57,6 +60,7 @@ impl OpenAiChatCompletionsProvider {
             max_request_bytes,
             stream_usage,
             parameters,
+            headers,
             ..
         } = settings;
         let resolved_effort = crate::resolve_effort_level(reasoning_effort.as_deref());
@@ -74,6 +78,7 @@ impl OpenAiChatCompletionsProvider {
             max_request_bytes,
             stream_usage,
             parameters,
+            headers,
         })
     }
 
@@ -529,12 +534,14 @@ impl Provider for OpenAiChatCompletionsProvider {
             meka_base::error::ProviderRequest::Completion,
             |error| meka_base::error::provider_transport_error("HTTP request failed", error, None),
             || async {
-                Ok(self
-                    .client
-                    .post(format!("{}/chat/completions", self.base_url))
-                    .header("Authorization", meka_base::text::bearer(&self.api_key))
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body_json.clone()))
+                Ok(crate::apply_request_headers(
+                    self.client
+                        .post(format!("{}/chat/completions", self.base_url))
+                        .header("Authorization", meka_base::text::bearer(&self.api_key))
+                        .header(reqwest::header::CONTENT_TYPE, "application/json"),
+                    &self.headers,
+                )
+                .body(body_json.clone()))
             },
             &cancellation,
         )
@@ -600,15 +607,17 @@ impl Provider for OpenAiChatCompletionsProvider {
             meka_base::error::ProviderRequest::Completion,
             |error| meka_base::error::provider_transport_error("HTTP request failed", error, None),
             || async {
-                Ok(self
-                    .client
-                    .post(format!("{}/chat/completions", self.base_url))
-                    .header("Authorization", meka_base::text::bearer(&self.api_key))
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    // Identity: an SSE body that fails in the decompressor looks exactly
-                    // like one the gateway truncated.
-                    .header("accept-encoding", "identity")
-                    .body(body_json.clone()))
+                Ok(crate::apply_request_headers(
+                    self.client
+                        .post(format!("{}/chat/completions", self.base_url))
+                        .header("Authorization", meka_base::text::bearer(&self.api_key))
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        // Identity: an SSE body that fails in the decompressor looks exactly
+                        // like one the gateway truncated.
+                        .header("accept-encoding", "identity"),
+                    &self.headers,
+                )
+                .body(body_json.clone()))
             },
             &cancellation,
         )

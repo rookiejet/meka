@@ -2290,7 +2290,7 @@ async fn a_generic_chat_completions_request_carries_neither_gateway_header() {
 /// for no such thing.
 #[tokio::test]
 async fn a_streaming_chat_completions_request_asks_for_identity_encoding() {
-    let (local, head_receiver) = crate::opencode::mock_endpoint_capturing_the_head().await;
+    let (local, head_receiver) = crate::mock_endpoint_capturing_the_head().await;
     let provider = OpenAiChatCompletionsProvider::from_settings(
         "test-key".to_string(),
         crate::ProviderBuilder::new(

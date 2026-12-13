@@ -50,6 +50,9 @@ pub(crate) struct OpenAiResponsesProvider {
     prompt_cache_key: bool,
     /// See [`meka_base::config::ProfileConfig::parameters`].
     parameters: serde_json::Map<String, serde_json::Value>,
+    /// See [`meka_base::config::ProfileConfig::headers`] and
+    /// [`meka_base::config::AccountConfig::headers`], as the request carries them.
+    headers: reqwest::header::HeaderMap,
 }
 
 impl OpenAiResponsesProvider {
@@ -66,6 +69,7 @@ impl OpenAiResponsesProvider {
             reasoning_summary,
             prompt_cache_key,
             parameters,
+            headers,
             ..
         } = settings;
         let resolved_effort = crate::resolve_effort_level(reasoning_effort.as_deref());
@@ -90,6 +94,7 @@ impl OpenAiResponsesProvider {
             reasoning_summary,
             prompt_cache_key,
             parameters,
+            headers,
         })
     }
 
@@ -187,12 +192,15 @@ impl ResponsesBackend for OpenAiResponsesProvider {
         request: reqwest::RequestBuilder,
         _attribution: &crate::Attribution,
     ) -> Result<reqwest::RequestBuilder> {
-        Ok(request
-            .header("Authorization", meka_base::text::bearer(&self.api_key))
-            .header("Accept", "text/event-stream")
-            // Identity: an SSE body that fails in the decompressor looks exactly
-            // like one the gateway truncated.
-            .header("accept-encoding", "identity"))
+        Ok(crate::apply_request_headers(
+            request
+                .header("Authorization", meka_base::text::bearer(&self.api_key))
+                .header("Accept", "text/event-stream")
+                // Identity: an SSE body that fails in the decompressor looks exactly
+                // like one the gateway truncated.
+                .header("accept-encoding", "identity"),
+            &self.headers,
+        ))
     }
 }
 

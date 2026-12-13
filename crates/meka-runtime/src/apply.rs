@@ -126,6 +126,7 @@ pub struct AccountToAdd {
     pub base_url: Option<String>,
     pub settings: OAuthSettings,
     pub endpoint: EndpointSettings,
+    pub headers: Vec<(String, String)>,
 }
 
 impl AccountToAdd {
@@ -136,6 +137,7 @@ impl AccountToAdd {
             base_url: self.base_url.as_deref(),
             settings: &self.settings,
             endpoint: self.endpoint,
+            headers: self.headers.clone(),
         }
     }
 }

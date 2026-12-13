@@ -55,6 +55,19 @@ pub(crate) fn add_parameters(
         body.entry(field.clone()).or_insert_with(|| value.clone());
     }
 }
+/// Stamp the configured request headers onto `request`, each appended rather than merged, so a
+/// name the builder also writes goes out beside its value instead of replacing it; a configured
+/// name may never be one the builder writes, which the config door refuses before a request is
+/// built.
+pub(crate) fn apply_request_headers(
+    mut request: reqwest::RequestBuilder,
+    headers: &reqwest::header::HeaderMap,
+) -> reqwest::RequestBuilder {
+    for (name, value) in headers {
+        request = request.header(name.clone(), value.clone());
+    }
+    request
+}
 /// The parameters each builder test sends: a number and an object, beside Meka's own fields.
 #[cfg(test)]
 pub(crate) fn parameters_for_test() -> serde_json::Map<String, serde_json::Value> {
@@ -201,10 +214,9 @@ pub(crate) fn assert_writes_its_reserved_headers(backend: meka_base::config::Bac
         "{backend} reserves the headers its builder writes; head:\n{head}"
     );
 }
-/// Pay-as-you-go / extra-usage (overage credits) state. Normalized from Anthropic's `extra_usage`
-/// +/// Pay-as-you-go / extra-usage (overage credits) state. Normalized from Anthropic's
-/// `extra_usage` + `spend` blocks and Codex's `credits` + `spend_control` blocks; every numeric
-/// field is optional because the two providers report different subsets.
+/// Pay-as-you-go / extra-usage (overage credits) state. Normalized from Anthropic's `extra_usage` +
+/// `spend` blocks and Codex's `credits` + `spend_control` blocks; every numeric field is optional
+/// because the two providers report different subsets.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExtraUsage {
     /// Whether extra usage / pay-as-you-go is enabled on the account.
