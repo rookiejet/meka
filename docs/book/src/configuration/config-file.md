@@ -220,16 +220,33 @@ base_url = "https://gateway.example.test"
 interleaved_thinking = false
 ```
 
+### `binding_drop_past_reasoning`
+
+Whether budgeted thinking drops past turns' reasoning blocks on this account's requests, read by
+the API-key Messages backends (`anthropic-messages` and `opencode-go-messages`) only. A replayed
+block signed under a prefix that has since moved fails the whole request, and the binding the API
+offers in its place is not accepted under budgeted thinking on every model, so those requests send
+past turns without their reasoning and keep the current turn's whole. Unset derives the answer from
+the model name: a Sonnet or Haiku 5.5 drops, every other model keeps. `claude-subscription` reads
+no such key; its fixed endpoint derives the same answer from the model name.
+
+```toml
+[accounts.gateway]
+backend = "anthropic-messages"
+base_url = "https://gateway.example.test"
+binding_drop_past_reasoning = true
+```
+
 ### `prompt_cache_key`
 
-`openai-responses` only. Whether the request carries `prompt_cache_key`, OpenAI's hint for routing
+`openai-responses` and `opencode-go-responses` only. Whether the request carries `prompt_cache_key`, OpenAI's hint for routing
 one conversation's requests to the cache holding its prefix; Meka sends the session's id, as
 `chatgpt-subscription` does. Unset is `true`, which is what OpenAI's own API takes. An endpoint
 that rejects the field sets it `false`; most servers ignore a field they do not know.
 
 ### `stream_usage`
 
-`openai-chat-completions` only. Whether a streamed request asks for its usage with
+`openai-chat-completions` and `opencode-go` only. Whether a streamed request asks for its usage with
 `stream_options.include_usage`, without which OpenAI's own API reports none and the context gauge
 and automatic compaction read zero. Unset is `true`. An endpoint that rejects the field sets it
 `false`, and its usage is then whatever it reports unasked (OpenRouter reports it either way).
@@ -426,7 +443,7 @@ Claude-only. How the request encodes extended thinking, and whether it asks for 
 | Value | Wire shape |
 |-------|-----------|
 | `adaptive` (default) | `thinking: {"type": "adaptive"}`: the model sets its own budget. Claude 4.6+ |
-| `budgeted` | `thinking: {"type": "enabled", "budget_tokens": N}`, with N from [`thinking_budget`](#thinking_budget), else [`[thinking].budget`](#thinkingbudget), else 16000. Required by pre-4.6 Claude, and the form most third-party Anthropic-compatible servers implement |
+| `budgeted` | `thinking: {"type": "enabled", "budget_tokens": N}`, with N from [`thinking_budget`](#thinking_budget), else [`[thinking].budget`](#thinkingbudget), else 16000. Required by pre-4.6 Claude, and the form most third-party Anthropic-compatible servers implement. On Sonnet 5.5 and Haiku 5.5 Meka also removes the reasoning from earlier turns, since those models refuse the binding that would let the API drop it |
 | `off` | No `thinking` field |
 
 One knob rather than two: it replaces both the old on/off switch and the encoding Meka used to infer from the model name. The right value depends on the model *and* on what the endpoint implements, which Meka can't determine, so the profile states it, and a profile whose `model` later changes is yours to keep correct.

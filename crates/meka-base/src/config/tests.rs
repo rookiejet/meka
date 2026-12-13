@@ -1215,6 +1215,23 @@ fn the_interleaved_thinking_key_is_read_by_the_messages_providers() {
     }
 }
 
+/// As for `interleaved_thinking`: the drop-past-reasoning key is read by the two API-key
+/// Messages providers, which resolve it against the model name at the builder. The subscription
+/// backend derives its answer on its fixed endpoint and reads no key.
+#[test]
+fn the_binding_drop_past_reasoning_key_is_read_by_the_api_key_messages_providers() {
+    for backend in Backend::ALL {
+        assert_eq!(
+            backend.reads_account_key("binding_drop_past_reasoning"),
+            matches!(
+                backend,
+                Backend::AnthropicMessages | Backend::OpenCodeGoMessages
+            ),
+            "{backend}"
+        );
+    }
+}
+
 /// A config that does not parse must stop Meka, not be swapped for defaults: one mistyped key
 /// would otherwise silently run the agent with no profiles, no MCP servers and default
 /// permissions, off one warn line among the rest of startup.

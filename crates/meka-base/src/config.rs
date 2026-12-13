@@ -1640,6 +1640,12 @@ impl Backend {
             "interleaved_thinking" => {
                 matches!(self, Self::AnthropicMessages | Self::OpenCodeGoMessages)
             }
+            // As for `interleaved_thinking`: the shared Messages provider reads this one, so it
+            // is live on `opencode-go-messages` too; `claude-subscription` derives its answer
+            // from the model name on its fixed endpoint.
+            "binding_drop_past_reasoning" => {
+                matches!(self, Self::AnthropicMessages | Self::OpenCodeGoMessages)
+            }
             // The shared Responses provider reads these, so they are live on
             // `opencode-go-responses` too; `chatgpt-subscription` pins its own wire.
             "prompt_cache_key" => {
@@ -1903,6 +1909,10 @@ fn warn_about_inert_profile_keys(
             (
                 "interleaved_thinking",
                 account.interleaved_thinking.is_some(),
+            ),
+            (
+                "binding_drop_past_reasoning",
+                account.binding_drop_past_reasoning.is_some(),
             ),
             ("prompt_cache_key", account.prompt_cache_key.is_some()),
             ("stream_usage", account.stream_usage.is_some()),

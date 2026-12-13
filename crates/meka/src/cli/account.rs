@@ -38,6 +38,7 @@ pub(crate) async fn run(
             oauth_token_url,
             client_id,
             interleaved_thinking,
+            binding_drop_past_reasoning,
             prompt_cache_key,
             stream_usage,
             max_tool_name_bytes,
@@ -54,6 +55,7 @@ pub(crate) async fn run(
                     },
                     endpoint: EndpointSettings {
                         interleaved_thinking: *interleaved_thinking,
+                        binding_drop_past_reasoning: *binding_drop_past_reasoning,
                         prompt_cache_key: *prompt_cache_key,
                         stream_usage: *stream_usage,
                         max_tool_name_bytes: *max_tool_name_bytes,
