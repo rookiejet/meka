@@ -14,6 +14,9 @@ pub(crate) struct ProviderBuilder {
     pub(super) oauth_token_url: Option<String>,
     /// See `AccountConfig::interleaved_thinking`; read by the API-key Messages provider.
     pub(super) interleaved_thinking: bool,
+    /// See `AccountConfig::binding_drop_past_reasoning`; read by the API-key Messages provider.
+    /// `None` derives the answer from the model name, as the subscription backend does.
+    pub(super) binding_drop_past_reasoning: Option<bool>,
     /// See `ProfileConfig::cache_control`; read by the API-key Messages provider.
     pub(super) cache_control: bool,
     pub(super) token_store: Option<Arc<TokenStore>>,
@@ -60,6 +63,7 @@ impl ProviderBuilder {
             client_id: None,
             oauth_token_url: None,
             interleaved_thinking: true,
+            binding_drop_past_reasoning: None,
             cache_control: true,
             token_store: None,
             credential_key: None,
@@ -111,6 +115,13 @@ impl ProviderBuilder {
     /// Whether the endpoint takes the `interleaved-thinking` beta; `anthropic-messages` alone.
     pub(crate) fn interleaved_thinking(mut self, value: bool) -> Self {
         self.interleaved_thinking = value;
+        self
+    }
+
+    /// Whether budgeted thinking drops past turns' reasoning rather than asking the API to drop
+    /// a stale block; the API-key Messages providers alone. `None` derives it from the model name.
+    pub(crate) fn binding_drop_past_reasoning(mut self, value: Option<bool>) -> Self {
+        self.binding_drop_past_reasoning = value;
         self
     }
 
@@ -738,6 +749,7 @@ impl ProviderRegistry {
         let provider = ProviderBuilder::new(settings.backend, credential, model)
             .base_url(settings.base_url.clone())
             .interleaved_thinking(settings.interleaved_thinking)
+            .binding_drop_past_reasoning(settings.binding_drop_past_reasoning)
             .cache_control(settings.cache_control)
             .client_id(settings.client_id.clone())
             .credential_key(Some(settings.account.clone()))
@@ -814,16 +826,27 @@ impl ProviderRegistry {
             return Ok((Arc::clone(scripted), backend));
         }
 
+        // The account's own headers, expanded as a profile's are in `resolve_in`: an account view
+        // on a header-gated endpoint fails closed here rather than goes out bare. Assembled through
+        // the same door a profile's are, so a name Meka writes is refused here too.
+        let assembled = meka_base::config::request_headers(backend, account.headers.as_ref(), None)
+            .map_err(MekaError::Config)?;
+        let headers = meka_base::config::expand_request_headers(&assembled, |name| {
+            self.variables.get(name).map(str::to_owned)
+        })
+        .map_err(MekaError::Config)?;
         let credential = self.credential_for(name).await?;
         let needs_token_store = matches!(credential, AuthCredential::OAuthToken { .. });
         let provider = ProviderBuilder::for_account(backend, credential)
             .base_url(account.base_url.clone())
             .interleaved_thinking(account.interleaved_thinking.unwrap_or(true))
+            .binding_drop_past_reasoning(account.binding_drop_past_reasoning)
             .client_id(account.client_id.clone())
             .credential_key(Some(name.to_string()))
             .oauth_token_url(account.oauth_token_url.clone())
             .token_store(needs_token_store.then(|| Arc::clone(&self.token_store)))
             .device_id(self.device_id_for(name, account)?)
+            .headers(headers)
             .build()?;
         Ok((provider, backend))
     }

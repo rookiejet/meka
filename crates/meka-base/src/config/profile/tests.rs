@@ -527,6 +527,7 @@ fn every_canonical_key_is_one_the_tables_model() {
         "oauth_token_url = \"https://example.invalid/token\"\n",
         "client_id = \"a-client\"\n",
         "interleaved_thinking = false\n",
+        "binding_drop_past_reasoning = false\n",
         "prompt_cache_key = false\n",
         "stream_usage = false\n",
         "max_tool_name_bytes = 64\n",

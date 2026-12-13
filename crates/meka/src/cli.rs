@@ -384,6 +384,13 @@ pub(crate) enum AccountAction {
             value_name = "BOOL"
         )]
         interleaved_thinking: Option<bool>,
+        /// Drop past reasoning under budgeted thinking (default: derived from the model name)
+        #[arg(
+            long = "binding-drop-past-reasoning",
+            hide_possible_values = true,
+            value_name = "BOOL"
+        )]
+        binding_drop_past_reasoning: Option<bool>,
         /// Send `prompt_cache_key` (default: true)
         #[arg(
             long = "prompt-cache-key",

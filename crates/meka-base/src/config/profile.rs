@@ -78,6 +78,12 @@ pub struct AccountConfig {
     /// sends whenever thinking is on. Unset is `true`, the direct API's answer; an endpoint
     /// that refuses the header sets it `false`. The other backends never read it.
     pub interleaved_thinking: Option<bool>,
+    /// Whether budgeted thinking drops past turns' reasoning instead of asking the API to drop
+    /// a stale block with `thinking.block_binding`, which some models refuse outside adaptive
+    /// thinking. Read by `anthropic-messages` only; unset derives the
+    /// answer from the model name (Sonnet and Haiku 5.5), and an endpoint naming a different
+    /// model states what it does. The other backends never read it.
+    pub binding_drop_past_reasoning: Option<bool>,
     /// The Responses API-key backend only: whether the endpoint takes `prompt_cache_key`,
     /// OpenAI's hint for routing a conversation's requests to one prompt cache. Unset is `true`,
     /// OpenAI's own API; an endpoint that rejects the field sets it `false`.
@@ -247,6 +253,7 @@ pub(crate) const ACCOUNT_KEY_ORDER: &[&str] = &[
     "oauth_token_url",
     "client_id",
     "interleaved_thinking",
+    "binding_drop_past_reasoning",
     "prompt_cache_key",
     "stream_usage",
     "max_tool_name_bytes",
@@ -361,6 +368,9 @@ pub struct ProfileSettings {
     pub client_id: Option<String>,
     /// See [`AccountConfig::interleaved_thinking`]; resolved to the default here.
     pub interleaved_thinking: bool,
+    /// See [`AccountConfig::binding_drop_past_reasoning`]; `None` leaves the model's name to
+    /// derive the answer, which is derived at the provider boundary where the name is known.
+    pub binding_drop_past_reasoning: Option<bool>,
     pub device_id: String,
     pub model: Option<String>,
     /// See [`ProfileConfig::fallbacks`].
@@ -489,6 +499,7 @@ pub fn resolve_profile(
         oauth_token_url: account.oauth_token_url.clone(),
         client_id: account.client_id.clone(),
         interleaved_thinking: account.interleaved_thinking.unwrap_or(true),
+        binding_drop_past_reasoning: account.binding_drop_past_reasoning,
         device_id,
         model: profile.model.clone(),
         fallbacks: profile.fallbacks.clone(),

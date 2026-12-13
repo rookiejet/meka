@@ -592,7 +592,17 @@ impl ClaudeSubscriptionProvider {
         } else {
             super::shared::CacheBreakpoint::OneHour
         };
-        let claude_messages = convert_messages_to_claude_content(messages, Some(breakpoint));
+        let mut claude_messages = convert_messages_to_claude_content(messages, Some(breakpoint));
+        // Budgeted thinking on these models cannot carry `block_binding`, and Claude Code's capture
+        // covers no such request, so the stale reasoning is removed here rather than sent to be
+        // refused; see `shared::drop_past_turn_reasoning`. This backend's endpoint is fixed and its
+        // wire is Meka's own, so the name-derived answer stands here with no account key to state
+        // another.
+        if matches!(self.thinking, ThinkingMode::Budgeted)
+            && shared::binding_drops_reasoning(None, &self.model)
+        {
+            shared::drop_past_turn_reasoning(&mut claude_messages);
+        }
 
         let metadata_user_id = serde_json::json!({
             "device_id": self.device_id,

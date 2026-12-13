@@ -557,6 +557,7 @@ pub struct NewAccount<'a> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EndpointSettings {
     pub interleaved_thinking: Option<bool>,
+    pub binding_drop_past_reasoning: Option<bool>,
     pub prompt_cache_key: Option<bool>,
     pub stream_usage: Option<bool>,
     pub max_tool_name_bytes: Option<usize>,
@@ -568,6 +569,10 @@ impl EndpointSettings {
     fn stated(&self) -> Vec<(&'static str, toml_edit::Value)> {
         let switches = [
             ("interleaved_thinking", self.interleaved_thinking),
+            (
+                "binding_drop_past_reasoning",
+                self.binding_drop_past_reasoning,
+            ),
             ("prompt_cache_key", self.prompt_cache_key),
             ("stream_usage", self.stream_usage),
         ]
