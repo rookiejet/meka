@@ -605,6 +605,9 @@ impl Provider for OpenAiChatCompletionsProvider {
                     .post(format!("{}/chat/completions", self.base_url))
                     .header("Authorization", meka_base::text::bearer(&self.api_key))
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    // Identity: an SSE body that fails in the decompressor looks exactly
+                    // like one the gateway truncated.
+                    .header("accept-encoding", "identity")
                     .body(body_json.clone()))
             },
             &cancellation,
