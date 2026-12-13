@@ -223,9 +223,9 @@ jobs:
             status=0
             cargo clippy --locked --all-targets -- -D warnings || status=1
             # The shipping configuration, as the lint job lints it elsewhere: `--all-targets`
-            # builds the dev-dependencies, which turn each crate's `testing` feature on for its
-            # product code too, so the FreeBSD-only product arms are never linted as they ship
-            # without this line.
+            # builds the dev-dependencies, which turn the `testing` feature on for product code
+            # too, so the FreeBSD-only product arms are never linted as they ship without this
+            # line.
             cargo clippy --locked --release -- -D warnings || status=1
             RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items || status=1
             # Every test target is built once, before any of them runs, so the two runs below
