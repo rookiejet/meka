@@ -73,6 +73,45 @@ pub(crate) fn frame_json(what: &str, data: &str) -> Result<serde_json::Value> {
     })
 }
 
+/// `error` and the causes behind it, outermost first, joined so a transport failure names its real
+/// cause: reqwest reports every body failure as "error decoding response body", and only the
+/// source chain says what happened to the connection. Consecutive repeats are dropped, since a
+/// layer that displays its source would otherwise say it twice.
+fn causes(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if parts.last().map(String::as_str) != Some(text.as_str()) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+    parts.join(": ")
+}
+
+/// The response-head headers that name a request across the proxies in front of a provider, for a
+/// failure message support can trace. Which headers do that is each endpoint's own, so the common
+/// ones (cf-ray and friends, seen on the captured Cloudflare edge) are read and only those present
+/// are reported: a message carries what the wire carried and invents nothing.
+fn trace_suffix(headers: &reqwest::header::HeaderMap) -> String {
+    const TRACE_HEADERS: [&str; 3] = ["cf-ray", "x-request-id", "x-trace-id"];
+    let carried: Vec<String> = TRACE_HEADERS
+        .iter()
+        .filter_map(|name| {
+            headers
+                .get(*name)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| format!("{name}: {value}"))
+        })
+        .collect();
+    if carried.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", carried.join("; "))
+    }
+}
+
 /// Read `response` as SSE to its end, handing each frame to `protocol`. `what` names the protocol
 /// in messages.
 pub(crate) async fn drive<P: Protocol>(
@@ -109,6 +148,8 @@ async fn drive_within<P: Protocol>(
         cancellation,
     )
     .await?;
+    // The trace suffix must be read before `bytes_stream()` consumes the response.
+    let trace = trace_suffix(response.headers());
     // Any byte restarts the idle clock, a comment line included: an endpoint keeping a silent
     // think alive sends `: PROCESSING` comments, which the decoder never hands up as an event.
     let last_byte = std::sync::Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
@@ -135,7 +176,7 @@ async fn drive_within<P: Protocol>(
                         continue;
                     }
                     let message = format!(
-                        "idle timeout waiting for a {what} SSE event after {}s",
+                        "idle timeout waiting for a {what} SSE event after {}s{trace}",
                         STREAM_IDLE_TIMEOUT.as_secs()
                     );
                     return Err(stream_error(event_sender, message).await);
@@ -162,7 +203,17 @@ async fn drive_within<P: Protocol>(
                         }
                         return Err(MekaError::Provider(message));
                     }
-                    Err(error) => return Err(stream_error(event_sender, error.to_string()).await),
+                    Err(error) => {
+                        // The real cause lives in the source chain: reqwest says the same three
+                        // words for a body failure whatever killed the connection.
+                        let message = match &error {
+                            eventsource_stream::EventStreamError::Transport(
+                                BodyError::Transport(failure),
+                            ) => format!("Transport error: {}{trace}", causes(failure)),
+                            _ => error.to_string(),
+                        };
+                        return Err(stream_error(event_sender, message).await);
+                    }
                 };
                 match protocol.frame(event, event_sender).await {
                     Ok(Step::Continue) => {}

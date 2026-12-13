@@ -124,3 +124,145 @@ async fn an_oversized_event_ends_the_stream_for_good() {
         "the failure is announced on the channel first"
     );
 }
+
+/// The chain behind a body failure is what a message must carry: reqwest says the same three
+/// words for every one of them, and only the causes say what happened to the connection.
+#[test]
+fn causes_names_the_reason_behind_a_body_failure() {
+    #[derive(Debug, thiserror::Error)]
+    #[error("innermost")]
+    struct Inner;
+    #[derive(Debug, thiserror::Error)]
+    #[error("the connection closed before the message completed")]
+    struct Middle(#[source] Inner);
+    #[derive(Debug, thiserror::Error)]
+    #[error("error decoding response body")]
+    struct Outer(#[source] Middle);
+    #[derive(Debug, thiserror::Error)]
+    #[error("innermost")]
+    struct Echo(#[source] Inner);
+
+    assert_eq!(
+        causes(&Outer(Middle(Inner))),
+        "error decoding response body: the connection closed before the message completed: \
+         innermost"
+    );
+    assert_eq!(causes(&Inner), "innermost");
+    assert_eq!(
+        causes(&Echo(Inner)),
+        "innermost",
+        "a layer that repeats its source is said once"
+    );
+}
+
+/// A body that stops mid-message is a transport failure whose message names the cause behind
+/// reqwest's three words, announced on the channel like every failure after the head.
+#[tokio::test]
+async fn a_truncated_body_names_the_cause_behind_the_three_words() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.ends_with(b"\r\n\r\n") {
+            let read = socket.read(&mut chunk).await.expect("the request arrives");
+            assert!(read > 0, "the client closed the connection");
+            head.extend_from_slice(&chunk[..read]);
+        }
+        // One whole event, then the connection hangs up before the chunked body ends. The trace
+        // headers ride the head, as a proxy in front of a provider would send them.
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                  cf-ray: 8f1c2d3e4a5b6c7d-LHR\r\nx-request-id: req-4242\r\n\
+                  transfer-encoding: chunked\r\n\r\nd\r\ndata: hello\n\n\r\n",
+            )
+            .await
+            .expect("answer");
+        socket.shutdown().await.expect("hang up");
+    });
+
+    let response = reqwest::Client::new()
+        .get(format!("http://{address}/"))
+        .send()
+        .await
+        .expect("the head arrives");
+    let (event_sender, mut events) = mpsc::channel(8);
+    let Err(error) = drive_within(
+        response,
+        "test",
+        &event_sender,
+        &CancellationToken::new(),
+        &mut Discard,
+        1024,
+    )
+    .await
+    else {
+        panic!("a truncated body is a failure");
+    };
+    peer.await.expect("the peer finished");
+
+    let message = error.to_string();
+    assert!(matches!(error, MekaError::StreamError(_)), "{message}");
+    assert!(
+        message.contains("error decoding response body: "),
+        "the message names the cause behind reqwest's three words: {message}"
+    );
+    assert!(
+        message.contains("(cf-ray: 8f1c2d3e4a5b6c7d-LHR; x-request-id: req-4242)"),
+        "the message carries the trace suffix the head carried: {message}"
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(StreamEvent::Error(_))),
+        "the failure is announced on the channel first"
+    );
+}
+
+/// The idle-timeout failure carries the same trace suffix: the head's `cf-ray` and
+/// `x-request-id` are read before the body is consumed, so a stream that goes quiet long enough
+/// to be cut still names the request support would trace.
+#[tokio::test(start_paused = true)]
+async fn an_idle_timeout_names_the_trace_the_head_carried() {
+    let body = async_stream::stream! {
+        tokio::time::sleep(STREAM_IDLE_TIMEOUT * 2).await;
+        yield Ok::<_, std::io::Error>(": waiting\n");
+        yield Ok("data: {}\n\n");
+    };
+    let response: reqwest::Response = http::Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .header("cf-ray", "8f1c2d3e4a5b6c7d-LHR")
+        .header("x-request-id", "req-4242")
+        .body(reqwest::Body::wrap_stream(body))
+        .expect("build response")
+        .into();
+    let (event_sender, mut events) = mpsc::channel(8);
+    let Err(error) = drive_within(
+        response,
+        "test",
+        &event_sender,
+        &CancellationToken::new(),
+        &mut Discard,
+        1024,
+    )
+    .await
+    else {
+        panic!("a stream quiet past the idle bound is cut");
+    };
+
+    let message = error.to_string();
+    assert!(matches!(error, MekaError::StreamError(_)), "{message}");
+    assert!(
+        message.contains("(cf-ray: 8f1c2d3e4a5b6c7d-LHR; x-request-id: req-4242)"),
+        "the idle timeout carries the trace suffix the head carried: {message}"
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(StreamEvent::Error(_))),
+        "the failure is announced on the channel first"
+    );
+}

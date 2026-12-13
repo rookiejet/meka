@@ -1664,13 +1664,13 @@ pub type Result<T> = std::result::Result<T, MekaError>;
 pub(crate) const THINKING_SIGNATURE_REJECTION: &str = "Invalid `signature` in `thinking` block";
 
 /// How Claude's rejection of a replayed `redacted_thinking` block it cannot verify opens, as
-/// `claude-subscription` answered one OpenRouter returned for Gemini on 2026-11-11:
+/// `claude-subscription` answered one OpenRouter returned for Gemini:
 /// "messages.1.content.0: Invalid `data` in `redacted_thinking` block".
 pub(crate) const REDACTED_THINKING_REJECTION: &str = "Invalid `data` in `redacted_thinking` block";
 
 /// The message [`provider_http_error`] builds from Claude's rejection of a thinking block bound to
-/// a different conversation, as `claude-subscription` answered it on 2026-10-29 for Haiku 5.5
-/// after a tool joined the request.
+/// a different conversation, as `claude-subscription` answered it for Haiku 5.5 after a tool
+/// joined the request.
 #[cfg(any(test, feature = "testing"))]
 pub const THINKING_BINDING_REJECTION_FOR_TEST: &str = "API returned status 400 Bad Request: \
     {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages.1.\
