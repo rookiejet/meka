@@ -44,6 +44,9 @@ pub(crate) struct OpenAiChatCompletionsProvider {
     stream_usage: bool,
     /// See [`meka_base::config::ProfileConfig::parameters`].
     parameters: serde_json::Map<String, serde_json::Value>,
+    /// The OpenCode Go gateway facts, when this provider is one of the `opencode-*` backends;
+    /// `None` (the generic case) adds nothing to the wire.
+    opencode: Option<crate::opencode::Gateway>,
 }
 
 impl OpenAiChatCompletionsProvider {
@@ -57,6 +60,7 @@ impl OpenAiChatCompletionsProvider {
             max_request_bytes,
             stream_usage,
             parameters,
+            opencode,
             ..
         } = settings;
         let resolved_effort = crate::resolve_effort_level(reasoning_effort.as_deref());
@@ -74,6 +78,7 @@ impl OpenAiChatCompletionsProvider {
             max_request_bytes,
             stream_usage,
             parameters,
+            opencode,
         })
     }
 
@@ -518,6 +523,7 @@ impl Provider for OpenAiChatCompletionsProvider {
             system_prompt,
             messages,
             tools,
+            attribution,
             ..
         } = request;
         let (body_json, redaction_notice) =
@@ -528,12 +534,15 @@ impl Provider for OpenAiChatCompletionsProvider {
             meka_base::error::ProviderRequest::Completion,
             |error| meka_base::error::provider_transport_error("HTTP request failed", error, None),
             || async {
-                Ok(self
-                    .client
-                    .post(format!("{}/chat/completions", self.base_url))
-                    .header("Authorization", meka_base::text::bearer(&self.api_key))
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body_json.clone()))
+                Ok(crate::opencode::apply_request_headers(
+                    self.client
+                        .post(format!("{}/chat/completions", self.base_url))
+                        .header("Authorization", meka_base::text::bearer(&self.api_key))
+                        .header(reqwest::header::CONTENT_TYPE, "application/json"),
+                    &attribution,
+                    self.opencode,
+                )
+                .body(body_json.clone()))
             },
             &cancellation,
         )
@@ -578,6 +587,7 @@ impl Provider for OpenAiChatCompletionsProvider {
             system_prompt,
             messages,
             tools,
+            attribution,
             ..
         } = request;
         let (body_json, redaction_notice) =
@@ -598,12 +608,15 @@ impl Provider for OpenAiChatCompletionsProvider {
             meka_base::error::ProviderRequest::Completion,
             |error| meka_base::error::provider_transport_error("HTTP request failed", error, None),
             || async {
-                Ok(self
-                    .client
-                    .post(format!("{}/chat/completions", self.base_url))
-                    .header("Authorization", meka_base::text::bearer(&self.api_key))
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body_json.clone()))
+                Ok(crate::opencode::apply_request_headers(
+                    self.client
+                        .post(format!("{}/chat/completions", self.base_url))
+                        .header("Authorization", meka_base::text::bearer(&self.api_key))
+                        .header(reqwest::header::CONTENT_TYPE, "application/json"),
+                    &attribution,
+                    self.opencode,
+                )
+                .body(body_json.clone()))
             },
             &cancellation,
         )
@@ -625,6 +638,21 @@ impl Provider for OpenAiChatCompletionsProvider {
                 settle_stream(&mut protocol, &event_sender).await;
                 Err(error)
             }
+        }
+    }
+
+    async fn fetch_usage(&self) -> Result<Option<crate::AccountUsage>> {
+        match self.opencode {
+            Some(gateway) => Ok(Some(
+                crate::opencode::fetch_usage(
+                    &self.client,
+                    format!("{}/usage", self.base_url),
+                    &self.api_key,
+                    gateway,
+                )
+                .await?,
+            )),
+            None => Ok(None),
         }
     }
 

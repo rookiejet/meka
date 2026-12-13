@@ -97,10 +97,10 @@ fn a_view_asks_the_named_account_else_the_default_profiles_else_the_only_one() {
     );
 }
 
-/// A setting the backend never reads, `--interleaved-thinking` on any backend but
-/// `anthropic-messages` and an OAuth override on an API-key backend, would be written and
-/// never read, so `add` refuses it ahead of the key prompt, in the words the door refuses it
-/// with over HTTP.
+/// A setting the backend never reads, `--interleaved-thinking` on any backend but the
+/// Messages providers (`anthropic-messages` and `opencode-go-messages`) and an OAuth override
+/// on an API-key backend, would be written and never read, so `add` refuses it ahead of the
+/// key prompt, in the words the door refuses it with over HTTP.
 #[tokio::test]
 async fn add_refuses_a_setting_the_backend_never_reads_ahead_of_the_prompts() {
     let dir = tempfile::tempdir().expect("tempdir");

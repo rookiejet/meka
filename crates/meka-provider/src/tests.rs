@@ -815,6 +815,17 @@ fn the_advertised_default_endpoint_is_the_one_the_backend_uses() {
         default_base_url(Backend::ChatGptSubscription),
         DEFAULT_CHATGPT_BASE_URL
     );
+    for backend in [
+        Backend::OpenCodeGo,
+        Backend::OpenCodeGoResponses,
+        Backend::OpenCodeGoMessages,
+    ] {
+        assert_eq!(
+            default_base_url(backend),
+            DEFAULT_OPENCODE_GO_BASE_URL,
+            "{backend}"
+        );
+    }
 }
 
 #[test]
@@ -1428,6 +1439,68 @@ fn chatgpt_subscription_refuses_an_api_key() {
     )
     .build();
     assert!(result.is_err());
+}
+
+/// All three OpenCode Go backends bill an API key, never an OAuth bundle.
+#[test]
+fn every_opencode_go_backend_refuses_an_oauth_token() {
+    for backend in [
+        Backend::OpenCodeGo,
+        Backend::OpenCodeGoResponses,
+        Backend::OpenCodeGoMessages,
+    ] {
+        let result = ProviderBuilder::new(
+            backend,
+            AuthCredential::OAuthToken {
+                access_token: "ey...".to_string(),
+                refresh_token: None,
+                expires_at: None,
+                account_id: None,
+                scopes: None,
+            },
+            "some-model",
+        )
+        .build();
+        assert!(result.is_err(), "{backend} must refuse an OAuth token");
+    }
+}
+
+/// A profile named on an OpenCode Go account builds a provider that carries the gateway facts,
+/// and an account that names no `base_url` lands on the gateway's own endpoint rather than the
+/// shared wire provider's vendor default: pressing Enter at `account add`'s URL prompt must
+/// reach the gateway the prompt showed. A `base_url` the account named is kept as named.
+#[test]
+fn an_opencode_go_account_builds_a_gateway_provider() {
+    for backend in [
+        Backend::OpenCodeGo,
+        Backend::OpenCodeGoResponses,
+        Backend::OpenCodeGoMessages,
+    ] {
+        let defaulted = ProviderBuilder::new(
+            backend,
+            AuthCredential::ApiKey("sk-...".to_string()),
+            "some-model",
+        )
+        .opencode();
+        assert_eq!(
+            defaulted.base_url.as_deref(),
+            Some(DEFAULT_OPENCODE_GO_BASE_URL),
+            "{backend} with no base_url lands on the gateway"
+        );
+        defaulted.build().expect("an API key must build");
+        let named = ProviderBuilder::new(
+            backend,
+            AuthCredential::ApiKey("sk-...".to_string()),
+            "some-model",
+        )
+        .base_url(Some("http://127.0.0.1:9/".to_string()))
+        .opencode();
+        assert_eq!(
+            named.base_url.as_deref(),
+            Some("http://127.0.0.1:9/"),
+            "{backend} keeps the base_url the account named"
+        );
+    }
 }
 
 fn now_ms_in_far_future() -> i64 {

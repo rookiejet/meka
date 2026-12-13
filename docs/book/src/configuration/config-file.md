@@ -130,11 +130,16 @@ The driver the account uses (required).
 | `openai-chat-completions` | OpenAI Chat Completions, `POST {base}/chat/completions` | API key |
 | `openai-responses` | OpenAI Responses, `POST {base}/responses` | API key |
 | `chatgpt-subscription` | OpenAI Responses, against `chatgpt.com/backend-api/codex` | ChatGPT subscription OAuth |
+| `opencode-go` | OpenAI Chat Completions, against `opencode.ai/zen/go/v1` | API key |
+| `opencode-go-responses` | OpenAI Responses, against `opencode.ai/zen/go/v1` | API key |
+| `opencode-go-messages` | Anthropic Messages, against `opencode.ai/zen/go/v1` | API key |
 
 An API-key backend is named for the protocol it speaks, because `base_url` decides the endpoint and
-the same protocol is served by many vendors. A subscription backend is named for the product,
-because the endpoint is fixed and what the account holds is a billing relationship. See [Providers
-overview](../providers/overview.md) for which servers implement which protocol.
+the same protocol is served by many vendors. A product backend is named for the product, because
+the endpoint is fixed and what the account holds is a billing relationship; the three `opencode-go`
+backends are one product, reached over all three protocols. See [OpenCode
+Go](../providers/opencode-go.md), or [Providers overview](../providers/overview.md) for which
+servers implement which protocol.
 
 ### `base_url`
 
@@ -149,6 +154,7 @@ If not set, defaults to:
 - `https://api.openai.com/v1` for the `openai-chat-completions` and `openai-responses` backends
 - `https://chatgpt.com` for the `chatgpt-subscription` backend (request path is `/backend-api/codex/responses`)
 - `https://api.anthropic.com` for the `anthropic-messages` and `claude-subscription` backends
+- `https://opencode.ai/zen/go/v1` for the three `opencode-go` backends
 
 Set it with `meka account add <name> --base-url <url>`, or edit the account table by hand.
 
@@ -201,7 +207,7 @@ OAuth client id override (advanced; `claude-subscription` / `chatgpt-subscriptio
 ### `interleaved_thinking`
 
 Whether the endpoint takes the `interleaved-thinking` beta header, which `anthropic-messages`
-sends whenever thinking is on. Unset is `true`, which is what Anthropic's own API needs to think
+and `opencode-go-messages` send whenever thinking is on. Unset is `true`, which is what Anthropic's own API needs to think
 between tool calls; an endpoint that rejects the header sets it `false`. The other backends never
 read it, and `meka account add --interleaved-thinking` refuses it for them. The other switch an
 endpoint decides, the cache breakpoint, is a profile field, because its answer varies by model on
@@ -237,7 +243,8 @@ stream_usage = false
 
 ### `max_tool_name_bytes`
 
-`anthropic-messages`, `openai-responses` and `openai-chat-completions` only. The longest tool name
+`anthropic-messages`, `openai-responses`, `openai-chat-completions`, `opencode-go`,
+`opencode-go-messages` and `opencode-go-responses` only. The longest tool name
 the endpoint takes, in bytes. Unset is the wire's own limit as its owner documents it: 128 on the
 Messages and Responses APIs, 64 on Chat Completions. A namespaced MCP tool name longer than this is
 sent cut to it, ending in a hash of the whole name, and read back as the whole name. A gateway that
@@ -445,7 +452,7 @@ thinking_budget = 20000
 
 ### `cache_control`
 
-`anthropic-messages` only. Whether each request carries the moving `cache_control` breakpoint on
+`anthropic-messages` and `opencode-go-messages` only. Whether each request carries the moving `cache_control` breakpoint on
 the last block it sends. Unset is `true`, which is what Anthropic's own API needs to cache the
 prompt incrementally: the breakpoint moves with the conversation, and each turn is billed a write
 for the new suffix alone. What an endpoint does with the breakpoint is the endpoint's fact, and on
@@ -495,7 +502,7 @@ thinking_display = "updates"
 
 ### `encrypted_reasoning`
 
-`openai-responses` only. Whether the request asks for the model's reasoning sealed, with `include:
+`openai-responses` and `opencode-go-responses` only. Whether the request asks for the model's reasoning sealed, with `include:
 ["reasoning.encrypted_content"]`, which the turn's later requests send back so the model reasons on
 between its own tool calls rather than starting over at each. Defaults to `true`, what OpenAI's own
 API carries for a reasoning model. A model or endpoint that rejects the field sets it `false`:
@@ -507,7 +514,7 @@ its summary and reasoning text without the seal.
 
 ### `reasoning_summary`
 
-`openai-responses` only. Whether the request asks for `reasoning.summary`, the digest of the
+`openai-responses` and `opencode-go-responses` only. Whether the request asks for `reasoning.summary`, the digest of the
 model's reasoning Meka shows as its thinking. Defaults to `true`. A model or endpoint that rejects
 the field sets it `false`, as a model that does not reason does on OpenAI's API, and the thinking
 then shows only what the endpoint streams unasked (vLLM and Ollama stream their reasoning text
@@ -542,7 +549,8 @@ cyber_access_program = "daybreak_blue"
 
 ### `parameters`
 
-`anthropic-messages`, `openai-chat-completions` and `openai-responses` only. Fields Meka adds to
+`anthropic-messages`, `openai-chat-completions`, `openai-responses`, `opencode-go`,
+`opencode-go-messages` and `opencode-go-responses` only. Fields Meka adds to
 every request the profile makes, sent as written: sampling settings such as `temperature` and
 `top_p`, and anything else the endpoint accepts, a server's own extensions included. Each key is
 one top-level field of the request body, spelled as the provider's API reference spells it, and
