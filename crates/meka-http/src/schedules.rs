@@ -6,6 +6,7 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use meka_base::{
@@ -250,7 +251,8 @@ pub(crate) async fn list_tasks(
     tag = "tasks",
     params(("task_id" = String, Path, description = "Background task id")),
     responses(
-        (status = 204, description = "Task canceled, or already terminal"),
+        (status = 204, description = "The stop reached the work's owner in this process, or the task had already ended"),
+        (status = 202, description = "The stop is recorded but nothing here signaled the work; its row stays open"),
         (status = 401, description = "Authorization missing or invalid", body = ProblemDetail),
         (status = 403, description = "Insufficient scope", body = ProblemDetail),
         (status = 404, description = "No task has that id", body = ProblemDetail),
@@ -262,18 +264,21 @@ pub(crate) async fn cancel_task(
     State(state): State<ServeState>,
     _scoped: scope::Scoped<scope::SessionsWrite>,
     Path(task_id): Path<String>,
-) -> Result<StatusCode, ProblemDetail> {
+) -> Result<Response, ProblemDetail> {
     match state.runtime.tasks().cancel(&task_id).await {
         // Already ended: a success, with nothing done.
-        Ok(Canceled::Finished(_)) => return Ok(StatusCode::NO_CONTENT),
+        Ok(Canceled::Finished(_)) => return Ok(StatusCode::NO_CONTENT.into_response()),
         Ok(Canceled::Stopping(_)) => {}
-        // `warn`: the one outcome that differs from what the 204 claims. The row says `canceled`,
-        // but nothing in this process runs the task, so another process holding its session runs
-        // it on until it hears of the cancel.
-        Ok(Canceled::Recorded(_)) => tracing::warn!(
-            "background task {task_id} had no live handle in this process; recorded as canceled, \
-             but anything still running was not signaled"
-        ),
+        // The stop is recorded but no live handle in this process was signaled: its row stays
+        // open until the work reports how it ended. Answered as accepted, not as a completed
+        // teardown.
+        Ok(Canceled::Recorded(_)) => {
+            tracing::warn!(
+                "background task {task_id} had no live handle in this process; the stop is \
+                 recorded but anything still running was not signaled"
+            );
+            return Ok(StatusCode::ACCEPTED.into_response());
+        }
         Err(MekaError::TaskNotFound { .. }) => return Err(no_task(&task_id)),
         Err(error) if error.kind() == ErrorKind::Internal => {
             return Err(ProblemDetail::internal_sanitized(
@@ -289,8 +294,8 @@ pub(crate) async fn cancel_task(
             ));
         }
     }
-    tracing::info!("canceled background task {task_id} via HTTP");
-    Ok(StatusCode::NO_CONTENT)
+    tracing::info!("requested stop of background task {task_id} via HTTP");
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(Debug, Serialize, ToSchema)]

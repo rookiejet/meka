@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     Agent,
-    dispatch::{background_outcome, record_background_outcome},
+    dispatch::{RecordedOutcome, background_outcome, record_background_outcome},
 };
 
 /// Who owns a session's detached calls: the slots under its ceiling, and each run from the moment
@@ -88,6 +88,14 @@ impl Run {
     /// `status` answers for how the work ended (`true`: as an error), through the doors a round's
     /// result takes. The record is written only over a row still running, so a run a stop
     /// recorded first keeps what the stop said.
+    ///
+    /// The work starts only once its row's start is claimed against a recorded stop: a stop
+    /// that recorded first owns the row, the work never runs, and the run records that ending
+    /// itself, worded as a stop before the work began. A claim that cannot be read runs the
+    /// work anyway under its own stop and lets the outcome write say what it can: the work's
+    /// own result is the better record than an interrupted guessed from a store error. Runs
+    /// handed over already stopped (a session closing as the run reaches it) claim the same
+    /// way, and the not-started ending is recorded over the `stopping` row the stop left.
     pub async fn finish<Status>(self, status: impl FnOnce(bool) -> Status)
     where
         Status: std::future::Future<Output = TaskStatus>,
@@ -101,9 +109,38 @@ impl Run {
             requested_entry,
             inherited_names,
         } = self;
-        let task_id = task.id;
+        let task_id = task.id.clone();
+        let background = store.background_store();
+        // A stop that already reached this run is its own record: the work runs under it
+        // and ends as the stop says, as a run stopped while it started always has. Only a
+        // row a stop recorded ahead of a run nobody has told stops the work here.
+        let unclaimed = matches!(background.claim_task_start(&task_id).await, Ok(false))
+            && !context.cancellation.is_cancelled();
+        if unclaimed {
+            let outcome_status = status(true).await;
+            let teardown = meka_store::background::Teardown {
+                started: false,
+                confirmed: true,
+                route: meka_base::task::RouteEvidence::Unrecorded,
+                reason: Some(meka_store::background::StopReason::matching(outcome_status)),
+            };
+            record_background_outcome(
+                &store,
+                &task_id,
+                outcome_status,
+                RecordedOutcome {
+                    report: String::new(),
+                    spilled: None,
+                    entries: Vec::new(),
+                },
+                teardown,
+            )
+            .await;
+            return;
+        }
         let session_id = task.session_id;
         let tool_name = task.tool;
+        let teardown_observation = context.teardown.clone();
         let run = meka_base::ports::scope_call_cancellation(
             context.cancellation.clone(),
             work.run(context),
@@ -123,6 +160,24 @@ impl Run {
         };
 
         let status = status(output.is_error).await;
+        // A cancellation asks for an end; only the run can say whether the work it owned ended.
+        // The observation is shared through the context, so the outcome is worded from what
+        // happened rather than from the request.
+        let teardown = match status {
+            TaskStatus::Canceled | TaskStatus::Interrupted => meka_store::background::Teardown {
+                started: true,
+                confirmed: teardown_observation
+                    .as_ref()
+                    .and_then(|observation| observation.confirmed())
+                    .unwrap_or(false),
+                route: teardown_observation
+                    .as_ref()
+                    .map(|observation| observation.route())
+                    .unwrap_or_default(),
+                reason: Some(meka_store::background::StopReason::matching(status)),
+            },
+            _ => meka_store::background::Teardown::RECORDED,
+        };
         let outcome = background_outcome(
             &store,
             session_id,
@@ -133,7 +188,7 @@ impl Run {
             &inherited_names,
         )
         .await;
-        record_background_outcome(&store, &task_id, status, outcome).await;
+        record_background_outcome(&store, &task_id, status, outcome, teardown).await;
     }
 }
 

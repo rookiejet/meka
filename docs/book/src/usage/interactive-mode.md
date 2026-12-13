@@ -420,6 +420,15 @@ with their state, and **Enter** offers reconnect, login and logout for the picke
 | `/log` | Show the recent log lines, at every level |
 | `/usage` | Show account rate-limit usage (subscription backends) |
 
+On Windows, `/cd` also accepts a managed WSL spelling such as
+`\\wsl.localhost\Ubuntu\home\dev\project`. The screen records one canonical spelling and the move
+is admitted by the runner before it commits; work still running under the old scope must stop first.
+In that directory the native shell and cwd-relative native file paths are refused with the remedy
+named: use `shell_execute`'s `wsl` route or the `subshell_*` tools for POSIX commands, and an
+absolute native path for a native file call. A recorded WSL directory is re-admitted when the
+session opens again; a spelling the effective configuration no longer admits stays in the row as
+history with execution refused.
+
 Some of the grammar the table compresses: a bare `/mcp` is `/mcp list`, and the picker shows each
 server the session's MCP client holds with its live state (`pending` / `connected` / `failed` /
 `disabled`), and a reconnect of one still pending says its state; `/task cancel all` is

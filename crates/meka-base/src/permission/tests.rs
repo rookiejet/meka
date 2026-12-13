@@ -26,6 +26,131 @@ fn a_level_allows_itself_and_every_level_below() {
     assert!(!Permission::None.allows(Permission::Unrestricted));
 }
 
+/// A downgrade ends every lease taken before it, and a raise afterwards gives new work a fresh
+/// lease without reviving the old one.
+#[cfg(windows)]
+#[tokio::test]
+async fn raising_permissions_does_not_revive_a_revoked_guest_lease() {
+    let permission = SharedPermission::new(Permission::Workspace, EnabledPermissions::ALL);
+    let previous = permission.lease();
+    assert_eq!(previous.level, Permission::Workspace);
+    permission.set_unchecked(Permission::Read);
+    assert_eq!(permission.lease().level, Permission::Read);
+    permission.set_unchecked(Permission::Unrestricted);
+    assert!(futures::poll!(std::pin::pin!(previous.revoked())).is_ready());
+    let current = permission.lease();
+    assert_eq!(current.level, Permission::Unrestricted);
+    assert!(futures::poll!(std::pin::pin!(current.revoked())).is_pending());
+}
+
+/// The launch gate holds the setter lock across the check and the launch, so a downgrade cannot
+/// land between "the level was still high" and "the process started".
+#[test]
+fn a_launch_gate_holds_the_setter_lock_across_the_check_and_the_launch() {
+    let permission = SharedPermission::new(Permission::Unrestricted, EnabledPermissions::ALL);
+    let lease = permission.lease();
+    let inside = Arc::new(std::sync::Barrier::new(2));
+    let (launched, launched_rx) = std::sync::mpsc::channel();
+    let (set_done, set_done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let gate = {
+            let lease = lease.clone();
+            let inside = Arc::clone(&inside);
+            scope.spawn(move || {
+                lease.with_current_authority(Permission::Unrestricted, || {
+                    launched.send(()).expect("report the launch");
+                    inside.wait();
+                })
+            })
+        };
+        launched_rx.recv().expect("the launch started");
+        let setter = {
+            let permission = permission.clone();
+            scope.spawn(move || {
+                permission.set_unchecked(Permission::Read);
+                set_done.send(()).expect("report the downgrade");
+            })
+        };
+        assert!(
+            set_done_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "a downgrade must wait for the launch gate that holds the level"
+        );
+        inside.wait();
+        gate.join().expect("the gate thread").expect("launched");
+        setter.join().expect("the setter thread");
+        set_done_rx.recv().expect("the downgrade finished");
+    });
+    assert!(lease.is_revoked());
+    assert!(
+        lease
+            .with_current_authority(Permission::Unrestricted, || ())
+            .is_none(),
+        "a completed launch does not leave the lease usable"
+    );
+}
+
+/// A downgrade before the launch refuses it, and a later raise does not revive the lease.
+#[test]
+fn a_downgrade_before_the_launch_refuses_it_and_a_raise_does_not_revive_it() {
+    let permission = SharedPermission::new(Permission::Unrestricted, EnabledPermissions::ALL);
+    let lease = permission.lease();
+    permission.set_unchecked(Permission::Read);
+    let launched = std::cell::Cell::new(false);
+    assert!(
+        lease
+            .with_current_authority(Permission::Unrestricted, || launched.set(true))
+            .is_none()
+    );
+    assert!(!launched.get());
+    permission.set_unchecked(Permission::Unrestricted);
+    assert!(
+        lease
+            .with_current_authority(Permission::Unrestricted, || launched.set(true))
+            .is_none()
+    );
+    assert!(!launched.get());
+}
+
+/// The launch gate asks the authority-bound question, so `workspace` cannot satisfy a launch
+/// that requires `unrestricted` merely because it may dispatch that tool.
+#[test]
+fn a_launch_gate_uses_the_authority_bound_not_tool_dispatch() {
+    let permission = SharedPermission::new(Permission::Workspace, EnabledPermissions::ALL);
+    let lease = permission.lease();
+    assert!(
+        lease
+            .with_current_authority(Permission::Workspace, || ())
+            .is_some()
+    );
+    assert!(
+        lease
+            .with_current_authority(Permission::Unrestricted, || ())
+            .is_none()
+    );
+}
+
+/// A sub-agent's lease is bounded by the parent's live level.
+#[test]
+fn a_launch_gate_honors_a_parent_ceiling() {
+    let parent = SharedPermission::new(Permission::Unrestricted, EnabledPermissions::ALL);
+    let child =
+        SharedPermission::with_ceiling(Permission::Unrestricted, EnabledPermissions::ALL, &parent);
+    let lease = child.lease();
+    assert!(
+        lease
+            .with_current_authority(Permission::Unrestricted, || ())
+            .is_some()
+    );
+    parent.set_unchecked(Permission::Read);
+    assert!(
+        lease
+            .with_current_authority(Permission::Unrestricted, || ())
+            .is_none()
+    );
+}
+
 /// `workspace` must dispatch every tool, including the ones that declare the rung above it.
 ///
 /// Scope is enforced at the write door, not by withholding the tool, and this is also what

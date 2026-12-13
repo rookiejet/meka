@@ -4,6 +4,26 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+/// Where a task's work ran, which decides what ending it on this machine can prove about it. A
+/// native process tree can be killed and reaped here; a guest command leaves this machine with a
+/// launcher, and a remote one with a client, whose end is not the command's. Recorded by the run
+/// that knows its route, beside whether it confirmed its own teardown, so a stopped task's
+/// outcome is worded from evidence rather than from the tool that happened to run it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouteEvidence {
+    /// Work native to this machine: what was ended here is the whole of it.
+    Local,
+    /// A command in the managed WSL guest: ending the local launcher does not end the guest's
+    /// namespace.
+    Guest,
+    /// A command on a remote host over SSH: ending the local client does not end the remote
+    /// command.
+    Remote,
+    /// The run recorded no route, so nothing here speaks for what the work started elsewhere.
+    #[default]
+    Unrecorded,
+}
+
 /// How a task ended, or that it hasn't.
 ///
 /// The four terminal states deliver identically and differ only in their rendered header. Keeping
@@ -11,6 +31,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
     Running,
+    /// A stop was asked for and recorded; the run's own outcome has not landed yet. Open like
+    /// `running`, but out of every delivery pool, and not an outcome a host may report.
+    Stopping,
     Completed,
     /// The tool returned an error, or panicked.
     Failed,
@@ -22,8 +45,9 @@ pub enum TaskStatus {
 }
 impl TaskStatus {
     /// Every status, in lifecycle order.
-    pub const ALL: [TaskStatus; 5] = [
+    pub const ALL: [TaskStatus; 6] = [
         Self::Running,
+        Self::Stopping,
         Self::Completed,
         Self::Failed,
         Self::Canceled,
@@ -42,13 +66,14 @@ impl TaskStatus {
     /// the task. The agent asked to be told about the first two and cannot infer the third, and
     /// there may be no human about to type.
     pub fn wakes_a_host(self) -> bool {
-        !matches!(self, Self::Canceled)
+        !matches!(self, Self::Stopping | Self::Canceled)
     }
 
     /// The one spelling of this status: the `status` column, the HTTP view and `task_list`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::Stopping => "stopping",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Canceled => "canceled",
@@ -67,13 +92,14 @@ impl TaskStatus {
 
     /// Whether the task has ended, whichever way.
     pub fn is_terminal(self) -> bool {
-        !matches!(self, Self::Running)
+        !matches!(self, Self::Running | Self::Stopping)
     }
 
     /// The header word the delivered turn leads with.
     pub fn headline(self) -> &'static str {
         match self {
             Self::Running => "is still running",
+            Self::Stopping => "is stopping",
             Self::Completed => "finished",
             Self::Failed => "failed",
             Self::Canceled => "was canceled",
@@ -137,10 +163,11 @@ pub struct BackgroundTask {
 /// A cancel of a task, answered.
 #[derive(Debug, Clone)]
 pub enum Canceled {
-    /// Recorded canceled, and its run, which runs here, told to stop: it reports once it has.
+    /// Recorded a stop request, and its run, which runs here, was told to stop: it reports once it
+    /// has.
     Stopping(BackgroundTask),
-    /// Recorded canceled, with nothing here to tell: its session is not resident here, or runs
-    /// nothing by that id.
+    /// Recorded a stop request with nothing here to tell: its session is not resident here, or
+    /// runs nothing by that id. The row stays open for the owner's result or the session sweep.
     Recorded(BackgroundTask),
     /// It had finished, as its record says.
     Finished(BackgroundTask),
@@ -158,3 +185,6 @@ impl BackgroundTask {
         self.finished_at.unwrap_or(now) - self.started_at
     }
 }
+
+#[cfg(test)]
+mod tests;

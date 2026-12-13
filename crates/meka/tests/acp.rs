@@ -11633,6 +11633,15 @@ fn acp_task_lists_shows_and_cancels_the_session_s_tasks() {
     let (said, response) = local_answer(&mut harness, &session_id, &cancel);
     assert_eq!(said, "Canceling 1 background task", "{response}");
     assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    // A recorded stop is intent, not an outcome: the row stays `stopping` until the work's own
+    // result ends it. A row with no live owner here is ended by hand, as that result would.
+    rusqlite::Connection::open(&database)
+        .expect("open the store")
+        .execute(
+            "UPDATE background_tasks SET status = 'canceled', finished_at = ?2 WHERE id = ?1",
+            rusqlite::params![running, chrono::Utc::now().to_rfc3339()],
+        )
+        .expect("record the task's own outcome");
     let (said, _) = local_answer(&mut harness, &session_id, &cancel);
     assert_eq!(
         said,

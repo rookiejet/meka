@@ -997,7 +997,7 @@ Controls which permission levels are reachable at runtime and which level the se
 | `enabled` | No | List of levels that can be reached at runtime via `/permission` and Shift+Tab. Default `["none", "read", "workspace", "unrestricted"]`. Disabled levels are skipped during Shift+Tab cycling and refused by `/permission` with an error. |
 | `approvals` | No | Whether a new session starts with [approvals](../usage/permissions.md#approvals) on: a tool call needing more than the session's level is put to you rather than refused. Default `false`. A session records its own switch afterwards, moved by `/approvals`, `PATCH /v1/sessions/{id}` or the ACP `approvals` config option. |
 | `confine_reads` | No | Whether a root session's reads below `unrestricted` are confined to its workspace, its additional readable directories and the directories a command needs to run, the way writes are confined to the workspace at `workspace`. Default `false`. Instance-wide, read at startup: every root session this process runs is bound by it, and `unrestricted` is the per-session escape. A sub-agent's reads are confined to its scope whatever this says. See [The read boundary](../usage/permissions.md#the-read-boundary). |
-| `network` | No | What a confined command and `web_fetch` may reach: `"host"`, the machine's network; `"remote"`, other machines but not this one; or `"none"`. Default `"host"`. `web_fetch`, which runs in the Meka process where no sandbox reaches, holds every value itself: under `"none"` it is withheld from every session and listed by `meka tool list` as `disabled`; under `"remote"` it refuses this machine's own addresses (loopback, unspecified, and any address an interface here holds) at the URL, at every redirect and at the resolver, while a machine on the LAN stays reachable; with a proxy configured the proxy resolves the target and only the proxy's own name is judged, as under `[web].refuse_private_destinations`. A command holds what its backend can. Under `"none"`, Bubblewrap unshares the network namespace, Landlock refuses every TCP bind and connect and, from ABI v10 (kernel 7.2), every UDP bind and send, `sandbox-exec` withholds its outbound rule, and the Windows AppContainer grants no network capability. A value a backend cannot hold as such runs as the next narrower one it can, and startup says so once with the value to set that silences the warning: Bubblewrap, Landlock and `sandbox-exec` hold `"remote"` as `"none"`, and the AppContainer on schema 1.0 holds `"host"` as `"remote"`. The Windows restricted token has no say over a command's network, so a command under it reaches the host at every setting, which startup says once; `web_fetch` holds the setting there too. A FreeBSD jail leaves a command's network to its operator's policy at every setting. An MCP server is a separate process outside the sandbox and keeps its own network: a session that must not reach the network is also given no server that can, through `[[mcp.servers]]` or a sub-agent's `allow_servers`. `unrestricted` runs the shell unsandboxed, so the setting holds `web_fetch` alone there, and the scope lines say `Network: none (web_fetch)`. A sub-agent holds its parent's setting unless its spawn narrows it with [`network`](../tools/overview.md#agent_spawn), and the scope lines name what the shell and `web_fetch` each reach when either is narrowed. A boundary like `confine_reads`, reaching the in-process tool and the sandboxed shell alike, which is why it lives here and not under `[shell]`. |
+| `network` | No | What a confined command and `web_fetch` may reach: `"host"`, the machine's network; `"remote"`, other machines but not this one; or `"none"`. Default `"host"`. `web_fetch`, which runs in the Meka process where no sandbox reaches, holds every value itself: under `"none"` it is withheld from every session and listed by `meka tool list` as `disabled`; under `"remote"` it refuses this machine's own addresses (loopback, unspecified, and any address an interface here holds) at the URL, at every redirect and at the resolver, while a machine on the LAN stays reachable; with a proxy configured the proxy resolves the target and only the proxy's own name is judged, as under `[web].refuse_private_destinations`. A command holds what its backend can. Under `"none"`, Bubblewrap unshares the network namespace, Landlock refuses every TCP bind and connect and, from ABI v10 (kernel 7.2), every UDP bind and send, `sandbox-exec` withholds its outbound rule, and the Windows AppContainer grants no network capability. A value a backend cannot hold as such runs as the next narrower one it can, and startup says so once with the value to set that silences the warning: Bubblewrap, Landlock, `sandbox-exec` and the managed WSL guest hold `"remote"` as `"none"`, and the AppContainer on schema 1.0 holds `"host"` as `"remote"`. The Windows restricted token has no say over a command's network, so a command under it reaches the host at every setting, which startup says once; `web_fetch` holds the setting there too. A FreeBSD jail leaves a command's network to its operator's policy at every setting. An MCP server is a separate process outside the sandbox and keeps its own network: a session that must not reach the network is also given no server that can, through `[[mcp.servers]]` or a sub-agent's `allow_servers`. `unrestricted` runs the shell unsandboxed, so the setting holds `web_fetch` alone there, and the scope lines say `Network: none (web_fetch)`. A sub-agent holds its parent's setting unless its spawn narrows it with [`network`](../tools/overview.md#agent_spawn), and the scope lines name what the shell and `web_fetch` each reach when either is narrowed. A boundary like `confine_reads`, reaching the in-process tool and the sandboxed shell alike, which is why it lives here and not under `[shell]`. |
 
 A level Meka does not have is refused at parse, with the line. An `enabled` list that names nothing falls back to `read` alone, with a warning, rather than to the default set, so an empty list cannot widen authority. A `default` that is not in `enabled` is refused at startup, and so is a `--permission` or `MEKA_PERMISSION` that selects a disabled level, each naming the level and the enabled ones. With no `default`, a session starts at `read` if it's enabled, otherwise at the lowest enabled level (in `none → read → workspace → unrestricted` order).
 
@@ -1089,6 +1089,53 @@ Default: `/var/run/jailbroker.sock`.
 [shell]
 jailbroker_socket = "/var/run/jailbroker.sock"
 ```
+
+### `[shell.wsl]`
+
+Windows only. Configure one trusted WSL 2 distribution. Unset by default; no distribution is
+selected automatically. The table requires `shell.sandbox = true` and is independent of
+`shell.sandbox_backend`, which selects the native Windows sandbox.
+
+```toml
+[shell.wsl]
+distribution = "Ubuntu"
+# runner = "/usr/local/bin/meka-runner"
+```
+
+Use the name from `wsl --list --verbose`, including its exact spelling in a WSL grant path.
+`runner` overrides the absolute Linux path checked for an installed binary; it defaults to
+`/usr/local/bin/meka-runner`. An absent runner selects the bundled copy if one was embedded in the
+Windows build, but a runner that is present and fails the installation checks is an error. A
+`wsl` entry in [`serve.command_targets`](#servecommand_targets) needs this table and a usable
+sandbox; an entry naming no configured target is refused at startup.
+
+### `[shell.ssh]`
+
+Named SSH targets. Each target is one table under `[shell.ssh]`, named by the identifier a command
+route and a memory scope use. Every field but `port` and `certificate` is required, and a target is
+refused at startup when one is missing or ill-formed.
+
+```toml
+[shell.ssh.build]
+host = "build.example.net"
+user = "dev"
+key = "C:\\Users\\me\\.ssh\\id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL0example"
+# port = 22
+# certificate = "C:\\Users\\me\\.ssh\\id_ed25519-cert.pub"
+```
+
+| Field | Description |
+|---|---|
+| `host` | Host name or IP address. |
+| `port` | Optional, the SSH port. Default: 22. |
+| `user` | Remote user name. |
+| `key` | Path to the private key used for authentication. |
+| `host_key` | Required, the server's public key in OpenSSH `<type> <base64>` form, as in a `known_hosts` line. `ssh-ed25519`, `ssh-rsa`, the ECDSA P-256/384/521 types and the FIDO `sk-` types are accepted. |
+| `certificate` | Optional, a client certificate for `key`. It is not proof of the server's identity and does not replace `host_key`. |
+
+The pinned key is presented through a private known-hosts file written for that call. A served
+session reaches a target only where [`serve.command_targets`](#servecommand_targets) names it.
 
 ## `[tools]`: built-in tool filters
 
@@ -1967,6 +2014,25 @@ scopes = [
 ```
 
 Scopes are flat: `memory:r` does not imply `memory:w`, and neither implies the other. See the [HTTP API scope table](../usage/http-api.md#scopes) for what each permits. A scope Meka does not have, a typo like `sessions:write` among them, is a startup **error** that names the scopes there are.
+
+### `serve.command_targets`
+
+Command targets a served session may reach: `wsl`, the [managed WSL execution target](#shellwsl),
+or `ssh:<name>`, one [`[shell.ssh.<name>]`](#shellssh) target.
+
+| Type | Default |
+|------|---------|
+| `array` of `string` | `[]` |
+
+```toml
+[serve]
+command_targets = ["wsl", "ssh:build"]
+```
+
+A session you launch yourself (the screen, a one-shot run, `meka acp`) reaches every configured
+target whatever this list says. The list exists because a served session's clients attach to a
+standing server rather than launching Meka, so the process's command targets reach them only where
+you name them. An entry naming no configured target is refused at startup.
 
 ### `[[serve.webhooks]]`
 

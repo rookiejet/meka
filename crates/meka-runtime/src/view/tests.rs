@@ -62,6 +62,45 @@ fn a_session_view_carries_the_row_under_the_documented_names() {
     assert_eq!(document["parent_id"], parent.to_string());
 }
 
+/// A tool view carries command routes only when it has any; the selector, alias and requirements
+/// are the same facts the registry reports.
+#[test]
+fn a_tool_view_reports_its_command_routes() {
+    let plain = ToolView::new(
+        "shell_execute".to_string(),
+        "Run a command".to_string(),
+        Permission::Read,
+        false,
+    );
+    let plain = serde_json::to_value(&plain).expect("serializes");
+    assert!(plain.get("routes").is_none(), "{plain}");
+
+    let routes = vec![
+        CommandRouteView::new("wsl", "Ubuntu".to_string(), Permission::Read, None),
+        CommandRouteView::new(
+            "ssh",
+            "build".to_string(),
+            Permission::Unrestricted,
+            Some(meka_base::config::Network::Host),
+        ),
+    ];
+    let routed = ToolView::new(
+        "shell_execute".to_string(),
+        "Run a command".to_string(),
+        Permission::Read,
+        false,
+    )
+    .with_routes(routes);
+    let document = serde_json::to_value(&routed).expect("serializes");
+    assert_eq!(document["routes"][0]["route"], "wsl");
+    assert_eq!(document["routes"][0]["alias"], "Ubuntu");
+    assert_eq!(document["routes"][0]["required_permission"], "read");
+    assert!(document["routes"][0].get("required_network").is_none());
+    assert_eq!(document["routes"][1]["route"], "ssh");
+    assert_eq!(document["routes"][1]["alias"], "build");
+    assert_eq!(document["routes"][1]["required_network"], "host");
+}
+
 /// An optional the row does not carry is left out of the document, never written as `null`.
 #[test]
 fn a_session_view_omits_what_the_row_does_not_record() {

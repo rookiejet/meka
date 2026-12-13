@@ -2349,3 +2349,88 @@ async fn the_store_backed_ports_reach_their_tools_over_the_session_s_own_cells()
 
     assert!(token.is_cancelled(), "the session's own handle is signaled");
 }
+
+/// The command routes a catalog offers are the configuration facts of the tool's own targets:
+/// the selector and the alias, with what each route requires — never whether a target answers.
+#[test]
+fn command_routes_name_the_aliases_and_requirements() {
+    let mut ssh_targets = std::collections::BTreeMap::new();
+    for name in ["build", "alpha"] {
+        ssh_targets.insert(
+            name.to_string(),
+            Arc::new(
+                meka_base::subshell::SshTarget::new(
+                    name,
+                    "host.example",
+                    22,
+                    "deploy",
+                    "/k",
+                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
+                    None,
+                )
+                .expect("a target"),
+            ),
+        );
+    }
+    let routes = ToolRegistry::derived_command_routes(
+        #[cfg(windows)]
+        None,
+        &ssh_targets,
+    );
+    assert_eq!(
+        routes
+            .iter()
+            .map(|route| (route.route, route.alias.as_str()))
+            .collect::<Vec<_>>(),
+        [("ssh", "alpha"), ("ssh", "build")],
+        "one route per configured target, by its configured name"
+    );
+    for route in &routes {
+        assert_eq!(route.required_permission, Permission::Unrestricted);
+        assert_eq!(
+            route.required_network,
+            Some(meka_base::config::Network::Host)
+        );
+    }
+    let bare = ToolRegistry::derived_command_routes(
+        #[cfg(windows)]
+        None,
+        &std::collections::BTreeMap::new(),
+    );
+    assert!(bare.is_empty(), "a shell with no route offers none");
+    #[cfg(windows)]
+    {
+        let directory = meka_base::paths::WslDirectory::from_run_directory(std::path::Path::new(
+            r"\\wsl.localhost\Ubuntu\home\dev\project",
+        ))
+        .expect("classify")
+        .expect("a WSL spelling");
+        let wsl = Arc::new(
+            meka_base::subshell::Target::from_grants(
+                "Ubuntu",
+                meka_base::subshell::DEFAULT_RUNNER,
+                &[directory],
+                &[],
+                &[],
+                &meka_base::paths::Directories::new(None, None),
+            )
+            .expect("a target"),
+        );
+        let mixed = ToolRegistry::derived_command_routes(Some(&wsl), &ssh_targets);
+        assert_eq!(mixed[0].route, "wsl");
+        assert_eq!(mixed[0].alias, "Ubuntu");
+        assert_eq!(mixed[0].required_permission, Permission::Read);
+        assert_eq!(mixed[0].required_network, None);
+        assert_eq!(mixed.len(), 3, "wsl first, then each ssh target");
+    }
+}
+
+/// The managed guest family rides the shell tool's policy: a tool scope that refuses
+/// `shell_execute` refuses the four subshell tools with it.
+#[test]
+fn subshell_tools_ride_the_shell_tool_policy() {
+    let scope = ToolScope::new(Vec::new(), vec!["shell_execute".to_string()]);
+    for name in meka_base::subshell::TOOL_NAMES {
+        assert!(!scope.admits_tool(name), "{name} follows shell_execute");
+    }
+}

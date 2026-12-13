@@ -6,6 +6,7 @@ use std::{collections::HashMap, num::NonZeroUsize, path::PathBuf};
 
 use meka_agent::{Agent, RewindCut};
 use meka_base::{
+    config::ResolvedConfig,
     conversation::Conversation,
     error::{MekaError, Result},
 };
@@ -15,6 +16,7 @@ use meka_store::{
 use uuid::Uuid;
 
 use super::{
+    assembly::prepare_working_directory,
     catalog::context_messages,
     event::{Recorded, RowPosition, SessionRecord},
     history::recorded,
@@ -231,6 +233,7 @@ pub(crate) struct ForkedCopy {
 /// every fork makes, whichever host or command asks for it.
 pub(super) async fn fork(
     store: &Store,
+    config: &ResolvedConfig,
     id: Uuid,
     fork: Fork,
     source: SourceLock,
@@ -243,10 +246,10 @@ pub(super) async fn fork(
         roots,
         token_id,
     } = fork;
-    let cwd = directory
-        .as_deref()
-        .map(meka_base::workspace::accept_cwd)
-        .transpose()?;
+    let mut cwd = None;
+    if let Some(directory) = directory.as_deref() {
+        cwd = Some(prepare_working_directory(config, directory).await?);
+    }
     precondition(store, id, unless_changed).await?;
     let branch = match at_turn {
         Some(turn) => Some((turn, rewind_cut(store, id, RewindTo::Turn(turn)).await?)),

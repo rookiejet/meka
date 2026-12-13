@@ -364,6 +364,23 @@ pub(super) async fn build_worker(
     // Held within the parent's reach as it stands, as its level is held under the parent's.
     sub_cells.within = Some(Arc::new(params.cells.site()));
     sub_cells.network = workspace.network;
+    // A worker that states no scope of its own follows the parent's working directory and so
+    // inherits the command targets admitted for it. A worker that states a directory, roots or
+    // readable roots has narrowed its reach: the parent's WSL grants and SSH targets are not
+    // part of that scope, and none of them may widen it.
+    let stated_scope = spec.stated_scope().map_err(MekaError::Usage)?;
+    if stated_scope.is_none() {
+        sub_cells.ssh_targets = params.cells.ssh_targets.clone();
+        #[cfg(windows)]
+        {
+            sub_cells.wsl = params.cells.wsl.clone();
+        }
+    } else {
+        sub_cells.ssh_targets.clear();
+        #[cfg(windows)]
+        sub_cells.set_managed_wsl(None);
+    }
+    sub_cells.scope_switch = meka_tools::session::ScopeSwitch::default();
     sub_cells.session_id = sub_shared_session_id;
     sub_cells.project = meka_tools::session::SharedProject::new(params.cells.project.get());
     sub_cells.checklist = sub_checklist;

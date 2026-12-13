@@ -2479,6 +2479,61 @@ fn the_scope_lines_state_the_network_only_when_it_is_cut_off() {
     );
 }
 
+/// A managed WSL working directory is stated by its POSIX path and the tools that can reach it;
+/// an invalid WSL-looking spelling stays in the row as history with execution refused.
+#[cfg(windows)]
+#[test]
+fn managed_wsl_scope_lines_state_the_posix_contract() {
+    use crate::config::Network;
+
+    let directories = Directories::new(None, None);
+    let cwd = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\project");
+    let lines = render_scope_lines(&ScopeLines {
+        permission: Permission::Read,
+        cwd: &cwd,
+        roots: &[],
+        readable: None,
+        network: Network::Host,
+        shell_network: Network::Host,
+        directories: &directories,
+    });
+    assert!(lines.starts_with("Working directory: /home/dev/project"));
+    assert!(lines.contains("WSL distribution \"Ubuntu\""));
+    assert!(lines.contains("native shell and cwd-relative native file tools are refused"));
+    assert!(lines.contains("`shell_execute`'s `wsl` route"));
+    assert!(lines.contains("`subshell_*` tools"));
+    assert!(lines.contains("sandbox-local aliases"));
+
+    let malformed = PathBuf::from(r"\\wsl.localhost\Ubuntu");
+    let lines = render_scope_lines(&ScopeLines {
+        permission: Permission::Read,
+        cwd: &malformed,
+        roots: &[],
+        readable: None,
+        network: Network::Host,
+        shell_network: Network::Host,
+        directories: &directories,
+    });
+    assert!(lines.contains("not a valid WSL directory"), "{lines}");
+    assert!(lines.contains("execution is refused"), "{lines}");
+}
+
+/// A session's recorded WSL directory keeps one canonical spelling without consulting the UNC
+/// provider; a malformed WSL spelling is refused rather than treated as a native path.
+#[cfg(windows)]
+#[test]
+fn a_session_directory_canonicalizes_wsl_history_without_a_grant() {
+    let alias = Path::new(r"\\wsl$\Ubuntu\home\dev\project");
+    assert_eq!(
+        judge_session_directory(alias).expect("a WSL spelling"),
+        PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\project"),
+    );
+    assert!(
+        judge_session_directory(Path::new(r"\\wsl.localhost\Ubuntu")).is_err(),
+        "a WSL path must name a directory below its distribution root"
+    );
+}
+
 /// A follow-up holds a sub-agent to the directories its spawn named. A worker that writes a
 /// directory above its working directory can put a link where that one stood: the recorded scope
 /// is then refused, naming the field, the directory and where it leads now, where the acceptor

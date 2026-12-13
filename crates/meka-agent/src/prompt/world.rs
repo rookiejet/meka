@@ -349,7 +349,7 @@ pub(super) fn render_memory_section(
     let demoted: &[String] = overflow.map_or(&[], |overflow| overflow.demoted.as_slice());
     let standing: Vec<&MemoryIndexEntry> = memories
         .iter()
-        .filter(|entry| entry.inline_body.is_some() && !entry.expired)
+        .filter(|entry| entry.inline_body.is_some() && !entry.expired && entry.applies)
         .collect();
     let inlined: std::collections::HashSet<&str> =
         standing.iter().map(|entry| entry.name.as_str()).collect();
@@ -487,7 +487,7 @@ pub(super) fn render_memory_section(
 /// One index line: name, priority, age, deadline and description.
 fn index_line(entry: &MemoryIndexEntry, now: std::time::SystemTime) -> String {
     format!(
-        "- **{}** (p{}, {}{}): {}\n",
+        "- **{}** (p{}, {}{}{}): {}\n",
         entry.name,
         entry.priority,
         meka_base::memory::render_age(entry.created, now),
@@ -495,8 +495,23 @@ fn index_line(entry: &MemoryIndexEntry, now: std::time::SystemTime) -> String {
             Some(expires) => format!(", {}", meka_base::memory::render_expiry(expires, now)),
             None => String::new(),
         },
+        scope_note(entry),
         meka_base::entry::elide_description_for_index(&entry.description)
     )
+}
+
+/// `, scope <key>` for a target-specific memory, with whether the session is on that target;
+/// empty for a portable one. The raw key is sanitized before it reaches the model.
+fn scope_note(entry: &MemoryIndexEntry) -> String {
+    if entry.scope.is_empty() {
+        return String::new();
+    }
+    let scope = meka_base::memory::render_description_for_model(&entry.scope);
+    if entry.applies {
+        format!(", scope {scope}")
+    } else {
+        format!(", scope {scope} (not active here)")
+    }
 }
 
 /// The sentence the standing band opens with. It states the contract, because without it the
@@ -639,13 +654,14 @@ fn render_demoted_list(
 /// here would let a single memory spend the band on its description alone.
 fn standing_line(entry: &MemoryIndexEntry, now: std::time::SystemTime) -> String {
     format!(
-        "- **{}** ({}{}): {}\n",
+        "- **{}** ({}{}{}): {}\n",
         entry.name,
         meka_base::memory::render_age(entry.created, now),
         match entry.expires {
             Some(expires) => format!(", {}", meka_base::memory::render_expiry(expires, now)),
             None => String::new(),
         },
+        scope_note(entry),
         meka_base::entry::elide_description_for_index(&entry.description)
     )
 }
@@ -978,6 +994,14 @@ pub(super) fn render_world_state_diff(current: &WorldSnapshot, previous: &WorldS
         .inline_overflow
         .as_ref()
         .map_or(&[], |overflow| overflow.demoted.as_slice());
+    // Whether the last render put this entry's body in the window as standing rule text: the only
+    // kind of copy a retraction may claim.
+    let carried_before = |before: &MemoryIndexEntry| {
+        before.applies
+            && before.inline_body.is_some()
+            && !before.expired
+            && !demoted_before.contains(&before.name)
+    };
     // Name alongside line, so an entry the budget cuts can still be named rather than counted,
     // and the bytes the budget charges the entry for: its line without the body.
     let changed_memories: Vec<(String, String, usize)> = current
@@ -992,8 +1016,9 @@ pub(super) fn render_world_state_diff(current: &WorldSnapshot, previous: &WorldS
             // `inline_body` and `tags` are in the comparison because both are things the model was
             // told: an inline body is rendered in full, so editing one changes what is in
             // force, and the tag histogram is what stands in for everything the budget could not
-            // list. A field added to `MemoryIndexEntry` and left out here makes a pair of
-            // snapshots differ while rendering nothing, which
+            // list. `scope` and `applies` are there because a target can leave or return with the
+            // stored text untouched. A field added to `MemoryIndexEntry` and left out here makes a
+            // pair of snapshots differ while rendering nothing, which
             // `world_state_diff_never_advances_silently` exists to catch.
             previous_memories
                 .get(entry.name.as_str())
@@ -1006,6 +1031,8 @@ pub(super) fn render_world_state_diff(current: &WorldSnapshot, previous: &WorldS
                         || before.expires != entry.expires
                         || before.expired != entry.expired
                         || before.project != entry.project
+                        || before.scope != entry.scope
+                        || before.applies != entry.applies
                 })
         })
         // An expiry passing is announced on its own line below, as an expiry rather than an
@@ -1025,10 +1052,24 @@ pub(super) fn render_world_state_diff(current: &WorldSnapshot, previous: &WorldS
         // a tags-only edit emits a line byte-identical to the index entry already in context,
         // which is a change announcement carrying no change.
         .map(|entry| {
+            let before = previous_memories.get(entry.name.as_str());
+            // Reachability, not the scope string: the string is unchanged when a target goes out
+            // of reach, and that is precisely the case where the body it carried has to be
+            // retracted in words.
+            let scope_change = match before {
+                Some(before) if before.applies && !entry.applies => ScopeChange::Lost {
+                    supersedes_body: carried_before(before),
+                },
+                Some(before) if before.scope == entry.scope && !before.applies && entry.applies => {
+                    ScopeChange::Regained
+                }
+                _ => ScopeChange::None,
+            };
             let (line, counted) = memory_change_line(
                 entry,
                 !demoted_now.contains(&entry.name),
                 mark_global && entry.project.is_empty(),
+                scope_change,
                 current.read_at.into(),
             );
             (entry.name.clone(), line, counted)
@@ -1083,7 +1124,11 @@ pub(super) fn render_world_state_diff(current: &WorldSnapshot, previous: &WorldS
         .iter()
         .filter(|_| same_project)
         .filter(|entry| {
-            entry.inline_bytes() > 0
+            entry.applies
+                && entry.inline_bytes() > 0
+                && previous_memories
+                    .get(entry.name.as_str())
+                    .is_some_and(|before| before.applies && before.scope == entry.scope)
                 && demoted_before.contains(&entry.name)
                 && !demoted_now.contains(&entry.name)
                 && !changed_memories
@@ -1095,6 +1140,7 @@ pub(super) fn render_world_state_diff(current: &WorldSnapshot, previous: &WorldS
                 entry,
                 true,
                 mark_global && entry.project.is_empty(),
+                ScopeChange::None,
                 current.read_at.into(),
             );
             (entry.name.clone(), line, counted)
@@ -1318,23 +1364,34 @@ pub(super) fn join_names<'a>(names: impl Iterator<Item = &'a String>) -> String 
         .join(", ")
 }
 
-/// One memory's entry in a diff line: name, priority and description, then its tags and standing,
-/// and its whole body indented beneath when `with_body` and the band renders it. Also the bytes
-/// the diff's budget charges the entry for, which is the line without the body. The expiry is said
-/// against `now`, the snapshot's time, which is what settled `expired` and what its index line
-/// says it against.
+/// Whether a memory's target scope moved out of, back into, or stayed in this session's reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeChange {
+    /// Nothing about reachability moved.
+    None,
+    /// The scope was in force and is not any more. `supersedes_body` is whether the previous
+    /// render put the body in the window whole, which is the only thing the "copy above" clause
+    /// may claim.
+    Lost { supersedes_body: bool },
+    /// The same scope reaches this session again, after having been withheld.
+    Regained,
+}
+
+/// One memory's entry in a diff line: name, priority and description, then its tags, scope and
+/// standing, and its whole body indented beneath when `with_body` and the band renders it. Also
+/// the bytes the diff's budget charges the entry for, which is the line without the body. The
+/// expiry is said against `now`, the snapshot's time, which is what settled `expired` and what its
+/// index line says it against.
 ///
 /// The line carries what *changed*, not just that something did. A full `[Memory]` render only
 /// happens when there is no previous snapshot, so for the rest of a session this delta is the only
 /// channel: naming a rewritten inline memory without restating its body leaves the superseded
-/// directive as the only rule text in the window, and the model goes on following it. Tags are
-/// stated for the weaker version of the same reason: otherwise a tags-only edit emits a line
-/// byte-identical to the index entry already in context, which is a change announcement carrying
-/// no change.
+/// directive as the only rule text in the window, and the model goes on following it.
 fn memory_change_line(
     entry: &MemoryIndexEntry,
     with_body: bool,
     mark_global: bool,
+    scope_change: ScopeChange,
     now: std::time::SystemTime,
 ) -> (String, usize) {
     // Elided like every other rendered description: descriptions are deliberately unbounded at
@@ -1349,8 +1406,40 @@ fn memory_change_line(
     if !entry.tags.is_empty() {
         line.push_str(&format!(" [{}]", entry.tags.join(", ")));
     }
+    if !entry.scope.is_empty() {
+        line.push_str(&format!(
+            " [scope {}]",
+            meka_base::memory::render_description_for_model(&entry.scope)
+        ));
+    }
     if mark_global {
         line.push_str(" (global)");
+    }
+    match scope_change {
+        ScopeChange::None => {}
+        ScopeChange::Lost {
+            supersedes_body: true,
+        } => line.push_str(
+            " (no longer in force here: its scope names a target this session cannot reach, so \
+             the copy above is superseded)",
+        ),
+        ScopeChange::Lost {
+            supersedes_body: false,
+        } => line.push_str(
+            " (no longer in force here: its scope names a target this session cannot reach)",
+        ),
+        ScopeChange::Regained => {
+            if with_body && entry.inline_body.is_some() {
+                line.push_str(
+                    " (in force here again: its scope names a target this session can reach now)",
+                );
+            } else {
+                line.push_str(
+                    " (reachable here again: its scope names a target this session can reach \
+                     now; `memory_read` for its text)",
+                );
+            }
+        }
     }
     // Where the entry now stands: out of the index, past its date, or dated. A memory written as
     // expired is announced as such on the one line it gets.
@@ -1364,7 +1453,10 @@ fn memory_change_line(
         ));
     }
     let counted = line.len();
-    if with_body && let Some(body) = &entry.inline_body {
+    if with_body
+        && entry.applies
+        && let Some(body) = &entry.inline_body
+    {
         line.push_str(&format!("\n  {}", body.replace('\n', "\n  ")));
     }
     (line, counted)

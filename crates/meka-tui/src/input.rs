@@ -1263,7 +1263,8 @@ pub(crate) fn resolve_typed_path(directory: &Path, typed: &str) -> Result<PathBu
 }
 
 /// Where `/cd` moves a session whose working directory is `cwd`, in the one spelling every door
-/// records, or the failure to report.
+/// records, or the failure to report. A WSL share is kept in its canonical spelling; its runner
+/// admission is asked before the move commits.
 ///
 /// A bare `/cd` returns to the directory Meka was started in, where a shell's `cd` would go home.
 /// A resumed session opens in the directory it recorded, so "take me back to my shell" is the
@@ -1281,8 +1282,12 @@ pub(crate) fn handle_cd(
     } else {
         resolve_typed_path(cwd, target)?
     };
-    meka_base::workspace::accept_cwd(&resolved)
-        .map_err(|error| format!("Cannot change the working directory: {error}"))
+    meka_base::workspace::judge_session_directory(&resolved).map_err(|reason| {
+        format!(
+            "Cannot change the working directory: working directory '{}' {reason}",
+            resolved.display()
+        )
+    })
 }
 
 /// Rows `line` takes at `width` under the composer's wrap: a row breaks at a word boundary

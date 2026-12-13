@@ -870,6 +870,12 @@ fn an_import_takes_its_level_approvals_and_directories_from_the_installation() {
             }
             Ok(directory.to_path_buf())
         },
+        accept_session_directory: |directory| {
+            if directory.starts_with("/refused") {
+                return Err("is refused".to_string());
+            }
+            Ok(directory.to_path_buf())
+        },
         ..ImportInstallation::for_test()
     };
     use meka_base::permission::Permission;
@@ -914,6 +920,37 @@ fn an_import_takes_its_level_approvals_and_directories_from_the_installation() {
     assert_eq!(
         plan.records[3].cwd,
         Some(std::path::PathBuf::from("/taken"))
+    );
+}
+
+/// Portable history is not authority: a WSL spelling the archive recorded as the session's own
+/// directory is kept in its canonical form — the record of where the session worked, re-admitted
+/// at activation rather than granted here — while one recorded as a workspace root is dropped.
+#[cfg(windows)]
+#[test]
+fn an_import_keeps_a_wsl_working_directory_as_history_and_refuses_a_wsl_root() {
+    let archive = archive_of(&[serde_json::json!({
+        "working_directory": r"\\wsl$\Ubuntu\home\dev\project",
+        "additional_workspace_directories": [r"\\wsl.localhost\Ubuntu\home\dev\reference"],
+    })]);
+    let plan = plan_import(archive, ImportInstallation {
+        accept_directory: meka_base::workspace::judge_directory,
+        accept_session_directory: meka_base::workspace::judge_session_directory,
+        ..ImportInstallation::for_test()
+    })
+    .expect("plans");
+    let root = &plan.records[0];
+    assert_eq!(
+        root.cwd.as_deref(),
+        Some(std::path::Path::new(
+            r"\\wsl.localhost\Ubuntu\home\dev\project"
+        )),
+        "the recorded directory is kept, in the one spelling"
+    );
+    assert!(
+        root.additional_roots.is_empty(),
+        "a root is a grant; importing grants nothing: {:?}",
+        root.additional_roots
     );
 }
 
