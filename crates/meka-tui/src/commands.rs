@@ -174,6 +174,13 @@ pub(crate) async fn answer(command: SlashCommand, asking: Asking) -> Vec<Posted>
                 Err(error) => refused(&error, "/cd"),
             }
         }
+        SlashCommand::Shell(Some(name)) => match name.parse::<meka_base::config::SessionShell>() {
+            Ok(shell) => match session.set(SettingChange::Shell(shell)).await {
+                Ok(_) => vec![note(format!("Shell set to: {shell}"))],
+                Err(error) => refused(&error, "/shell"),
+            },
+            Err(error) => vec![Posted::Reply(error)],
+        },
         SlashCommand::Profile(Some(name)) => {
             match session.set(SettingChange::Profile(name.clone())).await {
                 Ok(_) => vec![note(format!("Profile set to: {name}"))],
@@ -322,6 +329,7 @@ pub(crate) async fn answer(command: SlashCommand, asking: Asking) -> Vec<Posted>
         SlashCommand::Exit
         | SlashCommand::Help
         | SlashCommand::Permission(_)
+        | SlashCommand::Shell(None)
         | SlashCommand::Approvals(_)
         | SlashCommand::Profile(None)
         | SlashCommand::Project(ProjectVerb::Picker)
@@ -581,6 +589,8 @@ pub(crate) enum SlashCommand {
         id: String,
     },
     Permission(Option<String>),
+    /// `/shell [name]`: pick the shell this session runs its commands in, or move it to one.
+    Shell(Option<String>),
     /// `/approvals [on|off]`: show or set whether calls above the level are submitted for
     /// approval.
     Approvals(Option<String>),
@@ -682,6 +692,8 @@ impl SlashCommand {
             SlashCommand::Exit => Answerer::Screen,
             SlashCommand::Help => Answerer::Screen,
             SlashCommand::Permission { .. } => Answerer::Screen,
+            SlashCommand::Shell(None) => Answerer::Screen,
+            SlashCommand::Shell(Some(_)) => Answerer::Host,
             SlashCommand::Approvals { .. } => Answerer::Screen,
             SlashCommand::Profile(None) => Answerer::Screen,
             SlashCommand::Profile(Some(_)) => Answerer::Host,
@@ -782,6 +794,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "schedule" => Some(parse_schedule_slash(argument.as_deref().unwrap_or(""))),
         "task" => Some(parse_task_slash(argument.as_deref().unwrap_or(""))),
         "permission" => Some(SlashCommand::Permission(argument)),
+        "shell" => Some(SlashCommand::Shell(argument)),
         "approvals" => Some(SlashCommand::Approvals(argument)),
         "profile" => Some(SlashCommand::Profile(argument)),
         "project" => Some(parse_project_slash(argument.as_deref().unwrap_or(""))),

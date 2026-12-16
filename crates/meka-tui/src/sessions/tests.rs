@@ -24,6 +24,7 @@ fn session(number: u128, title: &str, project: &str, minutes: i64) -> SessionRec
         settings: SessionSettings {
             level: meka_base::permission::Permission::Read,
             approvals: false,
+            shell: meka_base::config::SessionShell::Host,
             profile: "work".to_string(),
             project: (!project.is_empty()).then(|| project.to_string()),
             directory: PathBuf::from("/srv/notes"),
@@ -40,6 +41,7 @@ fn session(number: u128, title: &str, project: &str, minutes: i64) -> SessionRec
             cwd: Some(PathBuf::from("/srv/notes")),
             permission: None,
             approvals: false,
+            shell: meka_base::config::SessionShell::Host,
             profile: "work".to_string(),
             project: project.to_string(),
             capabilities_json: None,

@@ -429,6 +429,7 @@ impl Fixture {
         let stored = within(runtime.create(NewSession {
             level: Permission::Read,
             approvals,
+            shell: None,
             profile: None,
             project: None,
             directory: self.root.path().to_path_buf(),
@@ -800,6 +801,7 @@ async fn a_resumed_session_s_prompts_are_this_run_s_whatever_its_row_says() {
     let stored = within(runtime.create(NewSession {
         level: Permission::Read,
         approvals: false,
+        shell: None,
         profile: None,
         project: None,
         directory: fixture.root.path().to_path_buf(),

@@ -180,6 +180,7 @@ impl Fixture {
         within(self.runtime.create(NewSession {
             level,
             approvals: true,
+            shell: None,
             profile: None,
             project: None,
             directory: self.work(),
@@ -1201,6 +1202,7 @@ async fn the_options_say_the_session_s_settings_among_the_choices() {
     let mut settings = SessionSettings {
         level: Permission::Workspace,
         approvals: false,
+        shell: meka_base::config::SessionShell::Host,
         profile: "other".to_string(),
         project: None,
         directory: fixture.work(),

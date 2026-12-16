@@ -331,6 +331,28 @@ pub async fn publish_file(
     drive_publish(target, request, relative, bytes, stop).await
 }
 
+/// Overwrite one guest-native file with `bytes` on a native-shell session, admitted under the
+/// session's confinement instead of a grant: the native target carries none, so the runner
+/// resolves the destination beneath the session's working directory and refuses one outside the
+/// confinement's writable roots. The mode guarantee is the managed publish's own.
+pub async fn publish_file_native(
+    target: &Target,
+    working_directory: &str,
+    confinement: &subshell::NativeCommand,
+    relative: &[String],
+    bytes: &[u8],
+    permission: crate::permission::Permission,
+    stop: Option<process::Stop<'_>>,
+) -> Result<subshell::TransferEntry> {
+    let destination = subshell::ExportSource {
+        root: subshell::ExportRoot::Mounted(0),
+        relative: relative.to_vec(),
+    };
+    let request =
+        target.native_publish_request(working_directory, confinement, permission, &destination)?;
+    drive_publish(target, request, relative, bytes, stop).await
+}
+
 /// Launch one publish request and read the runner's report of what it wrote. The manifest line
 /// and the announced bytes follow the request on the lease pipe, in the frame shape a transfer
 /// answers with, so the runner reads and judges them before any byte could be written.

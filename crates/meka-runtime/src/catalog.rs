@@ -1011,6 +1011,31 @@ impl Catalog {
         self.require(id).await?;
         let profiles = self.runtime.profiles_for(id);
         let labels = changes.iter().all(SettingChange::is_label);
+        // Asked of the row's own columns, as a resident session asks it of its row: the settings
+        // read from a row give one that records no level the level it would run at.
+        let before = session_row(store, id).await?;
+        // A directory in the batch settles the shell before its admission is asked, as a
+        // resident change does: an explicitly asked shell stands, a WSL directory keeps a WSL
+        // shell, a native directory takes the host shell.
+        let settled_shell = {
+            let asked = changes.iter().rev().find_map(|change| match change {
+                SettingChange::Shell(shell) => Some(*shell),
+                _ => None,
+            });
+            let directory = changes.iter().rev().find_map(|change| match change {
+                SettingChange::Directory(directory) => Some(directory.clone()),
+                _ => None,
+            });
+            match directory {
+                Some(directory) => match crate::assembly::canonical_directory(&directory) {
+                    Ok(spelling) => {
+                        crate::assembly::shell_for_directory(&spelling, before.shell, asked)
+                    }
+                    Err(_) => asked.unwrap_or(before.shell),
+                },
+                None => asked.unwrap_or(before.shell),
+            }
+        };
         let mut checked = Vec::with_capacity(changes.len());
         for change in changes {
             checked.push(
@@ -1021,16 +1046,37 @@ impl Catalog {
                     config: config.as_ref(),
                     store,
                     session: Some(id),
+                    settled_shell,
+                    directory: before.cwd.clone().unwrap_or_default(),
                 })
                 .await?,
             );
         }
+        // A directory in the batch settles the shell with it, as a resident change does: the
+        // row's recorded shell is the current one here.
+        {
+            let asked = checked.iter().rev().find_map(|checked| match checked {
+                Checked::Shell(shell) => Some(*shell),
+                _ => None,
+            });
+            let inferred = checked.iter().rev().find_map(|checked| match checked {
+                Checked::Directory(directory) => Some(crate::assembly::shell_for_directory(
+                    directory,
+                    before.shell,
+                    asked,
+                )),
+                _ => None,
+            });
+            if let Some(shell) = inferred
+                && asked.is_none()
+                && shell != before.shell
+            {
+                checked.push(Checked::Shell(shell));
+            }
+        }
         if !labels {
             claim.hold(lock_dormant(store, id).await?);
         }
-        // Asked of the row's own columns, as a resident session asks it of its row: the settings
-        // read from a row give one that records no level the level it would run at.
-        let before = session_row(store, id).await?;
         let changes = !Checked::recorded_all(&checked, &before);
         if changes {
             store

@@ -746,6 +746,115 @@ fn validate_shape_refuses_a_bad_identity_or_windows_path() {
     assert!(good.validate_shape().is_ok());
 }
 
+/// A native confinement root is judged as guest text, so a POSIX root validates on a Windows
+/// host, where the host's own absolute-path rule would refuse it for carrying no drive prefix.
+/// A relative root, a `..` climb, a `.` step, an empty component and a Windows spelling all
+/// refuse, on every host.
+#[test]
+fn a_native_confinement_root_is_judged_as_guest_text() {
+    let command = |writable: &[&str]| NativeCommand {
+        backend: None,
+        writable: writable.iter().map(PathBuf::from).collect(),
+        readable: None,
+    };
+    assert!(
+        command(&["/home/dev/project"]).validate().is_ok(),
+        "a normalized guest path is a root on every host"
+    );
+    assert!(
+        command(&["/"]).validate().is_err(),
+        "the guest root itself has no normalized spelling: its split yields an empty component"
+    );
+    assert!(
+        command(&["/home/dev/project"]).validate().is_ok_and(|()| {
+            NativeCommand {
+                backend: None,
+                writable: Vec::new(),
+                readable: Some(vec![PathBuf::from("/home/dev/project")]),
+            }
+            .validate()
+            .is_ok()
+        }),
+        "a readable root is judged the same way"
+    );
+    for root in [
+        "home/dev",
+        "/home/../etc",
+        "/home/./dev",
+        "/home//dev",
+        r"C:\work",
+    ] {
+        assert!(
+            command(&[root]).validate().is_err(),
+            "{root:?} is no guest root"
+        );
+    }
+}
+
+/// The host's Windows `Path` travels only on the native request at `unrestricted`: that is
+/// the level whose command may reach Windows executables at all, so it is the one that may
+/// carry the directories they resolve through. A confined native request and every managed
+/// request refuse it, and the value itself is bounded before it travels.
+#[test]
+fn a_windows_path_rides_only_on_an_unrestricted_native_request() {
+    let native = |access| Request {
+        version: VERSION,
+        op: new_op(),
+        access,
+        network: crate::network::Network::Host,
+        working_directory: MountRoot::Guest("/home/dev/project".into()),
+        workspace: Vec::new(),
+        readable: Vec::new(),
+        timeout_ms: 1000,
+        script: "pwd".into(),
+        scratch: None,
+        transfer: None,
+        admit: false,
+        native: Some(NativeCommand {
+            backend: None,
+            writable: Vec::new(),
+            readable: None,
+        }),
+        windows_path: Some(r"C:\Windows\system32;C:\Windows".into()),
+    };
+    assert!(
+        native(Permission::Unrestricted).validate().is_ok(),
+        "the unconfined native command carries the appended directories"
+    );
+    assert!(
+        native(Permission::Workspace).validate().is_err(),
+        "a confined native command never resolves Windows executables"
+    );
+    assert!(
+        native(Permission::Read).validate().is_err(),
+        "nor does a read-only one"
+    );
+    let mut managed = native(Permission::Unrestricted);
+    managed.native = None;
+    managed.access = Permission::Workspace;
+    assert!(
+        managed.validate().is_err(),
+        "a managed request never carries it, at any level it may run at"
+    );
+    let mut oversized = native(Permission::Unrestricted);
+    oversized.windows_path = Some("C:\\x".repeat(MAX_WINDOWS_PATH_BYTES));
+    assert!(
+        oversized.validate().is_err(),
+        "a Path past the wire bound is refused, not truncated"
+    );
+    let mut crowded = native(Permission::Unrestricted);
+    crowded.windows_path = Some(
+        (0..=MAX_WINDOWS_PATH_ENTRIES)
+            .map(|index| format!(r"C:\dir{index}"))
+            .collect::<Vec<_>>()
+            .join(";"),
+    );
+    assert!(
+        crowded.validate().is_err(),
+        "entries past the wire bound refuse the path as a whole"
+    );
+}
+
 /// A mask covers its own path and everything beneath it, matched the way Windows names a
 /// tree, and nothing beside, above or merely adjacent to it.
 #[test]
@@ -830,6 +939,8 @@ fn transfer_request(transfer: Transfer, scratch: Option<Scratch>, script: &str) 
         scratch,
         transfer: Some(transfer),
         admit: false,
+        native: None,
+        windows_path: None,
     }
 }
 

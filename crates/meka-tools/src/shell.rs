@@ -283,6 +283,8 @@ pub fn unsandboxed_for_test(site: crate::session::ToolSite) -> Arc<dyn Tool> {
         windows_grants: Arc::new(meka_base::sandbox::windows::WindowsGrants::default()),
         #[cfg(windows)]
         wsl_target: None,
+        #[cfg(windows)]
+        native_wsl: None,
         ssh_targets: std::collections::BTreeMap::new(),
         scope: meka_base::workspace::WriteScope::unconfined(),
         sandbox_capability: meka_base::sandbox::SandboxCapability::Unavailable,
@@ -302,6 +304,12 @@ pub(crate) struct ExecuteCommandTool {
     /// call, never a general-purpose endpoint. `None` keeps the native shell only.
     #[cfg(windows)]
     pub(crate) wsl_target: Option<Arc<meka_base::subshell::Target>>,
+    /// The native WSL target this session's shell runs in, when the session is on the `wsl`
+    /// shell. Unlike the managed target it carries no directory grants: the distro's own
+    /// filesystem at real paths is the scope, confined by the guest's backends from the
+    /// session's resolved confinement, translated root by root.
+    #[cfg(windows)]
+    pub(crate) native_wsl: Option<Arc<meka_base::subshell::Target>>,
     /// Named SSH targets this shell may reach, when configured. The SSH transport requires
     /// `unrestricted`.
     pub(crate) ssh_targets: std::collections::BTreeMap<String, Arc<meka_base::subshell::SshTarget>>,
@@ -454,11 +462,16 @@ impl Tool for ExecuteCommandTool {
             name: "shell_execute".to_string(),
             description: {
                 #[cfg(windows)]
+                let native_wsl = self.native_wsl.is_some()
+                    || self.site.shell.get() == meka_base::config::SessionShell::Wsl;
+                #[cfg(windows)]
                 let wsl_note = if self.wsl_target.is_some() {
                     " With `wsl`, the command runs in the managed WSL target instead of the native shell."
                 } else {
                     ""
                 };
+                #[cfg(not(windows))]
+                let native_wsl = false;
                 #[cfg(not(windows))]
                 let wsl_note = "";
                 format!(
@@ -466,7 +479,9 @@ impl Tool for ExecuteCommandTool {
                      persist between calls. At restricted levels a suitable sandbox is required. \
                      Background execution keeps `timeout_ms` unchanged. A command that prints more \
                      than {} is stopped.{}",
-                    if cfg!(windows) {
+                    if native_wsl {
+                        "Run a POSIX shell command via `sh -c` in the session's WSL distribution. Use POSIX quoting."
+                    } else if cfg!(windows) {
                         "Run PowerShell syntax via `powershell.exe -Command`. Do not nest another `powershell -Command`."
                     } else {
                         "Run a POSIX shell command via `sh -c`. Use POSIX quoting."
@@ -494,7 +509,8 @@ impl Tool for ExecuteCommandTool {
         // backend can run: the dispatcher's gate must let the call reach `refusal_at_level`, which
         // judges the route it names and refuses a native command that has nothing to confine it.
         #[cfg(windows)]
-        let routed = self.wsl_target.is_some() || !self.ssh_targets.is_empty();
+        let routed =
+            self.wsl_target.is_some() || self.native_wsl.is_some() || !self.ssh_targets.is_empty();
         #[cfg(not(windows))]
         let routed = !self.ssh_targets.is_empty();
         if native || routed {
@@ -517,6 +533,16 @@ impl Tool for ExecuteCommandTool {
             Err(error) => return Some(ToolOutput::from_error(&error)),
             Ok(Some(route)) => return self.route_refusal(level, route),
             Ok(None) => {}
+        }
+        // A session on the native WSL shell runs there whatever route the host shell would
+        // take: its confinement is resolved in guest spelling, and admitting it only asks
+        // whether the guest has a backend for the level, which the spawn answers. The host's
+        // own backend (or its absence) never gates it.
+        #[cfg(windows)]
+        if self.native_wsl.is_some() {
+            return self
+                .native_refusal(level)
+                .map(|error| ToolOutput::from_error(&error));
         }
         let confinement = meka_base::sandbox::Confinement::resolve(
             self.sandbox_enabled,
@@ -576,6 +602,10 @@ impl crate::Detachable for ExecuteCommandTool {
                 return self.start_ssh(command, timeout, &serde_json::Value::Object(ssh.clone()));
             }
             None => {}
+        }
+        #[cfg(windows)]
+        if self.native_wsl.is_some() {
+            return self.start_native_wsl(command, timeout);
         }
         let permission = self.site.permission.get();
         // Three states, resolved once: the run asks the `Confinement` rather than re-deriving "is

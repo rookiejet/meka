@@ -2052,6 +2052,7 @@ impl ToolRegistry {
         core: &CoreMaterials,
         site: crate::session::ToolSite,
         #[cfg(windows)] wsl_target: Option<Arc<meka_base::subshell::Target>>,
+        #[cfg(windows)] native_wsl: Option<Arc<meka_base::subshell::Target>>,
         ssh_targets: std::collections::BTreeMap<String, Arc<meka_base::subshell::SshTarget>>,
     ) -> Result<()> {
         *meka_base::sync::write(&self.command_routes) = Self::derived_command_routes(
@@ -2100,6 +2101,8 @@ impl ToolRegistry {
         self.register_builtin(Arc::new(shell::ExecuteCommandTool {
             #[cfg(windows)]
             wsl_target,
+            #[cfg(windows)]
+            native_wsl,
             ssh_targets,
             scope: write_scope,
             #[cfg(windows)]
@@ -2528,6 +2531,7 @@ impl ToolRegistry {
         core: &CoreMaterials,
         site: crate::session::ToolSite,
         wsl_target: Option<Arc<meka_base::subshell::Target>>,
+        native_wsl: Option<Arc<meka_base::subshell::Target>>,
         ssh_targets: std::collections::BTreeMap<String, Arc<meka_base::subshell::SshTarget>>,
     ) {
         *meka_base::sync::write(&self.command_routes) =
@@ -2537,6 +2541,7 @@ impl ToolRegistry {
         }
         self.replace_builtin(Arc::new(shell::ExecuteCommandTool {
             wsl_target: wsl_target.clone(),
+            native_wsl,
             ssh_targets,
             scope: self.write_scope_or_deny_all(&core.directories),
             windows_grants: Arc::clone(meka_base::sandbox::windows::process_grants()),
@@ -2590,6 +2595,8 @@ impl ToolRegistry {
             cells.site(),
             #[cfg(windows)]
             cells.wsl.get(),
+            #[cfg(windows)]
+            cells.native_wsl.get(),
             cells.ssh_targets.clone(),
         )?;
         #[cfg(windows)]
@@ -2688,6 +2695,8 @@ impl ToolRegistry {
             site,
             #[cfg(windows)]
             None,
+            #[cfg(windows)]
+            None,
             std::collections::BTreeMap::new(),
         )?;
         Ok(registry)
@@ -2721,6 +2730,8 @@ impl ToolRegistry {
             cells.site(),
             #[cfg(windows)]
             cells.wsl.get(),
+            #[cfg(windows)]
+            cells.native_wsl.get(),
             cells.ssh_targets.clone(),
         )?;
         #[cfg(windows)]

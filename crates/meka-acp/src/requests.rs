@@ -218,6 +218,9 @@ async fn new_session(
     let creating = host.runtime.create(NewSession {
         level: levels.default,
         approvals: levels.approvals,
+        // The editor names no shell: the runtime settles it from the directory, so a WSL
+        // directory opens on the `wsl` shell.
+        shell: None,
         profile: None,
         project: None,
         directory: cwd.clone(),

@@ -2228,6 +2228,7 @@ async fn a_fork_keeps_the_title_and_starts_unpinned_and_an_import_restores_both(
                 cwd: None,
                 permission: meka_base::permission::Permission::Read,
                 approvals: false,
+                shell: meka_base::config::SessionShell::Host,
                 capabilities_json: None,
                 additional_roots: Vec::new(),
                 subagent_spec_json: None,
@@ -3261,6 +3262,9 @@ async fn fork_copies_every_session_column() {
         "incomplete",
         // Copied by a fork: the copy holds the conversation that called them.
         "tools_used",
+        // Copied by a fork: the copy runs the command the source ran on, host, native WSL or
+        // bounded runner alike, unless the fork's own directory settles another shell.
+        "shell",
     ]);
 }
 
@@ -3281,6 +3285,7 @@ async fn import_writes_the_sessions_profile() {
                 cwd: None,
                 permission: meka_base::permission::Permission::Read,
                 approvals: false,
+                shell: meka_base::config::SessionShell::Host,
                 capabilities_json: None,
                 additional_roots: Vec::new(),
                 subagent_spec_json: None,
@@ -3380,6 +3385,7 @@ async fn a_session_is_not_created_on_a_project_the_store_lacks() {
             None,
             "read".to_string(),
             false,
+            "host".to_string(),
             None,
             None,
             "profile",
@@ -3488,6 +3494,7 @@ async fn moving_a_session_atomically_rewrites_its_profile() {
         .update_session(created, SessionPatch {
             permission: Some(meka_base::permission::Permission::Workspace),
             approvals: Some(true),
+            shell: None,
             cwd: Some(PathBuf::from("/work/new")),
             profile: Some("beta".to_string()),
             project: None,
@@ -4640,6 +4647,7 @@ async fn a_session_is_locked_before_its_row_is_written() {
             None,
             "read".to_string(),
             false,
+            "host".to_string(),
             None,
             None,
             "test-profile".to_string(),
@@ -4892,6 +4900,7 @@ async fn an_import_claims_its_roots_before_their_rows_and_lets_go_after() {
         cwd: None,
         permission: meka_base::permission::Permission::Read,
         approvals: false,
+        shell: meka_base::config::SessionShell::Host,
         capabilities_json: None,
         additional_roots: Vec::new(),
         subagent_spec_json: parent.map(|_| "{\"tools\":[]}".to_string()),
@@ -4949,6 +4958,7 @@ async fn an_import_refused_while_encoding_leaves_no_claim_behind() {
                 cwd: None,
                 permission: meka_base::permission::Permission::Read,
                 approvals: false,
+                shell: meka_base::config::SessionShell::Host,
                 capabilities_json: None,
                 additional_roots: vec![PathBuf::from(std::ffi::OsStr::from_bytes(
                     b"/not-\xffutf8",
@@ -5048,6 +5058,7 @@ async fn a_session_touched_since_it_was_listed_survives_the_retention_delete() {
             None,
             "read".to_string(),
             false,
+            "host".to_string(),
             None,
             None,
             "test-profile".to_string(),
@@ -6429,6 +6440,7 @@ async fn an_archive_referencing_a_blob_nobody_holds_is_refused_before_any_write(
         cwd: None,
         permission: meka_base::permission::Permission::Read,
         approvals: false,
+        shell: meka_base::config::SessionShell::Host,
         capabilities_json: None,
         additional_roots: Vec::new(),
         subagent_spec_json: None,

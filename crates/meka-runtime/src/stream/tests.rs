@@ -339,6 +339,7 @@ async fn a_root_s_tee_shares_its_kinds_once_each_in_order_and_nothing_else() {
     let settings = SessionSettings {
         level: Permission::Read,
         approvals: false,
+        shell: meka_base::config::SessionShell::Host,
         profile: "test-profile".to_string(),
         project: None,
         directory: std::path::PathBuf::from("/"),

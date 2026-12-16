@@ -17,7 +17,8 @@ use crate::permission::Permission;
 /// READY/permit/ACK command handshake with its operation identifier, typed export sources,
 /// the shared budget table, mount roots that carry the file identity the guest verifies, the
 /// typed directory-admission request, the typed runner-side copy, the guest-native publish,
-/// and the permission mode every transfer entry carries, and anything that changes
+/// the permission mode every transfer entry carries, the native shell itself, and the Windows
+/// `Path` an unrestricted native request appends, and anything that changes
 /// what a request may carry. There is no legacy fallback: an installed runner that speaks any
 /// other version is refused before a request is written, never trusted to mix shapes with this
 /// one, so a provisioned runner that predates a change fails closed rather than executing under
@@ -102,6 +103,11 @@ pub(crate) fn parse_permit(line: &[u8]) -> Option<Duration> {
 }
 
 pub const REQUEST_BYTES: usize = 128 * crate::text::KIB;
+/// The most bytes one Windows `Path` value may take on the wire: a real one is a few KiB, and
+/// anything larger is not a path the host meant to hand a guest.
+pub const MAX_WINDOWS_PATH_BYTES: usize = 8 * crate::text::KIB;
+/// The most entries one Windows `Path` value may carry on the wire.
+pub const MAX_WINDOWS_PATH_ENTRIES: usize = 128;
 pub const MAX_ROOTS: usize = 32;
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const SCRIPT_BYTES: usize = 64 * crate::text::KIB;
@@ -1441,6 +1447,69 @@ pub struct Request {
     /// nothing else rides the request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub admit: bool,
+    /// Set on a native-shell request: the command runs in the distribution's own namespace,
+    /// confined by one of the Linux sandbox backends at its real paths, instead of in the
+    /// bounded runner scope the mounts above describe. The working directory is then the
+    /// command's guest directory, the workspace and readable mounts ride empty, and the
+    /// confinement below carries the writable and readable roots in guest spelling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeCommand>,
+    /// The host's expanded Windows `Path`, in Windows spelling (`;`-joined), carried only on a
+    /// native-shell request at `unrestricted` access: the guest translates each entry through
+    /// its own drive mounts and appends the result to the command's `PATH`, so Windows
+    /// executables resolve by name the way they do in a standard WSL shell. Every other
+    /// request omits it, and the guest refuses it anywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_path: Option<String>,
+}
+
+/// How one native-shell command is confined inside the distribution: the Linux sandbox
+/// backend it runs under (`None` lets the guest pick, as a native Linux host picks) and the
+/// roots it may write and read beneath, in guest spelling. Neither list is a grant list: the
+/// filesystem itself is the scope, and `readable: None` reads everywhere the backend can
+/// reach, as it does on a native host.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCommand {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<crate::shell::NativeBackend>,
+    pub writable: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readable: Option<Vec<PathBuf>>,
+}
+
+impl NativeCommand {
+    /// Whether the shape is one a native request may carry: a Linux backend or none, writable
+    /// roots inside the readable boundary when reads are confined, and every root a normalized
+    /// absolute guest path, judged as guest text ([`is_normalized_guest_path`]) rather than by
+    /// the host's path rules. A root the backend cannot hold is the guest's to refuse at spawn,
+    /// not the wire's to guess at here.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(backend) = self.backend {
+            ensure!(
+                matches!(
+                    backend,
+                    crate::shell::NativeBackend::Bubblewrap
+                        | crate::shell::NativeBackend::BubblewrapLandlock
+                        | crate::shell::NativeBackend::Landlock
+                ),
+                "a native WSL shell runs under a Linux sandbox backend, not '{backend}'"
+            );
+        }
+        ensure!(
+            self.writable.len() + self.readable.as_ref().map_or(0, Vec::len) < MAX_ROOTS,
+            "too many native confinement roots"
+        );
+        for root in self.writable.iter().chain(self.readable.iter().flatten()) {
+            // Guest spelling, judged as guest text: a POSIX path is not absolute by the host's
+            // rules on Windows, where `/home/mazen` carries no drive or root prefix.
+            ensure!(
+                is_normalized_guest_path(&root.to_string_lossy()),
+                "a native confinement root must be an absolute guest path: {root:?}"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Request {
@@ -1455,10 +1524,61 @@ impl Request {
             "invalid subshell operation identifier: {:?}",
             self.op
         );
+        // A managed request runs at `read` or `workspace`: its mounts are its boundary, and an
+        // `unrestricted` access would widen nothing the mounts do not already grant. A native
+        // request may also carry `unrestricted`, the one level whose confinement is none; the
+        // guest enforces that reading, and no other door lowers it.
+        let native = self.native.is_some();
         ensure!(
-            matches!(self.access, Permission::Read | Permission::Workspace),
+            matches!(self.access, Permission::Read | Permission::Workspace)
+                || (native && matches!(self.access, Permission::Unrestricted)),
             "subshell access must be read or workspace"
         );
+        if let Some(native) = &self.native {
+            native.validate()?;
+            // A native publish is the one transfer a native request may carry: it runs no
+            // command, and the runner admits its destination under the confinement below
+            // instead of the managed grants it has none of. Every other transfer, and every
+            // scratch workspace, stays a managed shape.
+            ensure!(
+                !self.admit
+                    && self.scratch.is_none()
+                    && matches!(&self.transfer, None | Some(Transfer::Publish { .. })),
+                "a native-shell request carries no admission, transfer or scratch workspace"
+            );
+            ensure!(
+                self.workspace.is_empty() && self.readable.is_empty(),
+                "a native-shell request carries no mounts"
+            );
+            ensure!(
+                matches!(self.working_directory, MountRoot::Guest(_)),
+                "a native-shell request runs in a guest directory"
+            );
+        }
+        // The Windows `Path` a native request may carry is the interop append: only an
+        // unconfined native command resolves Windows executables by name, so only it may name
+        // them. Appended Windows directories are executable scope, and a confined command
+        // reaching them would run a program the confinement never admitted.
+        if let Some(windows_path) = &self.windows_path {
+            ensure!(
+                native && matches!(self.access, Permission::Unrestricted),
+                "a Windows Path rides only on an unrestricted native-shell request"
+            );
+            ensure!(
+                !windows_path.is_empty()
+                    && windows_path.len() <= MAX_WINDOWS_PATH_BYTES
+                    && !windows_path.chars().any(char::is_control),
+                "invalid Windows Path on the wire"
+            );
+            ensure!(
+                windows_path
+                    .split(';')
+                    .filter(|entry| !entry.is_empty())
+                    .count()
+                    <= MAX_WINDOWS_PATH_ENTRIES,
+                "too many entries in the Windows Path on the wire"
+            );
+        }
         // The guest holds `network` as `host` or `none` only: `remote` is narrowed to `none` by
         // the host that built the request, and a request naming it is refused rather than run.
         ensure!(
@@ -1514,9 +1634,13 @@ impl Request {
                     matches!(self.working_directory, MountRoot::Guest(_)),
                     "a transfer request runs in a guest directory"
                 );
+                // A native publish runs at the session's own level: below `workspace` the
+                // confinement's writable roots are empty, so the runner refuses the write
+                // there; at `unrestricted` there is no confinement to refuse it with.
                 ensure!(
                     self.access == Permission::Workspace
-                        || matches!(transfer, Transfer::RemoveScratch),
+                        || matches!(transfer, Transfer::RemoveScratch)
+                        || (self.native.is_some() && matches!(transfer, Transfer::Publish { .. })),
                     "a transfer requires workspace access"
                 );
                 transfer.validate(self.scratch.as_ref())?;
@@ -1577,6 +1701,56 @@ impl Request {
     }
 }
 
+/// The host's Windows `Path`, expanded once here and carried to the guest in Windows spelling:
+/// `None` where there is no host value to carry (a missing or empty variable, or an expansion
+/// that does not fit the wire bound), so an unrestricted native command either gains the
+/// standard WSL shell's appended Windows directories or runs exactly as it did before the
+/// append existed. The expansion goes through the operating system's own, so a `%SystemRoot%`
+/// in the value is the directory the host process itself would resolve.
+#[cfg(windows)]
+fn host_windows_path() -> Option<String> {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    use windows_sys::Win32::System::Environment::{
+        ExpandEnvironmentStringsW, GetEnvironmentVariableW,
+    };
+
+    let name: Vec<u16> = "Path\0".encode_utf16().collect();
+    // SAFETY: `name` is NUL-terminated and stays alive for the call.
+    let required = unsafe { GetEnvironmentVariableW(name.as_ptr(), std::ptr::null_mut(), 0) };
+    if required == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; required as usize];
+    // SAFETY: the buffer holds `required` wide characters, the count the query announced.
+    let written = unsafe { GetEnvironmentVariableW(name.as_ptr(), buffer.as_mut_ptr(), required) };
+    if written == 0 || written >= required {
+        return None;
+    }
+    buffer.truncate(written as usize);
+    // SAFETY: `buffer` holds the variable's characters without the terminator.
+    let expanded = unsafe { ExpandEnvironmentStringsW(buffer.as_ptr(), std::ptr::null_mut(), 0) };
+    if expanded == 0 {
+        return None;
+    }
+    let mut result = vec![0u16; expanded as usize];
+    // SAFETY: `result` holds `expanded` wide characters and `buffer` stays alive for the call.
+    let written =
+        unsafe { ExpandEnvironmentStringsW(buffer.as_ptr(), result.as_mut_ptr(), expanded) };
+    if written == 0 || written > expanded {
+        return None;
+    }
+    result.truncate((written - 1) as usize);
+    let value = std::ffi::OsString::from_wide(&result)
+        .to_string_lossy()
+        .into_owned();
+    (!value.is_empty()
+        && value.len() <= MAX_WINDOWS_PATH_BYTES
+        && !value.chars().any(char::is_control)
+        && value.split(';').filter(|entry| !entry.is_empty()).count() <= MAX_WINDOWS_PATH_ENTRIES)
+        .then_some(value)
+}
+
 /// The operator's per-invocation guest grants. No native Windows path participates in this scope.
 #[cfg(windows)]
 #[derive(Debug)]
@@ -1586,6 +1760,10 @@ pub struct Target {
     workspace: Vec<String>,
     readable: Vec<String>,
     directories: crate::paths::Directories,
+    /// The backend a native shell on this target runs under, from
+    /// `[shell.wsl].sandbox_backend`; `None` lets the guest pick. Only a native target
+    /// carries one: the managed scope's confinement is the runner's own.
+    sandbox_backend: Option<crate::shell::NativeBackend>,
 }
 
 #[cfg(windows)]
@@ -1933,7 +2111,21 @@ impl Target {
                 .map(|root| root.guest_path().to_owned())
                 .collect(),
             directories: directories.clone(),
+            sandbox_backend: None,
         })
+    }
+
+    /// The backend a native shell on this target runs under, when one is pinned.
+    pub fn sandbox_backend(&self) -> Option<crate::shell::NativeBackend> {
+        self.sandbox_backend
+    }
+
+    /// Pin the backend a native shell on this target runs under. The managed target never
+    /// carries one; this is the native target's form, built from the same grants check with
+    /// none of them.
+    pub fn with_sandbox_backend(mut self, backend: Option<crate::shell::NativeBackend>) -> Self {
+        self.sandbox_backend = backend;
+        self
     }
 
     /// What the guest holds for a session's network setting: `host` stays `host`; `remote` and
@@ -2019,9 +2211,62 @@ impl Target {
             }),
             transfer,
             admit: false,
+            native: None,
+            windows_path: None,
         };
         request.validate()?;
         Ok((request, identities))
+    }
+
+    /// The wire request for one native-shell command: the distribution's own filesystem at
+    /// real paths under `confinement`, in `working_directory` (a guest path). No grant list
+    /// bounds it: the confinement's roots are the writable and readable sets, already
+    /// translated into guest spelling by the caller, and a root outside the distribution is
+    /// the guest's to refuse at spawn. The backend pinned in `[shell.wsl].sandbox_backend`
+    /// rides along; `None` lets the guest pick.
+    pub fn native_request(
+        &self,
+        working_directory: &str,
+        confinement: &NativeCommand,
+        permission: Permission,
+        network: crate::network::Network,
+        timeout_ms: u64,
+        command: String,
+    ) -> Result<Request> {
+        ensure!(
+            Permission::Read.is_within(permission),
+            "a native WSL shell requires at least `read` permission"
+        );
+        let request = Request {
+            version: VERSION,
+            op: new_op(),
+            // `unrestricted` rides through as the unconfined marker the guest enforces;
+            // below it the confinement's roots are the boundary and the access only states
+            // the level the session admitted the command at.
+            access: permission,
+            network,
+            working_directory: MountRoot::Guest(PathBuf::from(working_directory)),
+            workspace: Vec::new(),
+            readable: Vec::new(),
+            timeout_ms,
+            script: command,
+            scratch: None,
+            transfer: None,
+            admit: false,
+            native: Some(NativeCommand {
+                backend: self.sandbox_backend,
+                ..confinement.clone()
+            }),
+            // The host's Windows `Path`, expanded on the host and carried in Windows spelling:
+            // the guest renders it through its own mount table. Only the level whose
+            // confinement is none reaches Windows executables at all, so only it carries the
+            // value; below it the request omits it and validation would refuse it.
+            windows_path: (permission == Permission::Unrestricted)
+                .then(host_windows_path)
+                .flatten(),
+        };
+        request.validate()?;
+        Ok(request)
     }
 
     /// The narrow directory-admission request for one candidate grant: the guest runs the
@@ -2047,6 +2292,8 @@ impl Target {
             scratch: None,
             transfer: None,
             admit: true,
+            native: None,
+            windows_path: None,
         };
         request.validate()?;
         Ok(request)
@@ -2080,6 +2327,12 @@ impl Target {
             destination.root == ExportRoot::Mounted(0),
             "a publish destination rides the request's working directory"
         );
+        // A native target carries no grants, so it cannot take this shape: its publish rides
+        // `native_publish_request` instead, admitted under the session's confinement.
+        ensure!(
+            !self.workspace.is_empty(),
+            "a managed publish requires a workspace grant; a native target publishes otherwise"
+        );
         let request = Request {
             version: VERSION,
             op: new_op(),
@@ -2096,9 +2349,70 @@ impl Target {
                 destination: destination.clone(),
             }),
             admit: false,
+            native: None,
+            windows_path: None,
         };
         request.validate()?;
         Ok(request)
+    }
+
+    /// The wire request for one publish on a native-shell session: the destination beneath the
+    /// session's own working directory, at the session's level, with the confinement's roots
+    /// translated into guest spelling by the caller. The native target carries no grants — the
+    /// native shell reaches the distribution at real paths — so the write is admitted under
+    /// that confinement instead: the runner resolves the destination beneath the working
+    /// directory it opened itself and refuses one outside the writable roots. The bytes follow
+    /// the request on the lease pipe exactly as a managed publish's do.
+    pub fn native_publish_request(
+        &self,
+        working_directory: &str,
+        confinement: &NativeCommand,
+        permission: Permission,
+        destination: &ExportSource,
+    ) -> Result<Request> {
+        ensure!(
+            Permission::Read.is_within(permission),
+            "a native publish requires at least `read` permission"
+        );
+        destination.validate()?;
+        ensure!(
+            !destination.relative.is_empty(),
+            "a publish destination names one file beneath its root"
+        );
+        ensure!(
+            destination.root == ExportRoot::Mounted(0),
+            "a publish destination rides the request's working directory"
+        );
+        let request = Request {
+            version: VERSION,
+            op: new_op(),
+            access: permission,
+            // A publish runs no command and opens no network.
+            network: crate::network::Network::None,
+            working_directory: MountRoot::Guest(PathBuf::from(working_directory)),
+            workspace: Vec::new(),
+            readable: Vec::new(),
+            timeout_ms: TRANSFER_TIMEOUT.as_millis() as u64,
+            script: String::new(),
+            scratch: None,
+            transfer: Some(Transfer::Publish {
+                destination: destination.clone(),
+            }),
+            admit: false,
+            native: Some(NativeCommand {
+                backend: self.sandbox_backend,
+                ..confinement.clone()
+            }),
+            windows_path: None,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+
+    /// The workspace grants this target admits writes under, in guest spelling: what a
+    /// guest-native file write asks to find the one grant a destination lives beneath.
+    pub fn workspace_grants(&self) -> &[String] {
+        &self.workspace
     }
 
     /// Admit the mounts a scratch call adds on top of its own workspace. The staged copy is the

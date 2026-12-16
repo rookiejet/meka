@@ -209,6 +209,9 @@ pub fn inbox_retry_ceiling(serve: Option<&meka_base::config::ServeConfig>) -> Du
 pub struct NewSession {
     pub level: Permission,
     pub approvals: bool,
+    /// The shell it runs on, by name: none, the shell its directory implies over the
+    /// configured default.
+    pub shell: Option<meka_base::config::SessionShell>,
     /// The profile it runs on, by name: none, the configured default.
     pub profile: Option<String>,
     pub project: Option<String>,
@@ -250,6 +253,8 @@ pub enum WriteRow {
 pub struct OpenOptions {
     /// None: the recorded level, as `[permissions].enabled` admits it.
     pub level: Option<Permission>,
+    /// None: the recorded shell, as the directory implies it where the two disagree.
+    pub shell: Option<meka_base::config::SessionShell>,
     pub profile: Option<String>,
     pub project: Option<String>,
     /// The directory the session runs in and the roots it records, written to its row once
@@ -2113,6 +2118,8 @@ struct Built {
     session_id: Option<Uuid>,
     level: Permission,
     approvals: bool,
+    shell: meka_base::config::SessionShell,
+    shell_explicit: bool,
     directory: PathBuf,
     roots: Vec<PathBuf>,
     readable_roots: Vec<PathBuf>,
@@ -2160,18 +2167,31 @@ impl Opening {
         if let Some(level) = options.level {
             refuse_a_disabled_level(config, level)?;
         }
+        if let Some(shell) = options.shell {
+            config
+                .check_shell(shell)
+                .map_err(|reason| MekaError::Usage(format!("shell '{shell}' {reason}")))?;
+        }
         if let Some(profile) = &options.profile {
             self.assembly.providers.require_profile(profile)?;
         }
         if let Some(project) = &options.project {
             store.require_project(project).await?;
         }
-        // Its roots are taken as a new session's are.
+        // Its roots are taken as a new session's are. The shell settles from the canonical
+        // spelling over the row's own: it is read for this alone, beneath the opening's lock,
+        // so admission knows whether the runner preflight is owed.
         let workspace = match &options.workspace {
-            Some(workspace) => Some(Workspace {
-                directory: prepare_working_directory(config.as_ref(), &workspace.directory).await?,
-                roots: workspace.roots.clone(),
-            }),
+            Some(workspace) => {
+                let spelling = crate::assembly::canonical_directory(&workspace.directory)?;
+                let row_shell = session_row(store, id).await?.shell;
+                let shell =
+                    crate::assembly::shell_for_directory(&spelling, row_shell, options.shell);
+                Some(Workspace {
+                    directory: prepare_working_directory(config.as_ref(), &spelling, shell).await?,
+                    roots: workspace.roots.clone(),
+                })
+            }
             None => None,
         };
         // Before the lock is taken: a parent holds its sub-agent's lock while it drives it, so the
@@ -2215,6 +2235,34 @@ impl Opening {
             }
         }
         settings.directory = directory;
+        // The shell the row records, as the directory implies it where a workspace or a
+        // fallback moved the session: an explicit ask wins, a WSL directory keeps a WSL
+        // shell, and any other directory takes the host shell. An explicit ask is paired
+        // against the directory the opening settles on before anything is written: a `wsl`
+        // shell over a native directory is refused here, where the row still holds what it
+        // held, rather than opened and refused at its first command. (A workspace ask that
+        // moves the directory asked the same pairing of the directory it admitted; a shell
+        // settled by implication cannot mismatch, since the directory implies it.)
+        settings.shell = crate::assembly::shell_for_directory(
+            &settings.directory,
+            settings.shell,
+            options.shell,
+        );
+        // Only an explicit ask is paired here: a shell settled by implication fits its
+        // directory by construction, and a recorded pair the pairing never asked opens as
+        // recorded (its shell settles by implication above, and a malformed spelling keeps
+        // its recorded shell with execution refused at use).
+        if options.shell.is_some() {
+            config
+                .check_shell_in_directory(settings.shell, &settings.directory)
+                .map_err(|reason| {
+                    MekaError::Usage(format!(
+                        "shell '{}' with working directory '{}' {reason}",
+                        settings.shell,
+                        settings.directory.display()
+                    ))
+                })?;
+        }
         if let Some(workspace) = &workspace {
             settings.roots.clone_from(&workspace.roots);
         }
@@ -2229,6 +2277,8 @@ impl Opening {
                 session_id: Some(id),
                 level: settings.level,
                 approvals: settings.approvals,
+                shell: settings.shell,
+                shell_explicit: options.shell.is_some(),
                 directory: settings.directory.clone(),
                 roots: reached(&settings.roots, &options.run_roots),
                 readable_roots: options.readable_roots.clone().unwrap_or_default(),
@@ -2258,6 +2308,7 @@ impl Opening {
         // changes nothing does not move the session in a listing.
         let recorded = SessionPatch {
             permission: options.level.filter(|level| row.permission != Some(*level)),
+            shell: (settings.shell != row.shell).then_some(settings.shell),
             cwd: workspace
                 .as_ref()
                 .map(|workspace| workspace.directory.clone())
@@ -2324,7 +2375,17 @@ impl Opening {
         let store = &self.assembly.store;
         let config = &self.assembly.config;
         refuse_a_disabled_level(config, new.level)?;
-        let directory = prepare_working_directory(config.as_ref(), &new.directory).await?;
+        // The shell this session runs on, settled from the canonical spelling before its
+        // admission is asked and its row written: the asked shell when there is one, else
+        // the shell the directory implies over the configured default, so a WSL directory
+        // opens on the `wsl` shell. A shell the configuration does not admit refuses the create.
+        let directory = crate::assembly::canonical_directory(&new.directory)?;
+        let shell =
+            crate::assembly::shell_for_directory(&directory, config.default_shell, new.shell);
+        config
+            .check_shell(shell)
+            .map_err(|reason| MekaError::Usage(format!("shell '{shell}' {reason}")))?;
+        let directory = prepare_working_directory(config.as_ref(), &directory, shell).await?;
         let profiles = self.profiles_for(None);
         // The catalog's default as the process serves it now, which follows an edit of the
         // installation, not the configuration it started on.
@@ -2346,7 +2407,7 @@ impl Opening {
         let written = match new.write_row {
             WriteRow::Now => {
                 let told = |id| handle.written(id);
-                Some(write_row(store, &new, &directory, &resolved.profile, told).await?)
+                Some(write_row(store, &new, shell, &directory, &resolved.profile, told).await?)
             }
             WriteRow::AtFirstTurn => None,
         };
@@ -2357,6 +2418,8 @@ impl Opening {
                     session_id,
                     level: new.level,
                     approvals: new.approvals,
+                    shell,
+                    shell_explicit: new.shell.is_some(),
                     directory,
                     roots: reached(&new.roots, &new.run_roots),
                     readable_roots: new.readable_roots.clone(),
@@ -2429,6 +2492,8 @@ impl Opening {
             session_id,
             level,
             approvals,
+            shell,
+            shell_explicit,
             directory,
             roots,
             readable_roots,
@@ -2470,6 +2535,8 @@ impl Opening {
             session_id,
             permission: SharedPermission::new(level, self.assembly.config.enabled_permissions)
                 .with_approvals(approvals),
+            shell,
+            shell_explicit,
             events: sink.clone(),
             asks: Arc::clone(&asking) as Arc<dyn meka_base::ports::Asks>,
             files: asking,
@@ -2625,6 +2692,7 @@ pub(crate) fn settings_of(row: &SessionSummary, config: &ResolvedConfig) -> Sess
     SessionSettings {
         level,
         approvals: row.approvals,
+        shell: row.shell,
         profile: row.profile.clone(),
         // The row's spelling of no project is the empty name.
         project: (!row.project.is_empty()).then(|| row.project.clone()),
@@ -2650,6 +2718,7 @@ fn settings_held(agent: &Agent, roots: &[PathBuf]) -> SessionSettings {
     SessionSettings {
         level: cells.permission.get(),
         approvals: cells.permission.approvals(),
+        shell: cells.shell.get(),
         profile: agent.profile(),
         project: agent.project(),
         directory: cells.cwd.get(),
@@ -2772,6 +2841,7 @@ async fn not_resident(store: &Store, id: Uuid) -> MekaError {
 async fn write_row(
     store: &Store,
     new: &NewSession,
+    shell: meka_base::config::SessionShell,
     directory: &Path,
     profile: &str,
     claimed: impl FnOnce(Uuid),
@@ -2781,6 +2851,7 @@ async fn write_row(
             Some(directory.to_path_buf()),
             new.level.to_string(),
             new.approvals,
+            shell.name().to_string(),
             Some(stored_answers_json(&new.answers)),
             new.token_id.clone(),
             profile,

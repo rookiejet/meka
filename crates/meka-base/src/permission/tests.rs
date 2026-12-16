@@ -263,6 +263,32 @@ fn an_unreadable_recorded_permission_warns_where_an_absent_one_is_silent() {
     );
 }
 
+/// A recorded shell reads back as the shell it names, an empty column reads as the host shell
+/// in silence, and an unreadable one reads as the host shell with a warning that names it:
+/// where a session's commands run is not a setting to change quietly.
+#[test]
+fn an_unreadable_recorded_shell_warns_where_an_empty_one_is_silent() {
+    use crate::shell::SessionShell;
+
+    let captured = capture_logs();
+    assert_eq!(parse_recorded_shell("wsl", &"session x"), SessionShell::Wsl);
+    assert_eq!(parse_recorded_shell("", &"session x"), SessionShell::Host);
+    assert!(
+        captured.logged().is_empty(),
+        "neither a good value nor an empty one is worth a warning"
+    );
+
+    assert_eq!(
+        parse_recorded_shell("elevated", &"session x"),
+        SessionShell::Host
+    );
+    let logged = captured.logged();
+    assert!(
+        logged.contains("session x") && logged.contains("'elevated'"),
+        "an unreadable value is named, with its subject: {logged}"
+    );
+}
+
 /// The live half of the rule `SubagentSpec::effective_permission` enforces at replay: a
 /// sub-agent spawned at `workspace` drops with its parent and never exceeds it.
 #[test]

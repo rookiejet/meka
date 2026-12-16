@@ -28,6 +28,7 @@ fn record(level: Permission, title: &str) -> SessionRecord {
         settings: SessionSettings {
             level,
             approvals: true,
+            shell: meka_base::config::SessionShell::Host,
             profile: "mock".to_string(),
             project: None,
             directory: std::path::PathBuf::from("/work"),
@@ -44,6 +45,7 @@ fn record(level: Permission, title: &str) -> SessionRecord {
             cwd: None,
             permission: Some(level),
             approvals: true,
+            shell: meka_base::config::SessionShell::Host,
             profile: "mock".to_string(),
             project: String::new(),
             capabilities_json: None,

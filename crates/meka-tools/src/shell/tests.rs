@@ -112,6 +112,8 @@ pub(super) fn tool_for_test(
     ExecuteCommandTool {
         #[cfg(windows)]
         wsl_target: None,
+        #[cfg(windows)]
+        native_wsl: None,
         ssh_targets: std::collections::BTreeMap::new(),
         #[cfg(windows)]
         windows_grants: std::sync::Arc::new(meka_base::sandbox::windows::WindowsGrants::default()),
@@ -430,6 +432,8 @@ async fn a_sandboxed_command_with_no_backend_is_refused_not_run_bare() {
     let tool = ExecuteCommandTool {
         #[cfg(windows)]
         wsl_target: None,
+        #[cfg(windows)]
+        native_wsl: None,
         ssh_targets: std::collections::BTreeMap::new(),
         scope: meka_base::workspace::WriteScope::unconfined(),
         sandbox_capability: meka_base::sandbox::SandboxCapability::Unavailable,
@@ -748,6 +752,8 @@ async fn refuses_at(level: Permission) {
     let tool = ExecuteCommandTool {
         #[cfg(windows)]
         wsl_target: None,
+        #[cfg(windows)]
+        native_wsl: None,
         ssh_targets: std::collections::BTreeMap::new(),
         #[cfg(windows)]
         windows_grants: std::sync::Arc::clone(meka_base::sandbox::windows::process_grants()),
@@ -795,6 +801,8 @@ async fn execute_command_hard_errors_when_backend_unavailable() {
     let tool = ExecuteCommandTool {
         #[cfg(windows)]
         wsl_target: None,
+        #[cfg(windows)]
+        native_wsl: None,
         ssh_targets: std::collections::BTreeMap::new(),
         #[cfg(windows)]
         windows_grants: std::sync::Arc::new(meka_base::sandbox::windows::WindowsGrants::default()),
@@ -865,6 +873,8 @@ async fn execute_command_runs_without_sandbox_when_unrestricted() {
     let tool = ExecuteCommandTool {
         #[cfg(windows)]
         wsl_target: None,
+        #[cfg(windows)]
+        native_wsl: None,
         ssh_targets: std::collections::BTreeMap::new(),
         #[cfg(windows)]
         windows_grants: std::sync::Arc::new(meka_base::sandbox::windows::WindowsGrants::default()),
@@ -1004,6 +1014,8 @@ mod windows_sandbox {
         ExecuteCommandTool {
             #[cfg(windows)]
             wsl_target: None,
+            #[cfg(windows)]
+            native_wsl: None,
             ssh_targets: std::collections::BTreeMap::new(),
             scope: meka_base::workspace::WriteScope::unconfined(),
             windows_grants: std::sync::Arc::new(
@@ -2570,6 +2582,8 @@ mod workspace_shell_boundary {
         let tool = ExecuteCommandTool {
             #[cfg(windows)]
             wsl_target: None,
+            #[cfg(windows)]
+            native_wsl: None,
             ssh_targets: std::collections::BTreeMap::new(),
             scope: site.write_scope(
                 meka_base::workspace::WriteLocks::default(),

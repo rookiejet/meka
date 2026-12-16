@@ -114,6 +114,147 @@ impl ExecuteCommandTool {
         }
     }
 
+    /// The refusal a native-Wsl-shell call meets before anything is launched: the session
+    /// must hold at least `read`, as every WSL route does, and nothing else gates it here:
+    /// whether the guest can confine the level is the guest's to answer at spawn, and a
+    /// pinned backend it cannot honour fails there with its remedy, never a quieter one.
+    #[cfg(windows)]
+    pub(super) fn native_refusal(&self, level: Permission) -> Option<meka_base::error::MekaError> {
+        self.native_wsl.as_ref()?;
+        if !Permission::Read.is_within(level) {
+            return Some(subshell_error(
+                "shell_execute",
+                format!(
+                    "a native WSL shell requires at least `read` permission; the session is \
+                     at `{level}`"
+                ),
+            ));
+        }
+        None
+    }
+
+    /// Run one command on the session's native WSL shell: the session's confinement resolved
+    /// as on a native Linux host, its roots translated into the distribution's spelling, and
+    /// the command launched through the same call-bound guest channel the managed route
+    /// uses. Roots outside the distribution narrow away (a native directory is not a guest
+    /// path), which can only shrink what the command reaches.
+    #[cfg(windows)]
+    pub(super) fn start_native_wsl(
+        &self,
+        command: String,
+        timeout: std::time::Duration,
+    ) -> Result<crate::Started> {
+        let target = self
+            .native_wsl
+            .as_ref()
+            .ok_or_else(|| subshell_error("shell_execute", "no native WSL target is configured"))?;
+        let lease = self.site.permission.lease();
+        if let Some(refusal) = self.native_refusal(lease.level) {
+            return Err(refusal);
+        }
+        let confinement = meka_base::sandbox::Confinement::resolve(
+            self.sandbox_enabled,
+            lease.level,
+            &self.scope,
+            &self.site.read_scope(),
+            &self.site.cwd,
+            self.site.network,
+        );
+        let guest_path = |path: &std::path::Path| -> Option<std::path::PathBuf> {
+            meka_base::paths::WslDirectory::from_run_directory(path)
+                .ok()
+                .flatten()
+                .map(|directory| std::path::PathBuf::from(directory.guest_path()))
+        };
+        let working_directory = guest_path(&self.site.cwd.get()).ok_or_else(|| {
+            subshell_error(
+                "shell_execute",
+                "this session's working directory is not a WSL directory in the configured \
+                 distribution; a native WSL shell command must start in one",
+            )
+        })?;
+        let writable: Vec<std::path::PathBuf> = confinement
+            .writable()
+            .iter()
+            .filter_map(|path| guest_path(path))
+            .collect();
+        let readable: Option<Vec<std::path::PathBuf>> = confinement
+            .readable()
+            .map(|roots| roots.iter().filter_map(|path| guest_path(path)).collect());
+        let native = meka_base::subshell::NativeCommand {
+            backend: None,
+            writable,
+            readable,
+        };
+        let timeout_ms = timeout.as_millis() as u64;
+        let request = target
+            .native_request(
+                &working_directory.to_string_lossy(),
+                &native,
+                lease.level,
+                meka_base::subshell::Target::guest_network(self.site.network),
+                timeout_ms,
+                command,
+            )
+            .map_err(|error| subshell_error("shell_execute", error))?;
+        let request_timeout = request.timeout();
+        let frame = request
+            .encode()
+            .map_err(|error| subshell_error("shell_execute", error))?;
+        let target = Arc::clone(target);
+        Ok(crate::Started::running(None, move |context| async move {
+            let started = tokio::time::Instant::now();
+            let launching = tokio::time::timeout(
+                request_timeout,
+                meka_base::sandbox::wsl_host::launch(&target, &frame),
+            );
+            tokio::pin!(launching);
+            let delivered = tokio::select! {
+                biased;
+                () = lease.revoked() => {
+                    if let Some(observation) = &context.teardown {
+                        observation.note(false);
+                        observation.note_route(meka_base::task::RouteEvidence::Guest);
+                    }
+                    return Err(subshell_error("shell_execute", "permission was lowered during setup; whether the native WSL command started is unconfirmed"));
+                }
+                () = context.cancellation.cancelled() => {
+                    if let Some(observation) = &context.teardown {
+                        observation.note(false);
+                        observation.note_route(meka_base::task::RouteEvidence::Guest);
+                    }
+                    return Err(MekaError::Interrupted);
+                }
+                delivered = &mut launching => delivered,
+            };
+            let child = delivered
+                .map_err(|_| {
+                    subshell_error(
+                        "shell_execute",
+                        "timed out delivering the native WSL request",
+                    )
+                })?
+                .map_err(|error| subshell_error("shell_execute", format!("{error:#}")))?;
+            run_wsl_command_tree(
+                child,
+                &request.op,
+                lease.level,
+                request_timeout.saturating_sub(started.elapsed()),
+                &context,
+                &lease,
+                None,
+            )
+            .await
+            .map_err(|failure| match failure {
+                CommandTreeError::Interrupted => MekaError::Interrupted,
+                CommandTreeError::Wait(error) => subshell_error(
+                    "shell_execute",
+                    format!("failed to wait for the WSL launcher: {error}"),
+                ),
+            })
+        }))
+    }
+
     /// Route a literal invocation through the managed WSL broker as a one-shot call-bound
     /// channel. The channel lives and dies within this call: no persistent handle, no endpoint
     /// the Windows user could reach after the call ends.

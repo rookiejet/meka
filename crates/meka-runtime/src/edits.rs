@@ -16,7 +16,7 @@ use meka_store::{
 use uuid::Uuid;
 
 use super::{
-    assembly::prepare_working_directory,
+    assembly::{canonical_directory, prepare_working_directory, shell_for_directory},
     catalog::context_messages,
     event::{Recorded, RowPosition, SessionRecord},
     history::recorded,
@@ -246,9 +246,15 @@ pub(super) async fn fork(
         roots,
         token_id,
     } = fork;
+    // The copy takes the source session's shell with it, so its directory is admitted under
+    // the shell that session runs on, settled from the copy's directory over the source's:
+    // a native source's WSL directory is admitted natively, a managed one's through the
+    // runner.
     let mut cwd = None;
     if let Some(directory) = directory.as_deref() {
-        cwd = Some(prepare_working_directory(config, directory).await?);
+        let spelling = canonical_directory(directory)?;
+        let shell = shell_for_directory(&spelling, session_row(store, id).await?.shell, None);
+        cwd = Some(prepare_working_directory(config, &spelling, shell).await?);
     }
     precondition(store, id, unless_changed).await?;
     let branch = match at_turn {

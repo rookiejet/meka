@@ -208,6 +208,30 @@ impl SharedManagedWsl {
     }
 }
 
+/// The shell a session runs on, shared by handle as the project is: a setting change stores
+/// its replacement here and republishes the registry beside it, so the shell the prompt
+/// states and the shell `shell_execute` runs are the same one. A plain field would make the
+/// change need `&mut` on cells every holder shares; the cell keeps the switch one store.
+#[derive(Clone, Default)]
+pub struct SharedSessionShell(Arc<std::sync::RwLock<meka_base::config::SessionShell>>);
+
+impl SharedSessionShell {
+    /// A cell seeded with `shell`: the builders' form.
+    pub fn new(shell: meka_base::config::SessionShell) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(shell)))
+    }
+
+    /// The shell now. Read per use rather than held.
+    pub fn get(&self) -> meka_base::config::SessionShell {
+        *meka_base::sync::read(&self.0)
+    }
+
+    /// Store the shell this session runs on from now on.
+    pub fn set(&self, shell: meka_base::config::SessionShell) {
+        *meka_base::sync::write(&self.0) = shell;
+    }
+}
+
 /// Whether a working-directory move is mid-flight for one session, shared by the cells every
 /// tool start reads through. A move bars new work for the window between its claim and its
 /// published replacement scope, so a call cannot begin against the scope the move is retiring.
@@ -246,6 +270,14 @@ pub struct SessionCells {
     /// this invocation and its moves, never restored from a session row.
     #[cfg(windows)]
     pub wsl: SharedManagedWsl,
+    /// The native WSL target this session may reach now, beside the managed one: set exactly
+    /// when the session runs on the `wsl` shell, and republished with it. Its grants are
+    /// empty by construction (the native shell reaches the distro at real paths); only the
+    /// distribution and runner ride along.
+    #[cfg(windows)]
+    pub native_wsl: SharedManagedWsl,
+    /// The shell this session runs on now, shared by handle as the project is.
+    pub shell: SharedSessionShell,
     /// Named SSH targets from `[shell.ssh]`.
     pub ssh_targets: std::collections::BTreeMap<String, Arc<meka_base::subshell::SshTarget>>,
     pub cwd: meka_base::workspace::SharedCwd,
@@ -350,6 +382,9 @@ impl SessionCells {
             permission,
             #[cfg(windows)]
             wsl: SharedManagedWsl::default(),
+            #[cfg(windows)]
+            native_wsl: SharedManagedWsl::default(),
+            shell: SharedSessionShell::default(),
             ssh_targets: std::collections::BTreeMap::new(),
             cwd,
             scope_switch: ScopeSwitch::default(),
@@ -379,6 +414,24 @@ impl SessionCells {
     #[cfg(windows)]
     pub fn set_managed_wsl(&self, target: Option<Arc<meka_base::subshell::Target>>) {
         self.wsl.set(target);
+    }
+
+    /// Install the shell this session runs on from now on, beside the native target it
+    /// reaches on the `wsl` shell (empty on every other shell).
+    #[cfg(windows)]
+    pub fn set_shell(
+        &self,
+        shell: meka_base::config::SessionShell,
+        native: Option<Arc<meka_base::subshell::Target>>,
+    ) {
+        self.shell.set(shell);
+        self.native_wsl.set(native);
+    }
+
+    /// Install the shell this session runs on from now on.
+    #[cfg(not(windows))]
+    pub fn set_shell(&self, shell: meka_base::config::SessionShell) {
+        self.shell.set(shell);
     }
 
     /// The scope keys this session can actually be on: `windows` on a Windows host, `wsl:<distro>`
@@ -489,6 +542,7 @@ impl SessionCells {
             read_only_roots: self.read_only_roots.clone(),
             read_boundary: self.read_boundary.clone(),
             network: self.network,
+            shell: self.shell.clone(),
             session_id: self.session_id.clone(),
             within: self.within.clone(),
         }
@@ -511,6 +565,9 @@ pub struct ToolSite {
     pub(crate) read_boundary: meka_base::workspace::ReadBoundary,
     /// See [`SessionCells::network`].
     pub(crate) network: meka_base::config::Network,
+    /// See [`SessionCells::shell`].
+    #[allow(dead_code, reason = "the route only runs on Windows")]
+    pub(crate) shell: SharedSessionShell,
     pub(crate) session_id: SharedSessionId,
     /// See [`SessionCells::within`].
     pub(crate) within: Option<Arc<ToolSite>>,
@@ -532,6 +589,7 @@ impl ToolSite {
             read_only_roots: meka_base::workspace::SharedRoots::default(),
             read_boundary,
             network,
+            shell: SharedSessionShell::default(),
             session_id: SharedSessionId::default(),
             within: None,
         }
