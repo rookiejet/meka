@@ -298,6 +298,7 @@ impl Installation {
             .create(NewSession {
                 level: Permission::Read,
                 approvals,
+                shell: None,
                 profile: None,
                 project: None,
                 directory: self.work(),
@@ -1454,6 +1455,7 @@ async fn an_image_for_a_session_whose_profile_is_gone_is_refused_for_the_profile
         .create(NewSession {
             level: Permission::Read,
             approvals: false,
+            shell: None,
             profile: Some("other".to_string()),
             project: None,
             directory: installation.work(),

@@ -1390,6 +1390,28 @@ fn a_resolved_path_leading_out_of_the_workspace_is_not_within_it() {
     );
 }
 
+/// A WSL directory stands in the writable boundary in its recorded spelling, never resolved
+/// through the share: canonicalizing it follows Windows resolution to a spelling the native
+/// shell cannot translate back to a guest path, and the host's directory test would drop it
+/// from the boundary outright. The alias spelling canonicalizes to the one recorded form.
+#[test]
+#[cfg(windows)]
+fn a_wsl_directory_stands_in_the_writable_boundary_in_its_recorded_spelling() {
+    let known = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\project");
+    let alias = PathBuf::from(r"\\wsl$\Ubuntu\home\dev\project");
+    let directories = Directories::new(None, None);
+    assert_eq!(
+        writable_roots(&shared(&known), &SharedRoots::default(), &directories),
+        vec![known.clone()],
+        "the WSL cwd is the boundary, as recorded"
+    );
+    assert_eq!(
+        writable_roots(&shared(&alias), &SharedRoots::default(), &directories),
+        vec![known],
+        "the alias spelling canonicalizes to the recorded form"
+    );
+}
+
 /// The boundary tracks the cwd rather than freezing at the value it was built with.
 ///
 /// Documented behavior, not an accident of the implementation: `/cd` is meant to move the
@@ -2441,6 +2463,7 @@ fn the_scope_lines_state_the_network_only_when_it_is_cut_off() {
     let lines = |permission, network, shell_network| {
         render_scope_lines(&ScopeLines {
             permission,
+            shell: crate::config::SessionShell::Host,
             cwd,
             roots: &[],
             readable: None,
@@ -2490,6 +2513,7 @@ fn managed_wsl_scope_lines_state_the_posix_contract() {
     let cwd = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\project");
     let lines = render_scope_lines(&ScopeLines {
         permission: Permission::Read,
+        shell: crate::config::SessionShell::Managed,
         cwd: &cwd,
         roots: &[],
         readable: None,
@@ -2507,6 +2531,50 @@ fn managed_wsl_scope_lines_state_the_posix_contract() {
     let malformed = PathBuf::from(r"\\wsl.localhost\Ubuntu");
     let lines = render_scope_lines(&ScopeLines {
         permission: Permission::Read,
+        shell: crate::config::SessionShell::Managed,
+        cwd: &malformed,
+        roots: &[],
+        readable: None,
+        network: Network::Host,
+        shell_network: Network::Host,
+        directories: &directories,
+    });
+    assert!(lines.contains("not a valid WSL directory"), "{lines}");
+    assert!(lines.contains("execution is refused"), "{lines}");
+}
+
+/// A WSL working directory under the native `wsl` shell states the native contract: POSIX
+/// commands run inside the distribution and relative native paths resolve, with no refusal.
+#[cfg(windows)]
+#[test]
+fn native_wsl_scope_lines_state_the_native_contract() {
+    use crate::config::Network;
+
+    let directories = Directories::new(None, None);
+    let cwd = PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\project");
+    let lines = render_scope_lines(&ScopeLines {
+        permission: Permission::Read,
+        shell: crate::config::SessionShell::Wsl,
+        cwd: &cwd,
+        roots: &[],
+        readable: None,
+        network: Network::Host,
+        shell_network: Network::Host,
+        directories: &directories,
+    });
+    assert!(lines.starts_with("Working directory: /home/dev/project"));
+    assert!(lines.contains("WSL distribution \"Ubuntu\""));
+    assert!(lines.contains("native WSL shell"));
+    assert!(lines.contains("runs POSIX"));
+    assert!(lines.contains("resolve relative paths"));
+    assert!(!lines.contains("managed WSL directory"));
+    assert!(!lines.contains("refused"));
+
+    // A malformed WSL path still refuses execution under the native shell.
+    let malformed = PathBuf::from(r"\\wsl.localhost\Ubuntu");
+    let lines = render_scope_lines(&ScopeLines {
+        permission: Permission::Read,
+        shell: crate::config::SessionShell::Wsl,
         cwd: &malformed,
         roots: &[],
         readable: None,

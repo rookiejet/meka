@@ -934,6 +934,8 @@ pub struct SessionStatus {
 pub enum SettingChange {
     Level(Permission),
     Approvals(bool),
+    /// The shell, by name, as the installation configures it now.
+    Shell(meka_base::config::SessionShell),
     /// The title to label the session by, or none to label it by its first words again.
     Title(Option<String>),
     Pinned(bool),

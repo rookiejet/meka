@@ -4,9 +4,9 @@ use meka_base::{
     config::{
         AccountConfig, ConfigFile, DEFAULT_CONTEXT_CEILING_PERCENT, DEFAULT_MCP_TOOL_TIMEOUT,
         Deferral, DeferredTools, Environment, MEMORY_INLINE_MAX_BYTES_DEFAULT, McpServerConfig,
-        McpTransport, ProfileConfig, ResolvedConfig, SandboxBackend, SessionResume, ThinkingMode,
-        TurnEndFact, resolve_profile, testing::disabled_level_sentence, validate_fallback_chains,
-        validate_fallback_names,
+        McpTransport, ProfileConfig, ResolvedConfig, SandboxBackend, SessionResume, SessionShell,
+        ThinkingMode, TurnEndFact, resolve_profile, testing::disabled_level_sentence,
+        validate_fallback_chains, validate_fallback_names,
     },
     paths::Directories,
 };
@@ -330,6 +330,20 @@ fn every_enum_flag_takes_one_spelling_and_refuses_the_rest() {
             .expect_err("a second spelling must not parse")
             .to_string();
         assert!(error.contains("Supported:"), "{arguments:?}: {error}");
+    }
+    // The shell flag takes each shell's one spelling, and no other form of it parses.
+    for name in SessionShell::ALL.iter().map(|shell| shell.name()) {
+        let cli = Cli::parse_from(["meka", "--shell", name, "-p", "x"]);
+        assert_eq!(cli.shell, name.parse::<SessionShell>().ok());
+    }
+    for value in ["WSL", "Host", "managed-wsl", "native"] {
+        let error = Cli::try_parse_from(["meka", "--shell", value, "-p", "x"])
+            .expect_err("a second spelling must not parse")
+            .to_string();
+        assert!(error.contains("Supported:"), "{value}: {error}");
+        for name in SessionShell::ALL.iter().map(|shell| shell.name()) {
+            assert!(error.contains(name), "{value} must list {name}: {error}");
+        }
     }
     let cli = Cli::parse_from(["meka", "mcp", "add", "s", "x", "--transport", "stdio"]);
     assert!(matches!(
@@ -1764,6 +1778,7 @@ fn every_value_enum_has_one_spelling_and_refuses_the_rest() {
     }
     check(&ThinkingMode::ALL, ThinkingMode::name);
     check(&McpTransport::ALL, McpTransport::name);
+    check(&SessionShell::ALL, SessionShell::name);
     check(&Deferral::ALL, Deferral::name);
     check(&DeferredTools::ALL, DeferredTools::name);
     check(&OutputFormat::ALL, OutputFormat::name);

@@ -1,4 +1,68 @@
+use meka_base::config::SessionShell;
+
 use super::*;
+
+/// The shell a session settles on: the asked one wins outright, a WSL directory keeps a WSL
+/// shell and otherwise takes the native one, a native directory takes the host shell, and a
+/// malformed WSL spelling keeps what it had.
+#[test]
+fn a_directory_settles_the_shell_it_runs_under() {
+    #[cfg(windows)]
+    let wsl = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\dev\project");
+    #[cfg(windows)]
+    let malformed = std::path::Path::new(r"\\wsl.localhost\Ubuntu");
+    let native = std::path::Path::new("/work/project");
+
+    // An explicit ask wins over every directory.
+    #[cfg(windows)]
+    for directory in [wsl, malformed, native] {
+        for current in [SessionShell::Host, SessionShell::Wsl, SessionShell::Managed] {
+            for asked in [SessionShell::Host, SessionShell::Wsl, SessionShell::Managed] {
+                assert_eq!(shell_for_directory(directory, current, Some(asked)), asked);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    for asked in [SessionShell::Host, SessionShell::Wsl, SessionShell::Managed] {
+        assert_eq!(
+            shell_for_directory(native, SessionShell::Wsl, Some(asked)),
+            asked
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        // A WSL directory keeps its WSL shell and takes the native one from the host shell.
+        assert_eq!(
+            shell_for_directory(wsl, SessionShell::Wsl, None),
+            SessionShell::Wsl
+        );
+        assert_eq!(
+            shell_for_directory(wsl, SessionShell::Managed, None),
+            SessionShell::Managed
+        );
+        assert_eq!(
+            shell_for_directory(wsl, SessionShell::Host, None),
+            SessionShell::Wsl
+        );
+        // A malformed WSL spelling classifies as neither and keeps the current shell.
+        assert_eq!(
+            shell_for_directory(malformed, SessionShell::Wsl, None),
+            SessionShell::Wsl
+        );
+        assert_eq!(
+            shell_for_directory(malformed, SessionShell::Host, None),
+            SessionShell::Host
+        );
+    }
+    // Any other directory takes the host shell, whatever ran before.
+    for current in [SessionShell::Host, SessionShell::Wsl, SessionShell::Managed] {
+        assert_eq!(
+            shell_for_directory(native, current, None),
+            SessionShell::Host
+        );
+    }
+}
 
 /// A row whose counters cannot be read refuses the session rather than handing it fresh ones,
 /// which the session's next turn would save over the row.

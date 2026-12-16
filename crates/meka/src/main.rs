@@ -69,18 +69,32 @@ fn main() -> anyhow::Result<()> {
             pin,
             mask,
             network,
+            native,
+            layer,
             script,
         }) => {
-            let error = meka_base::sandbox::wsl_guest::run_command(
-                *ready_descriptor,
-                *start_descriptor,
-                writable,
-                read_only,
-                pin,
-                mask,
-                *network,
-                script,
-            );
+            let error = if *native {
+                meka_base::sandbox::wsl_guest::run_native_command(
+                    *ready_descriptor,
+                    *start_descriptor,
+                    writable,
+                    read_only,
+                    *layer,
+                    *network,
+                    script,
+                )
+            } else {
+                meka_base::sandbox::wsl_guest::run_command(
+                    *ready_descriptor,
+                    *start_descriptor,
+                    writable,
+                    read_only,
+                    pin,
+                    mask,
+                    *network,
+                    script,
+                )
+            };
             eprintln!("meka subshell-command: {error:#}");
             std::process::exit(126);
         }

@@ -918,6 +918,11 @@ impl crate::Detachable for AgentSpawnTool {
                 &self.tool_builder_params.materials.core.sandbox_capability,
                 workspace.network,
             ),
+            worker_shell(
+                &workspace.cwd.get(),
+                self.tool_builder_params.cells.shell.get(),
+                scope.is_some(),
+            ),
         );
 
         let spec = SubagentSpec {
@@ -1767,6 +1772,11 @@ impl crate::Detachable for AgentFollowupTool {
                 &self.tool_builder_params.materials.core.sandbox_capability,
                 workspace.network,
             ),
+            worker_shell(
+                &workspace.cwd.get(),
+                self.tool_builder_params.cells.shell.get(),
+                recorded.is_some(),
+            ),
         );
 
         // `!=`, not `<`. The derived `Ord` is display order, which the enum doc says must not
@@ -1952,6 +1962,25 @@ fn worker_workspace(
     }
 }
 
+/// The shell a worker runs with: the parent's own when it stated no scope and follows the
+/// parent's directory, and the one its directory settles on when it stated one, as a session's
+/// directory settles it. A stated scope never inherits the parent's shell.
+fn worker_shell(
+    cwd: &std::path::Path,
+    parent_shell: meka_base::config::SessionShell,
+    stated_scope: bool,
+) -> meka_base::config::SessionShell {
+    if !stated_scope {
+        return parent_shell;
+    }
+    // The build settles a stated scope's shell from its directory the same way: a WSL
+    // directory takes the `wsl` shell, any other directory the host shell.
+    match meka_base::paths::WslDirectory::from_run_directory(cwd) {
+        Ok(Some(_)) => meka_base::config::SessionShell::Wsl,
+        _ => meka_base::config::SessionShell::Host,
+    }
+}
+
 /// The scope a worker holds, as its parent reads it in the spawn and follow-up result: its level
 /// and the environment block's own scope lines, so the parent reads the worker's scope in the
 /// words it reads its own. `shell_network` is what the worker's shell holds for its setting.
@@ -1959,6 +1988,7 @@ fn scope_report(
     workspace: &WorkerWorkspace,
     level: Permission,
     shell_network: meka_base::config::Network,
+    shell: meka_base::config::SessionShell,
 ) -> String {
     let cwd = workspace.cwd.get();
     let roots = workspace.roots.get();
@@ -1974,6 +2004,7 @@ fn scope_report(
         "Permission: {level}\n{}",
         meka_base::workspace::render_scope_lines(&meka_base::workspace::ScopeLines {
             permission: level,
+            shell,
             cwd: &cwd,
             roots: &roots,
             readable: readable.as_deref(),

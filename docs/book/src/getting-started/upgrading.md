@@ -12,6 +12,16 @@ and `-shm` companions with the file.
 
 ## Unreleased
 
+**A WSL working directory opens on the native `wsl` shell.** A session opened, moved or forked into
+a `\\wsl.localhost\<distro>\…` directory now runs its native shell inside the distribution,
+confined by its Linux sandbox backends, instead of the bounded managed runner scope. Name
+`managed` (`--shell managed`, `shell.default = "managed"`, or a `shell` field in a session body)
+for the old scope. A session exported before this upgrade imports on the shell its working
+directory implies, which for a WSL directory is `managed`, as it ran. The `wsl` shell is now
+refused over a native directory where it is named (at `--shell`, a `shell` field, or `/shell`); such
+a session named no guest path to start in and refused every command. Name the directory under
+the WSL share, or another shell.
+
 **WSL paths no longer grant native Windows tool access.** In either additional directory flag,
 `\\wsl.localhost\<distro>\...` and `\\wsl$\<distro>\...` are classified as guest directory grants
 rather than native roots, and require a configured `[shell.wsl]` target. Alternatively, run Meka
@@ -154,7 +164,7 @@ import it with `meka --profile <name> session import`. `POST /v1/sessions/import
 and takes no profile, so such an archive is imported from the shell. An archive written by 0.59
 through 0.64, before sessions recorded their profile, still takes the default.
 
-**An archive carries every field.** An archive at `format_version` 32 that lacks a field 0.97
+**An archive carries every field.** An archive at `format_version` 33 that lacks a field 0.97
 writes, one it writes as `null` included, is refused at import, where a missing field was read as
 its default; so is one whose session holds a `capabilities_json` without all four flags, and that
 refusal names the session. A tool that writes archives writes every field. Archives older versions

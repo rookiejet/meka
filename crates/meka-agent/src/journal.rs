@@ -24,6 +24,8 @@ pub struct NewSessionRow {
     pub(crate) permission: Permission,
     /// Whether calls above the level are put to a person, carried to a resume.
     pub(crate) approvals: bool,
+    /// The shell the session runs on, carried to a resume.
+    pub(crate) shell: meka_base::config::SessionShell,
     /// The profile the session runs on, by name.
     pub(crate) profile: String,
     /// The project the session opens on, empty for none.
@@ -145,6 +147,7 @@ impl Journal for StoreJournal {
                 row.cwd,
                 row.permission.to_string(),
                 row.approvals,
+                row.shell.name().to_string(),
                 None,
                 None,
                 row.profile,

@@ -140,6 +140,7 @@ impl Install {
         NewSession {
             level: Permission::Read,
             approvals: false,
+            shell: None,
             profile: None,
             project: None,
             directory: self.work(),

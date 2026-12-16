@@ -1327,6 +1327,10 @@ const DEFAULT_SUBAGENT_MAX_DEPTH: usize = 3;
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShellConfig {
     pub(crate) sandbox: Option<bool>,
+    /// The shell a new session starts on when nothing names one: `host`, `wsl` or `managed`.
+    /// A session opened in a WSL directory takes the WSL shell instead, and an explicit
+    /// selection (the `--shell` flag, a served session's body) beats both.
+    pub(crate) default: Option<SessionShell>,
     /// One of this platform's values in [`SandboxBackend::ON_THIS_PLATFORM`]. When omitted, the
     /// resolver auto-picks the strongest usable backend and falls back to the weaker one with a
     /// one-shot warning (see `Warn 2` in `warn_if_sandbox_issues`).
@@ -1364,7 +1368,28 @@ pub struct WslTargetConfig {
         allow(dead_code, reason = "a shared config parses on every platform")
     )]
     pub(crate) runner: Option<String>,
+    /// The sandbox backend a native WSL shell runs under inside the distribution: one of
+    /// `bubblewrap`, `bubblewrap-landlock` or `landlock`. Unset lets the guest pick, as a
+    /// native Linux host picks: Bubblewrap where it probes usable, Landlock otherwise.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "a shared config parses on every platform")
+    )]
+    pub(crate) sandbox_backend: Option<SandboxBackend>,
 }
+
+/// Which shell a session runs its commands on, named at its start and recorded on its row.
+///
+/// `host` is this process's own shell (PowerShell on a Windows host, `sh` elsewhere). `wsl`
+/// is a native shell inside the configured WSL distribution, confined there as a native
+/// Linux host confines its shell: the whole filesystem readable unless reads are confined,
+/// writes only beneath the workspace roots, under one of the Linux sandbox backends.
+/// `managed` is the bounded WSL runner scope: only the granted directories exist inside it,
+/// at `/workspace` and its siblings.
+///
+/// The wire spelling is [`SessionShell::name`], which the file, the flag and a session row all
+/// take.
+pub use crate::shell::SessionShell;
 
 /// A named SSH target. The target address is itself the scope, and the transport runs at
 /// `unrestricted` only. The server's identity is pinned by `host_key`; `certificate` supplies a
@@ -1523,6 +1548,12 @@ impl TryFrom<String> for SandboxBackend {
 impl From<SandboxBackend> for String {
     fn from(backend: SandboxBackend) -> Self {
         backend.name().to_string()
+    }
+}
+
+impl serde::Serialize for SandboxBackend {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
     }
 }
 /// [`Network`] is defined below the wire that carries it as well as below this module, in
@@ -2361,6 +2392,8 @@ pub struct CliOverrides {
     pub instructions: Option<String>,
     pub permission: Option<Permission>,
     pub sandbox_backend: Option<SandboxBackend>,
+    /// `--shell`, the shell a session this run opens starts on.
+    pub shell: Option<SessionShell>,
     /// `--additional-workspace-directory`, each pinned where the command line named it
     /// (`workspace::pin_root`), so a link made at it later is refused rather than followed.
     pub additional_workspace_directories: Vec<std::path::PathBuf>,
@@ -2437,6 +2470,8 @@ pub struct Environment {
     pub permission: Option<String>,
     /// `MEKA_SANDBOX_BACKEND`.
     pub sandbox_backend: Option<String>,
+    /// `MEKA_SHELL`.
+    pub shell: Option<String>,
     /// `MEKA_MCP_TOOL_TIMEOUT`.
     pub mcp_tool_timeout: Option<String>,
     /// Every process environment variable as read at startup, for a `${VAR}` in a request header
@@ -2461,6 +2496,7 @@ impl Environment {
             instructions_file: std::env::var_os("MEKA_INSTRUCTIONS_FILE").map(PathBuf::from),
             permission: std::env::var("MEKA_PERMISSION").ok(),
             sandbox_backend: std::env::var("MEKA_SANDBOX_BACKEND").ok(),
+            shell: std::env::var("MEKA_SHELL").ok(),
             mcp_tool_timeout: std::env::var("MEKA_MCP_TOOL_TIMEOUT").ok(),
             variables: EnvironmentVariables::from_process(),
             #[cfg(any(debug_assertions, feature = "mock-provider"))]
@@ -2490,6 +2526,12 @@ pub struct RunRequest {
     /// whether or not anyone asked for it. Resuming needs the two apart: a session runs at the
     /// level it recorded, and only an explicit request overrides that.
     pub requested_permission: Option<Permission>,
+    /// The shell the user named on the command line with `--shell`, if any.
+    ///
+    /// Distinct from [`ResolvedConfig::default_shell`], which is the resolved default and is
+    /// set whether or not anyone asked for it. Resuming needs the two apart: a session runs on
+    /// the shell it recorded, and only an explicit request overrides that.
+    pub requested_shell: Option<SessionShell>,
     /// The profile the user named on the command line with `--profile`, if any.
     ///
     /// Distinct from [`ResolvedConfig::default_profile`], which is the *resolved* default and is
@@ -2643,6 +2685,11 @@ pub struct ResolvedConfig {
     /// `[shell.wsl]`, the managed WSL execution target on Windows.
     #[cfg(windows)]
     pub wsl_target: Option<WslTargetConfig>,
+    /// The shell a new session starts on when nothing names one: the `--shell` flag, else
+    /// `MEKA_SHELL`, else [`ShellConfig::default`], else [`SessionShell::Host`]. A session
+    /// opened in a WSL directory takes the WSL shell instead of this default; an explicit
+    /// selection at a door beats both.
+    pub default_shell: SessionShell,
     /// Named SSH targets from `[shell.ssh]`.
     pub ssh_targets: Option<std::collections::BTreeMap<String, SshTargetConfig>>,
     /// Resolved `[session].retention`. `None`, the default, disables the session sweep.
@@ -3509,6 +3556,42 @@ fn parse_sandbox_backend_override(value: &str) -> Result<Option<SandboxBackend>,
         .map_err(|message| format!("`MEKA_SANDBOX_BACKEND`: {message}"))
 }
 
+/// `MEKA_SHELL` overrides `[shell].default` for one process. Takes the one spelling the file,
+/// the flag and a session row take; a value that is not one is refused, as it is there.
+fn shell_override(environment: &Environment) -> Result<Option<SessionShell>, String> {
+    match &environment.shell {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse()
+                .map(Some)
+                .map_err(|message| format!("`MEKA_SHELL`: {message}"))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The backend a native WSL shell may run under, as [`SandboxBackend`] spells it: one of the
+/// three Linux backends, or `None` when the guest picks. Any other backend is refused here,
+/// where the choice is read, so no door downstream re-judges it.
+fn wsl_sandbox_backend(backend: Option<SandboxBackend>) -> Result<(), String> {
+    match backend {
+        Some(
+            SandboxBackend::Bubblewrap
+            | SandboxBackend::BubblewrapLandlock
+            | SandboxBackend::Landlock,
+        )
+        | None => Ok(()),
+        Some(other) => Err(format!(
+            "`[shell.wsl].sandbox_backend` must be a Linux sandbox backend (bubblewrap, \
+             bubblewrap-landlock or landlock), not '{other}'"
+        )),
+    }
+}
+
 /// The `--eager-load-tool SERVER:TOOL` values, for the overlay the manager settles onto each
 /// entry it makes. A malformed value warns and is skipped; one naming no configured server warns
 /// and is kept, since the entry may be added while the process runs.
@@ -3793,6 +3876,30 @@ impl ResolvedConfig {
         }
         .or(file_shell.sandbox_backend);
 
+        // `--shell` > `MEKA_SHELL` > `[shell].default`. The default only: a session's own
+        // recorded shell and a directory's inference both outrank it, as the profile's do.
+        let default_shell = match overrides.shell {
+            Some(shell) => shell,
+            None => match shell_override(environment) {
+                Ok(Some(shell)) => shell,
+                Ok(None) => file_shell.default.unwrap_or_default(),
+                Err(refusal) => {
+                    config_error.get_or_insert(refusal);
+                    SessionShell::Host
+                }
+            },
+        };
+
+        // `[shell.wsl].sandbox_backend`, held to the three Linux backends it may name and
+        // carried below the wire in the native backend's own spelling. A bad value is a file
+        // error here, beside the other placeholders `validate` refuses on.
+        let wsl_target = file_shell.wsl;
+        if let Some(backend) = wsl_target.as_ref().map(|target| target.sandbox_backend)
+            && let Err(refusal) = wsl_sandbox_backend(backend)
+        {
+            config_error.get_or_insert(refusal);
+        }
+
         // The socket the broker listens on. Nothing resolves it: the broker's configuration is the
         // operator's, and Meka takes the path as given, because a guess at where a socket might
         // be is worse than a probe that names what it looked for and found nothing.
@@ -3855,7 +3962,8 @@ impl ResolvedConfig {
             sandbox_backend,
             jailbroker_socket,
             #[cfg(windows)]
-            wsl_target: file_shell.wsl,
+            wsl_target,
+            default_shell,
             ssh_targets: file_shell.ssh,
             retention: file_session.retention,
             turn_retention: file_session.turn_retention,
@@ -3913,6 +4021,7 @@ impl ResolvedConfig {
                     readable: _wsl_readable,
                 },
                 requested_permission,
+                requested_shell: overrides.shell,
                 requested_profile: overrides.profile,
                 requested_project: overrides.project,
                 session_resume: SessionResume::from_flags(
@@ -4140,6 +4249,26 @@ impl ResolvedConfig {
         .map_err(|error| MekaError::Config(error.to_string()))
     }
 
+    /// Whether `directory` lies in the distribution the configuration's WSL target names.
+    /// Every WSL shell runs in that one distribution, so a session opening in a WSL
+    /// directory must be in it whichever WSL shell it runs on.
+    #[cfg(windows)]
+    pub fn wsl_directory_in_target(&self, directory: &WslDirectory) -> Result<(), String> {
+        let Some(target) = self.wsl_target.as_ref() else {
+            return Err(
+                "this server has no configured WSL distribution (`[shell.wsl]`) to run in"
+                    .to_string(),
+            );
+        };
+        if directory.distribution() != target.distribution {
+            return Err(format!(
+                "is not in the configured WSL distribution {:?}",
+                target.distribution
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether the effective configuration admits `directory` as a session's working directory,
     /// and why not when it does not: the managed target must be enabled (`[shell.wsl]` naming the
     /// distribution, the sandbox on, and a served process holding `wsl` in
@@ -4317,6 +4446,120 @@ impl ResolvedConfig {
         Ok(())
     }
 
+    /// Whether this configuration admits `shell` for a session in `directory`, and why not
+    /// when it does not: the [`Self::check_shell`] rule, and, for the native `wsl` shell, a
+    /// directory in the configured distribution, since that shell runs each command there and
+    /// a native directory names no guest path for it to start in. A malformed WSL spelling is
+    /// refused the same way, with the spelling's own reason carried: it classifies as no
+    /// directory the shell can start in. Every other shell admits every directory here; the
+    /// managed shell over a native directory is meaningful (its derived grant), and its WSL
+    /// admission is [`Self::check_wsl_working_directory`]'s question, asked where a WSL
+    /// directory is admitted.
+    pub fn check_shell_in_directory(
+        &self,
+        shell: SessionShell,
+        directory: &Path,
+    ) -> Result<(), String> {
+        self.check_shell(shell)?;
+        if shell != SessionShell::Wsl {
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            Err(format!("shell '{shell}' exists only on Windows"))
+        }
+        #[cfg(windows)]
+        match WslDirectory::from_run_directory(directory) {
+            Ok(Some(wsl)) => self.wsl_directory_in_target(&wsl),
+            Ok(None) => Err(
+                "is not a WSL directory in the configured distribution; the 'wsl' shell runs \
+                 inside it, so name a directory under the WSL share (for example \
+                 \\\\wsl.localhost\\<distribution>\\...)"
+                    .to_string(),
+            ),
+            Err(reason) => Err(format!(
+                "is not a valid WSL directory ({reason}); the 'wsl' shell runs inside the \
+                 configured distribution, so name a directory under the WSL share"
+            )),
+        }
+    }
+
+    /// Whether this configuration admits `shell` as a session's shell, and why not when it does
+    /// not: a WSL shell needs the managed target's distribution and runner, the sandbox on
+    /// (the native shell confines through the guest's own backends, which a sandbox-off
+    /// configuration would only pretend to apply), and, on a served process,
+    /// `wsl` in `[serve].command_targets`, as every other WSL route is gated.
+    pub fn check_shell(&self, shell: SessionShell) -> Result<(), String> {
+        if !shell.is_wsl() {
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            Err(format!("shell '{shell}' exists only on Windows"))
+        }
+        #[cfg(windows)]
+        {
+            if self.wsl_target.is_none() {
+                return Err("there is no WSL target (`[shell.wsl]`) for it to run in".to_string());
+            }
+            if !self.sandbox && shell == SessionShell::Wsl {
+                return Err("the '{shell}' shell needs `[shell].sandbox = true`".to_string());
+            }
+            let held = !self.request.profile_named_per_session
+                || self
+                    .serve_command_targets()
+                    .map_err(|error| error.to_string())?
+                    .contains(&CommandTarget::Wsl);
+            if !held {
+                return Err(
+                    "this server's `[serve].command_targets` does not name `wsl`, so no \
+                     session may run on a WSL shell"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// The native WSL target for a session on the `wsl` shell: the configured distribution and
+    /// runner, with no directory grants (the native shell reaches the distro's filesystem at
+    /// real paths, confined by the guest, so the managed grants do not bound it). `None` on
+    /// any but a Windows host, and wherever [`Self::check_shell`] refuses the shell.
+    #[cfg(windows)]
+    pub fn native_wsl(&self) -> crate::error::Result<Option<crate::subshell::Target>> {
+        use crate::error::MekaError;
+        if self.check_shell(SessionShell::Wsl).is_err() {
+            return Ok(None);
+        }
+        let Some(target) = self.wsl_target.as_ref() else {
+            return Ok(None);
+        };
+        // The pin as the wire spells it: the three Linux backends, or none when the guest picks.
+        // A value resolution let through is one of the three, by construction.
+        let backend = target.sandbox_backend.and_then(|backend| match backend {
+            SandboxBackend::Bubblewrap => Some(crate::shell::NativeBackend::Bubblewrap),
+            SandboxBackend::BubblewrapLandlock => {
+                Some(crate::shell::NativeBackend::BubblewrapLandlock)
+            }
+            SandboxBackend::Landlock => Some(crate::shell::NativeBackend::Landlock),
+            _ => None,
+        });
+        crate::subshell::Target::from_grants(
+            &target.distribution,
+            target
+                .runner
+                .as_deref()
+                .unwrap_or(crate::subshell::DEFAULT_RUNNER),
+            &[],
+            &[],
+            &[],
+            &self.directories,
+        )
+        .map(|built| built.with_sandbox_backend(backend))
+        .map(Some)
+        .map_err(|error| MekaError::Config(error.to_string()))
+    }
+
     pub fn validate(&self) -> crate::error::Result<()> {
         // Profile-selection failure (none / ambiguous / unknown name) is reported first with its
         // specific guidance. Ahead of the provider check: with an unparsed config there are no
@@ -4325,6 +4568,10 @@ impl ResolvedConfig {
         if let Some(error) = &self.config_error {
             return Err(crate::error::MekaError::Config(error.clone()));
         }
+        // A WSL default shell names machinery the configuration may not have: refused here,
+        // beside the other startup refusals, rather than at the first session that opens on it.
+        self.check_shell(self.default_shell)
+            .map_err(crate::error::MekaError::Config)?;
         #[cfg(windows)]
         {
             let cwd = std::env::current_dir().ok();

@@ -8,7 +8,7 @@ use super::*;
 /// taken away included: the reader takes this version's shape alone, and an older archive the
 /// migration module knows is brought forward before it is read. `meka session import` refuses any
 /// other version.
-pub(crate) const SESSION_EXPORT_FORMAT_VERSION: u32 = 32;
+pub(crate) const SESSION_EXPORT_FORMAT_VERSION: u32 = 33;
 
 /// [`SESSION_EXPORT_FORMAT_VERSION`], for a test above.
 #[cfg(any(test, feature = "testing"))]
@@ -202,9 +202,15 @@ fn recorded_answers_in(session: &str, answers: &str) -> meka_base::error::Result
         ))
     })
 }
-/// One session of an archive. Every key the exporter writes, `null` included, is required on read:
-/// an archive written before one existed is given it by the migration module as it is brought
-/// forward, and one at this version that lacks it is no archive this build wrote.
+/// Whether `shell` is the host shell, whose spelling an archive omits.
+fn is_host_shell(shell: &meka_base::config::SessionShell) -> bool {
+    *shell == meka_base::config::SessionShell::Host
+}
+
+/// One session of an archive. Every key the exporter writes, `null` included, is required on read,
+/// except `shell`, which an archive omits for the host shell: an archive written before sessions
+/// recorded one is given it by the migration module as it is brought forward, and one at this
+/// version that names no shell is a host-shell session.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ExportedSession {
     pub id: String,
@@ -222,6 +228,9 @@ pub struct ExportedSession {
     pub(crate) permission: Option<meka_base::permission::Permission>,
     /// Whether calls above the level were submitted for approval.
     pub(crate) approvals: bool,
+    /// The shell the session ran on, omitted for the host shell.
+    #[serde(default, skip_serializing_if = "is_host_shell")]
+    pub(crate) shell: meka_base::config::SessionShell,
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) capabilities_json: Option<String>,
     /// The workspace beyond the working directory; empty for a single-directory session.
@@ -399,6 +408,7 @@ pub async fn build_session_export(
             working_directory: meta.cwd,
             permission: meta.permission,
             approvals: meta.approvals,
+            shell: meta.shell,
             capabilities_json: meta.capabilities_json,
             additional_workspace_directories: meta.additional_roots,
             subagent_spec_json: meta.subagent_spec_json,
@@ -864,6 +874,7 @@ pub fn plan_import(
             }),
             permission,
             approvals: installation.approvals,
+            shell: session.shell,
             capabilities_json: session
                 .capabilities_json
                 .as_deref()

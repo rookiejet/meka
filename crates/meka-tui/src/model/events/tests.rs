@@ -133,6 +133,7 @@ impl Screen {
         let handle = within(runtime.create(NewSession {
             level: Permission::Read,
             approvals: false,
+            shell: None,
             profile: None,
             project: None,
             directory: root.path().to_path_buf(),
@@ -2310,6 +2311,7 @@ fn snapshot(position: i64, checklist: Vec<meka_base::checklist::ChecklistItem>) 
             settings: SessionSettings {
                 level: Permission::Read,
                 approvals: false,
+                shell: meka_base::config::SessionShell::Host,
                 profile: "mock".to_string(),
                 project: None,
                 directory: std::path::PathBuf::from("/"),

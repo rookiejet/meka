@@ -38,6 +38,7 @@ pub mod ports;
 pub mod process;
 pub mod sandbox;
 pub mod schedule;
+pub mod shell;
 pub mod skills;
 pub mod stats;
 pub mod streams;

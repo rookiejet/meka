@@ -295,6 +295,7 @@ impl Install {
         NewSession {
             level: Permission::Read,
             approvals: false,
+            shell: None,
             profile: None,
             project: None,
             directory: self.root.path().join("work"),
@@ -1410,6 +1411,141 @@ async fn a_session_opens_at_the_level_asked_else_the_recorded_one_else_the_confi
         Some(Permission::Read),
         "a refused opening writes no level"
     );
+}
+
+/// A session opens on the shell its run asks for, and the ask is on its row afterwards and
+/// stands against the native directory it opens in, where an unasked opening takes the host
+/// shell the directory implies. The asked shell runs the engine whether or not a native
+/// directory would imply another: a `managed` ask on a native directory is the bounded
+/// runner's reach beside a host session, not a session the build downgrades on the way in.
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn a_session_opens_on_the_shell_asked_for_and_records_it() {
+    use meka_base::config::SessionShell;
+
+    let install = Install::with("\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let scripts = Scripts::new();
+    let runtime = install.runtime(&scripts).await;
+    let store = runtime.store_for_test();
+    let id = stored(&install, &runtime).await;
+    let shell_after = |options: OpenOptions| {
+        let runtime = runtime.clone();
+        async move {
+            let handle = runtime.session_with(id, options);
+            let status = within(handle.status()).await.expect("opens");
+            within(handle.release(Undelivered::Stay))
+                .await
+                .expect("released");
+            status.record.settings.shell
+        }
+    };
+
+    store
+        .update_session(id, SessionPatch {
+            shell: Some(SessionShell::Managed),
+            ..SessionPatch::default()
+        })
+        .await
+        .expect("recorded");
+    assert_eq!(
+        shell_after(OpenOptions {
+            shell: Some(SessionShell::Managed),
+            ..OpenOptions::default()
+        })
+        .await,
+        SessionShell::Managed,
+        "an explicit ask stands against the directory's implication"
+    );
+    assert_eq!(row(&store, id).await.shell, SessionShell::Managed);
+    assert_eq!(
+        shell_after(OpenOptions::default()).await,
+        SessionShell::Host,
+        "an unasked opening takes the host shell the native directory implies"
+    );
+}
+
+/// The `wsl` shell is refused over a native directory at every door that names it: at creation
+/// nothing is written, at a stored opening the row keeps what it held, and at a resident
+/// shell change the session keeps its shell and its directory. The refusal names the shell,
+/// the directory, and the share to name instead.
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn the_wsl_shell_is_refused_over_a_native_directory_at_every_door() {
+    use meka_base::config::SessionShell;
+
+    let install = Install::with("\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let scripts = Scripts::new();
+    let runtime = install.runtime(&scripts).await;
+    let store = runtime.store_for_test();
+    let names_the_pairing = |error: &MekaError| {
+        let text = error.to_string();
+        text.contains("shell 'wsl'")
+            && text.contains("not a WSL directory")
+            && text.contains("wsl.localhost")
+    };
+    let store_path = store_path(&install.directories).expect("the store's path");
+    let store_empty = move || {
+        let path = store_path.clone();
+        async move {
+            let connection = rusqlite::Connection::open(path).expect("the store opens");
+            let sessions: i64 = connection
+                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+                .expect("the count reads");
+            sessions == 0
+        }
+    };
+
+    // Creation over a native directory is refused with nothing written.
+    let refused = within(created(&runtime, NewSession {
+        shell: Some(SessionShell::Wsl),
+        ..install.session()
+    }))
+    .await;
+    let error = refused
+        .err()
+        .expect("a wsl shell over a native directory is refused");
+    assert!(matches!(error, MekaError::Usage(_)), "{error:?}");
+    assert!(names_the_pairing(&error), "{error}");
+    assert!(store_empty().await, "a refused create writes no row");
+
+    // A stored opening that asks for it is refused the same way, and the row keeps its shell.
+    let id = stored(&install, &runtime).await;
+    store
+        .update_session(id, SessionPatch {
+            shell: Some(SessionShell::Managed),
+            ..SessionPatch::default()
+        })
+        .await
+        .expect("recorded");
+    let refused = within(opened(&runtime, id, OpenOptions {
+        shell: Some(SessionShell::Wsl),
+        ..OpenOptions::default()
+    }))
+    .await;
+    let error = refused
+        .err()
+        .expect("a stored opening asking for wsl over a native directory");
+    assert!(matches!(error, MekaError::Usage(_)), "{error:?}");
+    assert!(names_the_pairing(&error), "{error}");
+    assert_eq!(
+        row(&store, id).await.shell,
+        SessionShell::Managed,
+        "a refused opening leaves the row as it was"
+    );
+
+    // A resident shell change is refused, and the session keeps its shell.
+    let handle = within(runtime.create(install.session()))
+        .await
+        .expect("created");
+    let refused = within(handle.set(SettingChange::Shell(SessionShell::Wsl))).await;
+    let error = refused.expect_err("a resident shell change to wsl over a native directory");
+    assert!(matches!(error, MekaError::Usage(_)), "{error:?}");
+    assert!(names_the_pairing(&error), "{error}");
+    let status = within(handle.status()).await.expect("the session stands");
+    assert_eq!(status.record.settings.shell, SessionShell::Host);
+    within(handle.release(Undelivered::Stay))
+        .await
+        .expect("released");
 }
 
 /// The profile and the project a run asks for are on the row afterwards, and what the session

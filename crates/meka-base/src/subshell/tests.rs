@@ -746,6 +746,51 @@ fn validate_shape_refuses_a_bad_identity_or_windows_path() {
     assert!(good.validate_shape().is_ok());
 }
 
+/// A native confinement root is judged as guest text, so a POSIX root validates on a Windows
+/// host, where the host's own absolute-path rule would refuse it for carrying no drive prefix.
+/// A relative root, a `..` climb, a `.` step, an empty component and a Windows spelling all
+/// refuse, on every host.
+#[test]
+fn a_native_confinement_root_is_judged_as_guest_text() {
+    let command = |writable: &[&str]| NativeCommand {
+        backend: None,
+        writable: writable.iter().map(PathBuf::from).collect(),
+        readable: None,
+    };
+    assert!(
+        command(&["/home/dev/project"]).validate().is_ok(),
+        "a normalized guest path is a root on every host"
+    );
+    assert!(
+        command(&["/"]).validate().is_err(),
+        "the guest root itself has no normalized spelling: its split yields an empty component"
+    );
+    assert!(
+        command(&["/home/dev/project"]).validate().is_ok_and(|()| {
+            NativeCommand {
+                backend: None,
+                writable: Vec::new(),
+                readable: Some(vec![PathBuf::from("/home/dev/project")]),
+            }
+            .validate()
+            .is_ok()
+        }),
+        "a readable root is judged the same way"
+    );
+    for root in [
+        "home/dev",
+        "/home/../etc",
+        "/home/./dev",
+        "/home//dev",
+        r"C:\work",
+    ] {
+        assert!(
+            command(&[root]).validate().is_err(),
+            "{root:?} is no guest root"
+        );
+    }
+}
+
 /// A mask covers its own path and everything beneath it, matched the way Windows names a
 /// tree, and nothing beside, above or merely adjacent to it.
 #[test]
@@ -830,6 +875,7 @@ fn transfer_request(transfer: Transfer, scratch: Option<Scratch>, script: &str) 
         scratch,
         transfer: Some(transfer),
         admit: false,
+        native: None,
     }
 }
 

@@ -178,7 +178,11 @@ async fn serve() -> Result<i32> {
     };
     // The resolver source the spawn bound, held for the whole run: Bubblewrap mounts it as it
     // starts, and the guard removes it when this function returns, however it returns.
-    let (mut command, stdout, stderr, prepared, start, _resolver) = spawn(&request)?;
+    let (mut command, stdout, stderr, prepared, start, _resolver) = if request.native.is_some() {
+        spawn_native(&request)?
+    } else {
+        spawn(&request)?
+    };
     // The guest proves its sandbox and then asks the host for the one line that permits the start.
     // Setup can outlast both the lease and the deadline, and it runs inside Bubblewrap, so the
     // checks that matter happen here, before the permit, rather than only after the shell has
@@ -537,6 +541,76 @@ async fn await_permit(
     }
 }
 
+/// The login environment this uid carries in the distribution: the account's home directory,
+/// name and shell from its passwd entry, and the conventional PATH. These are the variables
+/// a shell command expects a login to have provided, derived here from the uid alone because
+/// nothing trustworthy arrives in this process's environment to derive them from.
+fn guest_login_environment() -> Vec<(String, String)> {
+    let mut environment = vec![(
+        "PATH".to_string(),
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+    )];
+    // SAFETY: getpwuid with this process's own uid; the entry it returns is static storage
+    // the caller must copy before any other passwd call, which the reads below do at once.
+    let entry = unsafe { libc::getpwuid(libc::getuid()) };
+    if !entry.is_null() {
+        // SAFETY: a non-null passwd entry holds NUL-terminated strings; each is copied into
+        // an owned String before this function returns, while the static entry stays valid.
+        let (name, directory, shell) = unsafe {
+            (
+                c_str((*entry).pw_name),
+                c_str((*entry).pw_dir),
+                c_str((*entry).pw_shell),
+            )
+        };
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
+            environment.push(("USER".to_string(), name.clone()));
+            environment.push(("LOGNAME".to_string(), name));
+        }
+        if let Some(directory) = directory.filter(|directory| !directory.is_empty()) {
+            environment.push(("HOME".to_string(), directory));
+        }
+        if let Some(shell) = shell.filter(|shell| !shell.is_empty()) {
+            environment.push(("SHELL".to_string(), shell));
+        }
+    }
+    environment
+}
+
+/// One NUL-terminated C string as an owned String, or None for a null pointer.
+fn c_str(pointer: *const libc::c_char) -> Option<String> {
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: the caller establishes that pointer is NUL-terminated and stays valid for the
+    // copy; this helper only reads through it.
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Fill this process's environment with the login variables it lacks, so the spawns below
+/// cull their children's environment from a sane base. The bootstrap launches this runner
+/// under an empty environment, whose only export is the shell's PWD; without seeding,
+/// commands run with no HOME, USER or PATH of their own, and an empty HOME misdirects the
+/// tools that read one. Values already present are never overwritten, and nothing is taken
+/// from the inherited environment: every seeded value derives from this uid's passwd entry.
+/// Runs before any thread exists, which is what makes setting variables here sound.
+fn seed_runner_environment() {
+    for (name, value) in guest_login_environment() {
+        let present = std::env::var_os(&name).is_some_and(|current| !current.is_empty());
+        if !present {
+            // SAFETY: no other thread is running yet, so no concurrent environment access
+            // can race this write.
+            unsafe {
+                std::env::set_var(&name, &value);
+            }
+        }
+    }
+}
+
 /// Serve a single request without opening any installation state or loading user shell profiles.
 pub fn run() -> i32 {
     let result = (|| {
@@ -545,6 +619,7 @@ pub fn run() -> i32 {
             unsafe { libc::getuid() } != 0 && unsafe { libc::geteuid() } != 0,
             "the subshell runner must run as a non-root guest user"
         );
+        seed_runner_environment();
         // An inherited terminal can make Bubblewrap bind the host console into /dev. The host
         // must drain streams it owns, not hand the guest a terminal or an open socket.
         for descriptor in ["/proc/self/fd/1", "/proc/self/fd/2"] {
@@ -3358,6 +3433,365 @@ fn resolver_source() -> Result<ResolverSource> {
     Ok(ResolverSource { directory, path })
 }
 
+/// The trusted Bubblewrap this guest may confine with: canonicalized under `/usr`, every
+/// ancestor root-owned-only. The one definition both spawns share, so neither can be handed a
+/// `bwrap` the guest user could have replaced.
+fn trusted_bubblewrap() -> Result<PathBuf> {
+    let bubblewrap = std::fs::canonicalize(BUBBLEWRAP)
+        .context("a native WSL shell requires Bubblewrap at /usr/bin/bwrap")?;
+    ensure!(
+        bubblewrap.starts_with("/usr") && bubblewrap.ancestors().all(super::only_root_can_write),
+        "a native WSL shell requires a root-owned Bubblewrap installation"
+    );
+    Ok(bubblewrap)
+}
+
+/// Which backend a native command runs under, resolved as a native Linux host resolves one:
+/// the pin when there is one, else Bubblewrap where it probes usable and Landlock otherwise.
+/// Bubblewrap's probe here is the same smoke test the host runs, since a `bwrap` that cannot
+/// open its sandbox in this guest must not be picked by its mere presence. A pin the guest
+/// cannot honour fails closed with the reason and the remedy, never a quieter backend.
+fn native_backend(request: &Request) -> Result<crate::shell::NativeBackend> {
+    use crate::shell::NativeBackend as SandboxBackend;
+    let native = request
+        .native
+        .as_ref()
+        .context("a native spawn requires a native command")?;
+    match native.backend {
+        Some(backend @ (SandboxBackend::Bubblewrap | SandboxBackend::BubblewrapLandlock)) => {
+            let bubblewrap = trusted_bubblewrap()?;
+            match super::bubblewrap::smoke_test_bwrap(
+                &bubblewrap,
+                super::bubblewrap::BWRAP_PROBE_TIMEOUT,
+            ) {
+                super::bubblewrap::SmokeResult::Success => Ok(backend),
+                super::bubblewrap::SmokeResult::UserNamespaceDenied { stderr } => bail!(
+                    "the native WSL shell cannot use Bubblewrap in this distribution: user \
+                     namespaces are denied ({stderr}); allow unprivileged user namespaces, or \
+                     pin `[shell.wsl].sandbox_backend = \"landlock\"`"
+                ),
+                super::bubblewrap::SmokeResult::OtherFailure { reason } => bail!(
+                    "the native WSL shell cannot use Bubblewrap in this distribution: {reason}; \
+                     install a working `bubblewrap` package, or pin \
+                     `[shell.wsl].sandbox_backend = \"landlock\"`"
+                ),
+            }
+        }
+        Some(backend @ SandboxBackend::Landlock) => {
+            match super::landlock::landlock_abi_or_errno() {
+                Ok(abi) if abi >= super::landlock::MIN_LANDLOCK_ABI => Ok(backend),
+                _ => bail!(
+                    "the native WSL shell cannot use Landlock in this distribution: WSL's \
+                     seccomp profile blocks the Landlock syscalls, so no ABI can be read; \
+                     pin `[shell.wsl].sandbox_backend = \"bubblewrap\"` instead"
+                ),
+            }
+        }
+        None => {
+            if let Ok(bubblewrap) = trusted_bubblewrap()
+                && matches!(
+                    super::bubblewrap::smoke_test_bwrap(
+                        &bubblewrap,
+                        super::bubblewrap::BWRAP_PROBE_TIMEOUT,
+                    ),
+                    super::bubblewrap::SmokeResult::Success
+                )
+            {
+                return Ok(SandboxBackend::Bubblewrap);
+            }
+            match super::landlock::landlock_abi_or_errno() {
+                Ok(abi) if abi >= super::landlock::MIN_LANDLOCK_ABI => Ok(SandboxBackend::Landlock),
+                _ => bail!(
+                    "no sandbox backend is usable in this distribution for a native WSL shell: \
+                     Bubblewrap did not probe usable and Landlock is unavailable (WSL's \
+                     seccomp profile blocks its syscalls); install `bubblewrap`, or run the \
+                     session on the `managed` shell"
+                ),
+            }
+        }
+    }
+}
+
+/// The tmpfs masks a native command runs under: the socket directories a confined command
+/// must not reach, where they exist. The same set the host's Bubblewrap spawn masks.
+fn native_masks() -> Vec<PathBuf> {
+    let mut masks: Vec<PathBuf> = ["/tmp", "/run", "/var/tmp"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && Path::new(&xdg).is_absolute()
+    {
+        masks.push(xdg.into());
+    }
+    masks.into_iter().filter(|path| path.is_dir()).collect()
+}
+
+/// Spawn one native-shell command under its resolved backend, shaped exactly as the managed
+/// spawn is shaped for the collector: a tree with piped streams, the readiness pipe the inner
+/// verb reports on, and the start pipe the host permits through. The difference is the root
+/// the command starts in: the distribution's own filesystem at real paths, confined by
+/// Bubblewrap binds or by Landlock grants, never a private tmpfs holding only mounts. Every
+/// backend execs the same inner verb: it proves the layer it was handed, reports readiness,
+/// waits for the host's start byte, and only then forks the shell.
+fn spawn_native(
+    request: &Request,
+) -> Result<(
+    crate::process::Tree,
+    tokio::process::ChildStdout,
+    tokio::process::ChildStderr,
+    OwnedFd,
+    OwnedFd,
+    Option<ResolverSource>,
+)> {
+    use crate::shell::NativeBackend as SandboxBackend;
+    let native = request
+        .native
+        .as_ref()
+        .context("a native spawn requires a native command")?;
+    let working_directory = match &request.working_directory {
+        MountRoot::Guest(path) => path.clone(),
+        MountRoot::Windows(_) => {
+            bail!("a native-shell request runs in a guest directory, not a Windows-backed one")
+        }
+    };
+    let unconfined = matches!(request.access, Permission::Unrestricted);
+    let backend = if unconfined {
+        None
+    } else {
+        Some(native_backend(request)?)
+    };
+    let (marker, prepared) = tokio::net::unix::pipe::pipe()?;
+    let marker = marker.into_blocking_fd()?;
+    let prepared = prepared.into_nonblocking_fd()?;
+    let (start, start_reader) = tokio::net::unix::pipe::pipe()?;
+    let start = start.into_blocking_fd()?;
+    let start_reader = start_reader.into_blocking_fd()?;
+    let parent = std::process::id() as libc::pid_t;
+    let executable =
+        File::open("/proc/self/exe").context("cannot pin the guest runner executable")?;
+
+    // The inner verb's argv, shared by every backend: the pipes it reports and waits on, the
+    // network it may reach, whether the Landlock layer is its to enact, and the writable and
+    // readable roots in guest spelling. `run_native_command` reads exactly this shape.
+    let layer = matches!(backend, Some(SandboxBackend::BubblewrapLandlock));
+    let mut inner: Vec<std::ffi::OsString> = vec![
+        format!("/proc/self/fd/{}", executable.as_raw_fd()).into(),
+        "subshell-exec".into(),
+        "--native".into(),
+        "--ready-descriptor".into(),
+        marker.as_raw_fd().to_string().into(),
+        "--start-descriptor".into(),
+        start_reader.as_raw_fd().to_string().into(),
+        "--network".into(),
+        request.network.name().into(),
+    ];
+    if layer {
+        inner.push("--layer".into());
+    }
+    for root in &native.writable {
+        inner.push("--writable".into());
+        inner.push(root.as_os_str().to_owned());
+    }
+    for path in native.readable.as_deref().unwrap_or_default() {
+        if path == Path::new("/dev") || path == Path::new("/proc") {
+            continue;
+        }
+        inner.push("--read-only".into());
+        inner.push(path.as_os_str().to_owned());
+    }
+    inner.push("--".into());
+    inner.push(request.script.clone().into());
+
+    let tree = match backend {
+        Some(SandboxBackend::Landlock) => {
+            // Standalone Landlock: no namespace, as on a native host. The inner verb is the
+            // shell's parent here, not its namespace init, and Landlock is enacted inside it
+            // before the shell forks: the grants are planned in this process (the walk may
+            // allocate) and applied there (it may not), over the writable and readable roots
+            // and the guest's private directories, which no grant may cover.
+            let abi = super::landlock::landlock_abi_or_errno()
+                .ok()
+                .filter(|abi| *abi >= super::landlock::MIN_LANDLOCK_ABI)
+                .context("Landlock became unavailable")?;
+            let private = crate::workspace::private_directories(&guest_directories());
+            let grants = super::landlock_grants(
+                abi,
+                &native.writable,
+                native.readable.as_deref(),
+                &[],
+                &private,
+            );
+            let network = request.network;
+            let mut command =
+                tokio::process::Command::new(format!("/proc/self/fd/{}", executable.as_raw_fd()));
+            command
+                .env_clear()
+                .envs(super::sandbox_child_env())
+                .current_dir(&working_directory)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .args(inner.iter().skip(1));
+            // SAFETY: only async-signal-safe calls over values planned above. The two pipes
+            // and the pinned executable cross into the child by descriptor; the pre-exec
+            // clears close-on-exec for exactly them, then enacts Landlock.
+            unsafe {
+                crate::process::spawn_tree_with_pre_exec(&mut command, move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1
+                        || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        libc::_exit(RUNNER_ERROR);
+                    }
+                    for descriptor in [
+                        executable.as_raw_fd(),
+                        marker.as_raw_fd(),
+                        start_reader.as_raw_fd(),
+                    ] {
+                        if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    // SAFETY: single-threaded between fork and exec; grants planned above.
+                    super::apply_landlock(abi, &grants, network)
+                        .map_err(std::io::Error::from_raw_os_error)?;
+                    Ok(())
+                })
+            }
+            .context("cannot start the native Landlock command")?
+        }
+        _ => {
+            // Bubblewrap over the distro's own root, or a plain shell when the session is
+            // unconfined. The argv mirrors the host's Bubblewrap spawn: read-only bind of
+            // `/` (or an empty root with only the readable paths bound in), the namespace
+            // unshares, the socket-directory masks, the writable binds at their real paths,
+            // the private directories masked last, and an explicit `--chdir` so a directory
+            // the sandbox does not hold fails loudly instead of landing in `$HOME`.
+            let mut command = if unconfined {
+                let mut direct = tokio::process::Command::new(format!(
+                    "/proc/self/fd/{}",
+                    executable.as_raw_fd()
+                ));
+                direct
+                    .env_clear()
+                    .envs(super::sandbox_child_env())
+                    .current_dir(&working_directory)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .args(inner.iter().skip(1));
+                direct
+            } else {
+                let bubblewrap = trusted_bubblewrap()?;
+                if layer && super::layer_landlock_abi().is_none() {
+                    bail!(
+                        "the native WSL shell cannot use Bubblewrap with Landlock in this \
+                         distribution: WSL's seccomp profile blocks the Landlock syscalls, so \
+                         the layer cannot be enacted; pin \
+                         `[shell.wsl].sandbox_backend = \"bubblewrap\"` instead"
+                    );
+                }
+                let private = crate::workspace::private_directories(&guest_directories());
+                let readable = native.readable.as_deref();
+                let mut wrapped = tokio::process::Command::new(bubblewrap);
+                wrapped
+                    .env_clear()
+                    .envs(super::sandbox_child_env())
+                    .current_dir("/")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let root: &[&str] = match readable {
+                    Some(_) => &["--tmpfs", "/"],
+                    None => &["--ro-bind", "/", "/"],
+                };
+                wrapped.args(["--new-session", "--die-with-parent"]);
+                wrapped.args(root);
+                wrapped.args([
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--unshare-user",
+                    "--unshare-pid",
+                    "--unshare-uts",
+                    "--unshare-ipc",
+                    "--unshare-cgroup-try",
+                ]);
+                if request.network != crate::network::Network::Host {
+                    wrapped.arg("--unshare-net");
+                }
+                for mask in native_masks() {
+                    wrapped.arg("--tmpfs").arg(&mask);
+                }
+                for path in readable.unwrap_or_default() {
+                    if path == Path::new("/dev") || path == Path::new("/proc") {
+                        continue;
+                    }
+                    wrapped.arg("--ro-bind-try").arg(path).arg(path);
+                }
+                if readable.is_none()
+                    && !crate::workspace::is_masked_root(&working_directory, &private)
+                {
+                    wrapped
+                        .arg("--ro-bind-try")
+                        .arg(&working_directory)
+                        .arg(&working_directory);
+                }
+                for root_path in &native.writable {
+                    wrapped.arg("--bind-try").arg(root_path).arg(root_path);
+                }
+                for directory in crate::workspace::pinned_ancestors(&native.writable, &private) {
+                    wrapped
+                        .arg("--bind-try")
+                        .arg(directory.clone())
+                        .arg(directory);
+                }
+                for directory in &private {
+                    wrapped.arg("--tmpfs").arg(directory);
+                }
+                wrapped.arg("--chdir").arg(&working_directory);
+                wrapped.arg("--");
+                wrapped.args(&inner);
+                wrapped
+            };
+            // SAFETY: only async-signal-safe calls over descriptors this spawn owns. The
+            // pipes and the pinned executable cross into the child by descriptor; everything
+            // else stays close-on-exec.
+            unsafe {
+                crate::process::spawn_tree_with_pre_exec(&mut command, move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1
+                        || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        libc::_exit(RUNNER_ERROR);
+                    }
+                    for descriptor in [
+                        executable.as_raw_fd(),
+                        marker.as_raw_fd(),
+                        start_reader.as_raw_fd(),
+                    ] {
+                        if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            .context("cannot start the native Bubblewrap command")?
+        }
+    };
+    let mut tree = tree;
+    let stdout = tree.take_stdout()?;
+    let stderr = tree.take_stderr()?;
+    Ok((tree, stdout, stderr, prepared, start, None))
+}
+
 fn spawn(
     request: &Request,
 ) -> Result<(
@@ -3978,8 +4412,6 @@ pub fn run_command(
     network: crate::network::Network,
     script: &str,
 ) -> anyhow::Error {
-    use std::os::unix::process::CommandExt as _;
-
     let setup: Result<()> = (|| {
         // This runner stays namespace PID 1 for the whole command. A command that execs its way
         // into PID 1 would be able to drop the parent-death signal from a non-leader thread; and a
@@ -4085,39 +4517,51 @@ pub fn run_command(
             network,
         )?;
         mark_extra_close_on_exec()?;
-        // SAFETY: the buffer contains a single initialized byte. write checks the descriptor.
-        if unsafe { libc::write(ready_descriptor, [SETUP_READY].as_ptr().cast(), 1) } != 1 {
-            return Err(io::Error::last_os_error()).context("cannot signal guest readiness");
-        }
-        // Setup is proved and reported; the host decides whether the command may exist. Nothing in
-        // this namespace runs the shell until that byte arrives, and an absent host is a refusal
-        // rather than a default start.
-        let mut start = [0u8];
-        loop {
-            // SAFETY: the descriptor is open and the buffer is one byte the kernel may fill.
-            let read = unsafe { libc::read(start_descriptor, start.as_mut_ptr().cast(), 1) };
-            if read == 1 {
-                ensure!(
-                    start[0] == SETUP_READY,
-                    "the host sent an unexpected start marker"
-                );
-                break;
-            }
-            if read == 0 {
-                bail!("the host ended before the sandbox was started");
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error).context("cannot read the guest start pipe");
-            }
-        }
         Ok(())
     })();
     if let Err(error) = setup {
         return error;
     }
-    // The shell is a child, never the namespace init, so this process keeps the parent-death
-    // signal that Bubblewrap installed and the seccomp rule that forbids clearing it.
+    await_start_and_run(ready_descriptor, start_descriptor, script)
+}
+
+/// Report readiness, wait for the host's start byte, run the shell as a child and report its
+/// end: the sequence both inner verbs share once their confinement is proved. Never returns on
+/// success (the process leaves by `_exit`), and every failure path ends the shell it started.
+fn await_start_and_run(
+    ready_descriptor: RawFd,
+    start_descriptor: RawFd,
+    script: &str,
+) -> anyhow::Error {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: the buffer contains a single initialized byte. write checks the descriptor.
+    if unsafe { libc::write(ready_descriptor, [SETUP_READY].as_ptr().cast(), 1) } != 1 {
+        return anyhow::Error::new(io::Error::last_os_error())
+            .context("cannot signal guest readiness");
+    }
+    // Setup is proved and reported; the host decides whether the command may exist. Nothing
+    // runs the shell until that byte arrives, and an absent host is a refusal rather than a
+    // default start.
+    let mut start = [0u8];
+    loop {
+        // SAFETY: the descriptor is open and the buffer is one byte the kernel may fill.
+        let read = unsafe { libc::read(start_descriptor, start.as_mut_ptr().cast(), 1) };
+        if read == 1 {
+            if start[0] != SETUP_READY {
+                return anyhow::anyhow!("the host sent an unexpected start marker");
+            }
+            break;
+        }
+        if read == 0 {
+            return anyhow::anyhow!("the host ended before the sandbox was started");
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return anyhow::Error::new(error).context("cannot read the guest start pipe");
+        }
+    }
+    // The shell is a child, never the namespace init where there is one, so this process keeps
+    // the parent-death signal Bubblewrap installed and any seccomp rule forbidding clearing it.
     // SAFETY: the setup above leaves this process single-threaded, so the child may only run
     // async-signal-safe code before exec. Both branches own the descriptors they inherited.
     let child = unsafe { libc::fork() };
@@ -4126,6 +4570,14 @@ pub fn run_command(
             .context("cannot start the guest shell");
     }
     if child == 0 {
+        // The shell leads its own process group, so the teardown can end the command's whole
+        // group by number without reaching any other process: a background job the shell
+        // leaves behind stays in this group unless it starts a session of its own.
+        // SAFETY: setpgid is async-signal-safe and has no precondition beyond this child
+        // not leading a group already, which a freshly forked child never does.
+        unsafe {
+            libc::setpgid(0, 0);
+        }
         let error = std::process::Command::new(SHELL)
             .args(["-c", script])
             .exec();
@@ -4133,13 +4585,14 @@ pub fn run_command(
         // SAFETY: no destructors may run in a forked child before exec.
         unsafe { libc::_exit(RUNNER_ERROR) }
     }
-    // The fork succeeded: the namespace process exists. This second marker is the acknowledgement
-    // that the host's permit became an observed start, written only after the shell is a real
-    // process. A host that cannot be told has withdrawn; the shell is ended with the runner.
+    // The fork succeeded: the namespace process exists. This second marker is the
+    // acknowledgement that the host's permit became an observed start, written only after the
+    // shell is a real process. A host that cannot be told has withdrawn; the shell is ended
+    // with the runner.
     // SAFETY: the descriptor is open and the buffer is a single initialized byte.
     if unsafe { libc::write(ready_descriptor, [SETUP_STARTED].as_ptr().cast(), 1) } != 1 {
         let error = io::Error::last_os_error();
-        // SAFETY: `child` is this runner's own forked shell; SIGKILL ends it and its namespace.
+        // SAFETY: `child` is this runner's own forked shell; SIGKILL ends it.
         unsafe { libc::kill(child, libc::SIGKILL) };
         return anyhow::Error::new(error).context("cannot report the guest start");
     }
@@ -4159,11 +4612,12 @@ pub fn run_command(
         }
     }
     // The shell may have left background processes, which the kernel reparents to PID 1. The
-    // command's lifetime ends with the shell, as it did when the shell was PID 1 itself, so take
-    // the rest of the namespace down before leaving. PID 1 is excluded from `kill(-1)`.
-    // SAFETY: SIGKILL to every other process in this private namespace is the teardown this
-    // runner owns; the call cannot be undone and has no memory-safety preconditions.
-    unsafe { libc::kill(-1, libc::SIGKILL) };
+    // command's lifetime ends with the shell, so end its process group before leaving; in a
+    // private PID namespace, where this runner is PID 1, sweep the namespace too, for the
+    // processes that started a session of their own to escape the group. The sweep is gated
+    // on PID 1 because kill(-1) otherwise signals every process this uid may signal in the
+    // whole distribution, the user's own terminal shell included.
+    end_command_processes(child);
     if libc::WIFEXITED(status) {
         // SAFETY: exit never returns and needs no cleanup beyond the teardown above.
         unsafe { libc::_exit(libc::WEXITSTATUS(status)) }
@@ -4181,6 +4635,77 @@ pub fn run_command(
     }
     // SAFETY: exit never returns.
     unsafe { libc::_exit(RUNNER_ERROR) }
+}
+
+/// End the command the shell left running, at the shell's process group. Where this runner
+/// is PID 1 of a private PID namespace, sweep the namespace as well, for the background
+/// processes that started a session of their own to escape the group. Everywhere else the
+/// sweep is refused: there, kill(-1) signals every process this uid may signal across the
+/// whole distribution, the operator's own terminal shell among them.
+fn end_command_processes(child: libc::pid_t) {
+    // SAFETY: kill has no preconditions; a group already gone simply answers ESRCH.
+    unsafe {
+        libc::kill(-child, libc::SIGKILL);
+    }
+    if unsafe { libc::getpid() } == 1 {
+        // SAFETY: in this runner's private namespace, -1 reaches only the processes the
+        // namespace holds, and every one of them is this command's own.
+        unsafe {
+            libc::kill(-1, libc::SIGKILL);
+        }
+    }
+}
+
+/// The native shell's inner verb: the shell's parent under every backend, already inside
+/// Bubblewrap where there is one. It enacts the Landlock layer only where the backend asks
+/// for it (`bubblewrap-landlock`), under the syscall filter every guest command runs behind,
+/// and then reports readiness and waits for the host's start byte. The writable and readable
+/// roots arrive as the mount groups, which is all the layer needs.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the guest pipes, the mount groups the CLI hands over, the network setting and the script are one flat invocation with a single caller"
+)]
+pub fn run_native_command(
+    ready_descriptor: RawFd,
+    start_descriptor: RawFd,
+    writable: &[PathBuf],
+    read_only: &[PathBuf],
+    layer: bool,
+    network: crate::network::Network,
+    script: &str,
+) -> anyhow::Error {
+    let setup: Result<()> = (|| {
+        ensure!(ready_descriptor > 2, "missing the guest readiness pipe");
+        ensure!(start_descriptor > 2, "missing the guest start pipe");
+        ensure!(
+            start_descriptor != ready_descriptor,
+            "the guest readiness and start pipes must be distinct"
+        );
+        restrict_command_syscalls(network)?;
+        if layer {
+            let mut readable: Vec<PathBuf> = writable
+                .iter()
+                .chain(read_only)
+                .cloned()
+                .chain([PathBuf::from("/proc"), PathBuf::from("/dev")])
+                .collect();
+            if network == crate::network::Network::Host {
+                readable.push(PathBuf::from(RESOLVER_FILE));
+            }
+            super::confine_command(
+                writable,
+                Some(&readable),
+                &[PathBuf::from(TEMPORARY_DIRECTORY)],
+                network,
+            )?;
+        }
+        mark_extra_close_on_exec()?;
+        Ok(())
+    })();
+    if let Err(error) = setup {
+        return error;
+    }
+    await_start_and_run(ready_descriptor, start_descriptor, script)
 }
 
 #[cfg(test)]

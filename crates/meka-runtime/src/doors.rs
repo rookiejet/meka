@@ -496,11 +496,27 @@ impl Installation {
         self.config.require_readable_config()
     }
 
-    /// The canonical spelling and managed WSL admission of a working directory, through the same
-    /// door a session's creation or change asks. Hosts name this rather than resolving a WSL share
-    /// themselves.
+    /// The canonical spelling and admission of a working directory, through the same door a
+    /// session's creation or change asks. Hosts name this rather than resolving a WSL share
+    /// themselves. The shell settles from the directory over the configured default, as a new
+    /// session's does, so a WSL directory is admitted natively unless the caller names
+    /// `managed` through [`Self::prepare_working_directory_as`].
     pub async fn prepare_working_directory(&self, path: &Path) -> Result<PathBuf> {
-        crate::assembly::prepare_working_directory(self.config.as_ref(), path).await
+        let spelling = crate::assembly::canonical_directory(path)?;
+        let shell =
+            crate::assembly::shell_for_directory(&spelling, self.config.default_shell, None);
+        crate::assembly::prepare_working_directory(self.config.as_ref(), &spelling, shell).await
+    }
+
+    /// [`Self::prepare_working_directory`] under a shell the caller names, for a door that
+    /// copies a session whose shell its copy takes: admission follows that shell, as the
+    /// fork's does.
+    pub async fn prepare_working_directory_as(
+        &self,
+        path: &Path,
+        shell: meka_base::config::SessionShell,
+    ) -> Result<PathBuf> {
+        crate::assembly::prepare_working_directory(self.config.as_ref(), path, shell).await
     }
 
     /// The distribution a managed WSL working directory must name, omitted when this installation
@@ -1114,11 +1130,9 @@ impl BuiltinTools {
             },
         };
         let cwd = std::env::current_dir()?;
-        #[cfg(windows)]
-        let managed_wsl_cwd = cwd.clone();
         let mut cells = meka_tools::session::SessionCells::new(
             shared_permission,
-            meka_base::workspace::SharedCwd::new(cwd),
+            meka_base::workspace::SharedCwd::new(cwd.clone()),
             meka_base::workspace::SharedRoots::default(),
             meka_provider::PublishedProfile::unbound(),
             Arc::new(meka_base::ports::Unattended),
@@ -1131,8 +1145,27 @@ impl BuiltinTools {
             .into_iter()
             .map(|(name, target)| (name, Arc::new(target)))
             .collect();
+        // The shell a session opened here settles on, from this directory over the configured
+        // default, as a new session's does: the reach the catalog lists follows it. The
+        // managed target stands beside it on every shell but the native `wsl` one, as a
+        // session build installs it, so the listing shows what a session would be offered.
+        let shell = crate::assembly::shell_for_directory(&cwd, config.default_shell, None);
         #[cfg(windows)]
-        cells.set_managed_wsl(config.managed_wsl(Some(&managed_wsl_cwd))?.map(Arc::new));
+        {
+            use meka_base::config::SessionShell;
+            let managed = (shell != SessionShell::Wsl)
+                .then(|| config.managed_wsl(Some(&cwd)))
+                .transpose()?
+                .flatten();
+            let native = (shell == SessionShell::Wsl)
+                .then(|| config.native_wsl())
+                .transpose()?
+                .flatten();
+            cells.set_managed_wsl(managed.map(Arc::new));
+            cells.set_shell(shell, native.map(Arc::new));
+        }
+        #[cfg(not(windows))]
+        cells.set_shell(shell);
         let unopened = Arc::new(Unopened);
         let registry = meka_tools::ToolRegistry::build_default(
             &materials,

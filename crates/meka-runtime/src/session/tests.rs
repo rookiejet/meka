@@ -627,6 +627,7 @@ impl Setup {
         let settings = SessionSettings {
             level: agent.cells().permission.get(),
             approvals: agent.cells().permission.approvals(),
+            shell: agent.cells().shell.get(),
             profile: agent.profile(),
             project: agent.project(),
             directory: agent.cells().cwd.get(),

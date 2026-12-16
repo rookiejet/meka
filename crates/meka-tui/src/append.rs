@@ -1125,6 +1125,17 @@ impl<'held> Append<'held> {
             SlashCommand::Profile(None) => {
                 self.reply(format!("Profile: {}", self.record.settings.profile));
             }
+            SlashCommand::Shell(None) => self.reply(format!(
+                "Shell: {}. `/shell <shell>` changes it",
+                self.record.settings.shell
+            )),
+            SlashCommand::Shell(Some(name)) => match name.parse::<meka_base::config::SessionShell>() {
+                Ok(shell) => self.change(
+                    SettingChange::Shell(shell),
+                    Some(format!("Shell set to: {shell}")),
+                ),
+                Err(error) => self.reply(error),
+            },
             SlashCommand::Permission(None) => self.reply(format!(
                 "Permission level: {}. `/permission <level>` changes it.",
                 self.record.settings.level

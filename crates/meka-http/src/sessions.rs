@@ -68,10 +68,12 @@ pub(crate) async fn create(
     };
     let levels = state.runtime.installation().levels();
     let level = requested_level(body.permission.as_deref(), levels.default)?;
+    let shell = requested_shell(body.shell.as_deref())?;
     let capabilities: SessionCapabilities = body.capabilities.into();
     let new = NewSession {
         level,
         approvals: body.approvals.unwrap_or(levels.approvals),
+        shell,
         profile: body.profile,
         // Empty is the one spelling for none, as it is on a `PATCH`.
         project: body.project.filter(|name| !name.is_empty()),
@@ -269,12 +271,17 @@ pub(crate) async fn patch(
         )?),
         None => None,
     };
+    let shell = requested_shell(body.shell.as_deref())?;
     // What a turn reads opens the session to be changed; what the row alone holds does not.
-    let opens = level.is_some() || body.approvals.is_some() || body.working_directory.is_some();
+    let opens = level.is_some()
+        || body.approvals.is_some()
+        || body.working_directory.is_some()
+        || shell.is_some();
     let changes: Vec<SettingChange> = [
         body.title.map(|title| SettingChange::Title(Some(title))),
         level.map(SettingChange::Level),
         body.approvals.map(SettingChange::Approvals),
+        shell.map(SettingChange::Shell),
         body.working_directory.map(SettingChange::Directory),
         body.profile.map(SettingChange::Profile),
         // Empty is the one spelling for none.
@@ -399,10 +406,6 @@ pub(crate) async fn fork(
     raw_body: Bytes,
 ) -> Result<(StatusCode, Json<SessionResponse>), ProblemDetail> {
     let body = fork_body(&raw_body)?;
-    let directory = match body.working_directory.as_deref() {
-        Some(path) => Some(accepted_cwd(&state, path).await?),
-        None => None,
-    };
     let unless_changed = unless_changed(&state, id, &headers).await?;
     let catalog = state.runtime.catalog();
     // The source's, which its copy takes with it.
@@ -410,6 +413,18 @@ pub(crate) async fn fork(
         .spawn_terms(id)
         .await
         .map_err(|error| agent_build_problem(id, "failed to read session", error))?;
+    // The copy takes the source session's shell, so its directory is admitted under it.
+    let directory = match body.working_directory.as_deref() {
+        Some(path) => {
+            let source_shell = catalog
+                .show(id)
+                .await
+                .map(|record| record.record.settings.shell)
+                .map_err(|error| agent_build_problem(id, "failed to read session", error))?;
+            Some(accepted_cwd_as(&state, path, source_shell).await?)
+        }
+        None => None,
+    };
     let fork = Fork {
         at_turn: body.turn_id,
         unless_changed,
@@ -616,6 +631,10 @@ pub(crate) struct CreateSessionRequest {
     /// Whether a call above the level is submitted for approval rather than refused. Defaults to
     /// the server's `[permissions].approvals`.
     pub(crate) approvals: Option<bool>,
+    /// The shell the session runs its commands in: `host`, `wsl` (the native Linux shell of the
+    /// default WSL distribution), or `managed` (the bounded WSL runner). Absent settles from the
+    /// working directory: a WSL directory takes `wsl`, any other the server's configured default.
+    pub(crate) shell: Option<String>,
     /// Profile the session runs on, and keeps for the rest of its life unless a later PATCH moves
     /// it. Defaults to the server's own default profile. Must name a profile in `config.toml`;
     /// `GET /v1/profiles` lists them.
@@ -817,6 +836,22 @@ pub(crate) fn no_default_directory(error: std::io::Error) -> ProblemDetail {
     )
 }
 
+/// The shell a creation or a patch asks for, refused as a 422 when it names none.
+pub(crate) fn requested_shell(
+    value: Option<&str>,
+) -> Result<Option<meka_base::config::SessionShell>, ProblemDetail> {
+    match value {
+        Some(value) => value.parse().map(Some).map_err(|error| {
+            ProblemDetail::new(
+                ErrorKind::InvalidBody,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("invalid `shell` value: {error}"),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
 /// The level a creation asks for, `default` when it names none, refused as a 422 when it names
 /// no level.
 pub(crate) fn requested_level(
@@ -835,9 +870,9 @@ pub(crate) fn requested_level(
     }
 }
 
-/// A caller's working directory through the one admission: canonical spelling, the managed WSL
-/// rules, and a bounded runner preflight for a WSL directory. Refused as a 422 like every other
-/// field of the body.
+/// A caller's working directory through the one admission: canonical spelling, the WSL rules
+/// for the shell the session settles on, and a bounded runner preflight for a managed WSL
+/// directory. Refused as a 422 like every other field of the body.
 pub(crate) async fn accepted_cwd(
     state: &ServeState,
     path: &std::path::Path,
@@ -847,6 +882,21 @@ pub(crate) async fn accepted_cwd(
         .runtime
         .installation()
         .prepare_working_directory(path)
+        .await
+        .map_err(|error| ProblemDetail::for_error(&error, false))
+}
+
+/// [`accepted_cwd`] under a shell the caller names, for a door that copies a session whose
+/// shell its copy takes.
+pub(crate) async fn accepted_cwd_as(
+    state: &ServeState,
+    path: &std::path::Path,
+    shell: meka_base::config::SessionShell,
+) -> Result<std::path::PathBuf, ProblemDetail> {
+    state
+        .runtime
+        .installation()
+        .prepare_working_directory_as(path, shell)
         .await
         .map_err(|error| ProblemDetail::for_error(&error, false))
 }
@@ -923,6 +973,10 @@ pub(crate) struct PatchSessionRequest {
     /// Whether calls above the level are submitted for approval. Absent → keep current.
     #[serde(default)]
     pub(crate) approvals: Option<bool>,
+    /// The shell the session runs its commands in: `host`, `wsl`, or `managed`. Absent → keep
+    /// current. A null value is not accepted: name the shell explicitly.
+    #[serde(default)]
+    pub(crate) shell: Option<String>,
     /// New working directory. Must be absolute. Absent → keep current.
     #[serde(default)]
     #[schema(value_type = Option<String>)]
