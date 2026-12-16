@@ -54,6 +54,10 @@ pub struct SessionView {
     pub permission: Option<Permission>,
     /// Whether calls above the level are submitted for approval.
     pub approvals: bool,
+    /// The shell the session runs its commands in (`host` or `wsl`). Always stated:
+    /// every row records one, with `host` the default for a row that recorded none.
+    #[cfg_attr(feature = "serve", schema(value_type = String))]
+    pub shell: meka_base::config::SessionShell,
     /// The profile this session runs on.
     pub(crate) profile: String,
     /// The project the session is on; empty for none.
@@ -94,6 +98,7 @@ impl SessionView {
             working_directory: session.cwd.clone(),
             permission: session.permission,
             approvals: session.approvals,
+            shell: session.shell,
             profile: session.profile.clone(),
             project: session.project.clone(),
             title: session.title.clone(),

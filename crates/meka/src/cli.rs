@@ -157,6 +157,19 @@ pub(crate) enum Command {
         /// namespace is unshared
         #[arg(long, default_value = "none")]
         network: meka_base::config::Network,
+        /// A native-shell command: the mounts are the distro's own filesystem at real paths,
+        /// and the layer below is applied only where the backend asks for it
+        #[arg(long, default_value_t = false)]
+        native: bool,
+        /// Enact the Landlock layer inside the native shell's Bubblewrap (repeatable shape
+        /// with `--native`: `--layer` alone asks for the layer, its absence does not)
+        #[arg(long, default_value_t = false)]
+        layer: bool,
+        /// The command runs unconfined, so Windows interop (its vsock channel) and the
+        /// appended Windows `PATH` are its to use; only ever set alongside `--native` by
+        /// the spawn that resolved an `unrestricted` session
+        #[arg(long, default_value_t = false)]
+        interop: bool,
         #[arg(last = true, required = true)]
         script: String,
     },
@@ -1329,6 +1342,18 @@ pub(crate) struct Cli {
         )
     )]
     pub(crate) permission: Option<Permission>,
+    #[arg(
+        long = "shell",
+        value_name = "SHELL",
+        help = listed(
+            "Shell for this session",
+            meka_base::config::SessionShell::ALL
+                .iter()
+                .map(|shell| shell.name()),
+            ""
+        )
+    )]
+    pub(crate) shell: Option<meka_base::config::SessionShell>,
     /// Standing instructions for this run
     #[arg(long = "instructions", value_name = "STRING")]
     pub(crate) instructions: Option<String>,
@@ -1416,6 +1441,7 @@ impl Cli {
             eager_load_tools: self.eager_load_tool.clone(),
             instructions: self.instructions.clone(),
             permission: self.permission,
+            shell: self.shell,
             sandbox_backend: self.sandbox_backend,
             additional_workspace_directories: pinned(&self.additional_workspace_directory),
             additional_readable_directories: pinned(&self.additional_readable_directory),

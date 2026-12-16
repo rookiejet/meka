@@ -1175,6 +1175,22 @@ pub fn sandbox_child_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
         .collect()
 }
 
+/// The curated environment with a `PATH` replaced by `path`, for a spawn that deliberately
+/// widens the search path past what this process carries: the value is the one the spawn
+/// composed (a confined native command's own, or that plus the appended Windows directories
+/// an unconfined one resolves executables through), never a value read off the wire. Every
+/// other variable keeps [`sandbox_child_env`]'s rule, so the override changes the one entry
+/// it names and nothing else.
+pub fn sandbox_child_env_with_path(
+    path: &std::ffi::OsString,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    sandbox_child_env()
+        .into_iter()
+        .filter(|(name, _)| name != "PATH")
+        .chain(std::iter::once(("PATH".into(), path.clone())))
+        .collect()
+}
+
 #[cfg(unix)]
 fn keep_sandbox_env_var(name: &str) -> bool {
     // Exact-match allow-list. Names that an empty-env `sh -c …` typically needs to function: `PATH`

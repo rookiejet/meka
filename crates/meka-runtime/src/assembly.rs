@@ -418,6 +418,12 @@ pub(crate) struct SessionSpec {
     /// Which session this agent serves, or `None` for one that does not exist yet.
     pub(crate) session_id: Option<uuid::Uuid>,
     pub(crate) permission: SharedPermission,
+    /// The shell the session runs on, settled by the door that opened it: the recorded shell,
+    /// as its directory implies it.
+    pub(crate) shell: meka_base::config::SessionShell,
+    /// Whether that shell was named in the same breath as the opening rather than recorded or
+    /// inferred: an explicit ask stands even where the directory implies another shell.
+    pub(crate) shell_explicit: bool,
     pub(crate) events: Arc<dyn meka_base::ports::Events>,
     pub(crate) asks: Arc<dyn meka_base::ports::Asks>,
     pub(crate) files: Arc<dyn meka_base::ports::Files>,
@@ -470,6 +476,8 @@ pub(crate) async fn build_session_agent(
     let SessionSpec {
         session_id,
         permission: shared_permission,
+        shell: asked_shell,
+        shell_explicit: asked_explicit,
         events,
         asks,
         files,
@@ -496,10 +504,21 @@ pub(crate) async fn build_session_agent(
     if let Some(name) = &project {
         shared.store.require_project(name).await?;
     }
-    let admitted = re_admit_stored_wsl_directory(shared.config.as_ref(), &cwd.get()).await;
+    let admitted =
+        re_admit_stored_wsl_directory(shared.config.as_ref(), &cwd.get(), asked_shell).await;
     if let Some(spelling) = &admitted {
         cwd.set(spelling.clone());
     }
+    // The shell the door that opened this session settled, asked against the directory as it
+    // stands now: an explicit ask stays even where the directory would imply another shell,
+    // because the door that named it checked it against that directory before this build ran.
+    // Without an ask, the re-admitted spelling settles it over the recorded shell, as an
+    // opening's does.
+    let shell = if asked_explicit {
+        asked_shell
+    } else {
+        shell_for_directory(&cwd.get(), asked_shell, None)
+    };
     let agent_options = session_agent_options(shared, &cwd.get(), &resolved);
     let mut cells = SessionCells::new(
         shared_permission,
@@ -529,10 +548,27 @@ pub(crate) async fn build_session_agent(
         .map(|(name, target)| (name, std::sync::Arc::new(target)))
         .collect();
     #[cfg(windows)]
-    cells.set_managed_wsl(match admitted.as_deref() {
-        Some(path) => shared.config.managed_wsl(Some(path))?.map(Arc::new),
-        None => None,
-    });
+    {
+        use meka_base::config::SessionShell;
+        // The managed reach is live on every shell but the native `wsl` one: a host session
+        // routes through `shell_execute`'s `wsl` route and the `subshell_*` tools, so the
+        // target installs wherever it resolves and only the native shell retires it.
+        let managed = (shell != SessionShell::Wsl)
+            .then(|| match admitted.as_deref() {
+                Some(path) => shared.config.managed_wsl(Some(path)),
+                None => Ok(None),
+            })
+            .transpose()?
+            .flatten();
+        let native = (shell == SessionShell::Wsl)
+            .then(|| shared.config.native_wsl())
+            .transpose()?
+            .flatten();
+        cells.set_managed_wsl(managed.map(Arc::new));
+        cells.set_shell(shell, native.map(Arc::new));
+    }
+    #[cfg(not(windows))]
+    cells.set_shell(shell);
     if let Some(id) = session_id {
         cells.seed_context_tokens(&shared.store, id).await;
     }
@@ -674,34 +710,99 @@ pub(crate) fn canonical_recorded_working_directory(
     }
 }
 
+/// The shell a session opened or moved into `directory` runs on, when `current` is what it
+/// ran on before and `asked` is what the door named in the same breath: the asked shell
+/// when there is one (paired against the directory by the caller, never here, since this
+/// function only settles), else the shell the directory implies over the current one.
+///
+/// A WSL directory keeps a WSL shell it already runs on, so a directory move inside one
+/// world never re-picks the other; any other current shell takes the native `wsl` shell,
+/// the default distribution as shell. A native directory takes the host shell, whatever
+/// ran before. A malformed WSL spelling classifies as neither and keeps the current shell,
+/// with execution refused at use as it always has been.
+pub(crate) fn shell_for_directory(
+    directory: &Path,
+    current: meka_base::config::SessionShell,
+    asked: Option<meka_base::config::SessionShell>,
+) -> meka_base::config::SessionShell {
+    use meka_base::config::SessionShell;
+    if let Some(asked) = asked {
+        return asked;
+    }
+    match meka_base::paths::WslDirectory::from_run_directory(directory) {
+        Ok(Some(_)) => {
+            if current.is_wsl() {
+                current
+            } else {
+                SessionShell::Wsl
+            }
+        }
+        Ok(None) => SessionShell::Host,
+        Err(_) => current,
+    }
+}
+
+/// The canonical spelling of a working directory, before any door commits it. A directory
+/// settles the shell it runs under before its admission is asked, and only then can the
+/// admission know which WSL rules apply: [`prepare_working_directory`] takes that settled
+/// shell, so every door commits the same outcome.
+pub(crate) fn canonical_directory(path: &Path) -> Result<std::path::PathBuf> {
+    meka_base::workspace::judge_session_directory(path).map_err(|reason| {
+        MekaError::Usage(format!("working directory '{}' {reason}", path.display()))
+    })
+}
+
 /// The spelling and admission of a working directory before a door commits it. Every surface that
 /// creates, changes or copies into a directory asks this: the canonical spelling, the effective
-/// configuration's managed WSL rules, and — for a WSL directory — one bounded runner admission.
-/// Listing the share proves nothing about what the runner admits, so the typed admission is asked
-/// without a script, mounts or a transfer.
+/// configuration's WSL rules for the shell the session settles on, and, for a managed WSL
+/// directory, one bounded runner admission. Listing the share proves nothing about what the
+/// runner admits, so the typed admission is asked without a script, mounts or a transfer. A
+/// native WSL directory needs only that it lies in the configured distribution: the native
+/// shell holds no grants for the runner to admit.
 #[cfg_attr(
     not(windows),
     allow(
         unused_variables,
         clippy::unused_async,
-        reason = "the managed WSL check is windows-only, and only it uses the configuration and awaits"
+        reason = "the managed WSL check is windows-only, and only it uses the configuration, the shell and awaits"
     )
 )]
 pub(crate) async fn prepare_working_directory(
     config: &ResolvedConfig,
     path: &Path,
+    shell: meka_base::config::SessionShell,
 ) -> Result<std::path::PathBuf> {
-    let spelling = meka_base::workspace::judge_session_directory(path).map_err(|reason| {
-        MekaError::Usage(format!("working directory '{}' {reason}", path.display()))
-    })?;
+    let spelling = canonical_directory(path)?;
+    // The pairing is asked of the canonical spelling here, so every door that admits a
+    // directory holds it: a create, a move, a fork, and the stored-open workspace ask all
+    // settle the shell and then come through this door with both in hand. A shell settled
+    // without a directory change is asked at that door ([`check_change`]'s shell arm, a
+    // stored opening's explicit ask), where the directory is the one the session holds.
+    config
+        .check_shell_in_directory(shell, &spelling)
+        .map_err(|reason| {
+            MekaError::Usage(format!(
+                "shell '{shell}' with working directory '{}' {reason}",
+                path.display()
+            ))
+        })?;
     #[cfg(windows)]
     if let Ok(Some(directory)) = meka_base::paths::WslDirectory::from_run_directory(&spelling) {
-        config
-            .check_wsl_working_directory(&directory)
-            .map_err(|reason| {
-                MekaError::Usage(format!("working directory '{}' {reason}", path.display()))
-            })?;
-        preflight_wsl_directory(config, path, &directory).await?;
+        use meka_base::config::SessionShell;
+        if shell == SessionShell::Wsl {
+            config
+                .wsl_directory_in_target(&directory)
+                .map_err(|reason| {
+                    MekaError::Usage(format!("working directory '{}' {reason}", path.display()))
+                })?;
+        } else {
+            config
+                .check_wsl_working_directory(&directory)
+                .map_err(|reason| {
+                    MekaError::Usage(format!("working directory '{}' {reason}", path.display()))
+                })?;
+            preflight_wsl_directory(config, path, &directory).await?;
+        }
     }
     Ok(spelling)
 }
@@ -746,9 +847,12 @@ async fn preflight_wsl_directory(
     }
 }
 
-/// Publish a committed working directory and its derived tool reach together: the managed target
-/// is re-resolved from the committed path, the registry republished around it with a fresh handle
-/// generation, and the cwd cell set last, so the live catalog and dispatch observe one scope.
+/// Publish a committed working directory, the shell it settles on, and the tool reach both
+/// derive together: the shell the move settles on is set with its reach before the registry
+/// is republished around the committed path, and the cwd cell set last, so the live catalog
+/// and dispatch observe one scope under one shell. The native target is set exactly when the
+/// shell is `wsl`, and the managed family on every other shell, so at most one WSL reach is
+/// live at a time and a host session keeps its `wsl` route and `subshell_*` tools.
 #[cfg_attr(
     not(windows),
     allow(
@@ -762,9 +866,11 @@ pub(crate) fn publish_working_directory(
     cells: &SessionCells,
     registry: &ToolRegistry,
     path: std::path::PathBuf,
+    shell: meka_base::config::SessionShell,
 ) {
     #[cfg(windows)]
     {
+        use meka_base::config::SessionShell;
         let wsl = match config.managed_wsl(Some(&path)) {
             Ok(wsl) => wsl,
             Err(error) => {
@@ -775,38 +881,86 @@ pub(crate) fn publish_working_directory(
                 None
             }
         };
-        cells.set_managed_wsl(wsl.map(Arc::new));
+        let managed = (shell != SessionShell::Wsl).then_some(wsl).flatten();
+        let native = (shell == SessionShell::Wsl)
+            .then(|| config.native_wsl().ok().flatten())
+            .flatten();
+        cells.set_managed_wsl(managed.map(Arc::new));
+        cells.set_shell(shell, native.map(Arc::new));
         registry.republish_managed_scope(
             core,
             cells.site(),
             cells.wsl.get(),
+            cells.native_wsl.get(),
             cells.ssh_targets.clone(),
         );
     }
     cells.cwd.set(path);
 }
 
+/// Publish a committed shell change and its derived tool reach together: the native target
+/// is set or taken out with the shell, the managed family is installed or retired with a
+/// fresh handle generation, and the registry republished around both, so the live catalog
+/// and dispatch observe one shell. The working directory does not move.
+#[cfg(windows)]
+pub(crate) fn publish_shell(
+    config: &ResolvedConfig,
+    core: &CoreMaterials,
+    cells: &SessionCells,
+    registry: &ToolRegistry,
+    shell: meka_base::config::SessionShell,
+) {
+    use meka_base::config::SessionShell;
+    let path = cells.cwd.get();
+    let wsl = match config.managed_wsl(Some(&path)) {
+        Ok(wsl) => wsl,
+        Err(error) => {
+            tracing::warn!(
+                "the working directory {path:?} resolves no managed WSL target ({error}); its \
+                 WSL reach is taken out"
+            );
+            None
+        }
+    };
+    let managed = (shell != SessionShell::Wsl).then_some(wsl).flatten();
+    let native = (shell == SessionShell::Wsl)
+        .then(|| config.native_wsl().ok().flatten())
+        .flatten();
+    cells.set_managed_wsl(managed.map(Arc::new));
+    cells.set_shell(shell, native.map(Arc::new));
+    registry.republish_managed_scope(
+        core,
+        cells.site(),
+        cells.wsl.get(),
+        cells.native_wsl.get(),
+        cells.ssh_targets.clone(),
+    );
+}
+
 /// A stored WSL spelling is canonical history, never a grant. Activation asks the effective
-/// configuration and the runner again; a refusal keeps the spelling in the cwd cell but withholds
-/// every managed WSL route, so native execution is refused there and the row stays readable.
+/// configuration again under the shell the session runs on: a managed session's through the
+/// runner, a native one's against the configured distribution alone. A refusal keeps the
+/// spelling in the cwd cell but withholds every WSL route, so native execution is refused
+/// there and the row stays readable.
 #[cfg_attr(
     not(windows),
     allow(
         unused_variables,
         clippy::unused_async,
-        reason = "only Windows re-admits a stored WSL directory through the runner"
+        reason = "only Windows re-admits a stored WSL directory"
     )
 )]
 pub(crate) async fn re_admit_stored_wsl_directory(
     config: &ResolvedConfig,
     path: &Path,
+    shell: meka_base::config::SessionShell,
 ) -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
         match meka_base::paths::WslDirectory::from_run_directory(path) {
             Ok(Some(directory)) => {
                 let canonical = meka_base::workspace::wsl_spelling(&directory);
-                match prepare_working_directory(config, &canonical).await {
+                match prepare_working_directory(config, &canonical, shell).await {
                     Ok(spelling) => Some(spelling),
                     Err(error) => {
                         tracing::warn!(

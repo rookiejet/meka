@@ -728,6 +728,14 @@ const MIGRATIONS: &[Migration] = &[
         name: "memories_carry_scope",
         step: Step::Rust(memories_carry_scope),
     },
+    // A session records the shell it runs on: `host` or `wsl`. A row that records
+    // none takes the shell its working directory implies, as every door that opened it did:
+    // a WSL directory's sessions take `wsl`; every other row takes
+    // `host`, the shell this process itself would have run.
+    Migration {
+        name: "sessions_record_their_shell",
+        step: Step::Rust(sessions_record_their_shell),
+    },
 ];
 
 /// What a session's recorded answers say of a flag they lack: the value the 0.96 reader gave it,
@@ -3172,7 +3180,7 @@ const HEAD_TABLES: &[&str] = &[
 
 /// The shape of the schema at head, as [`schema_fingerprint`] computes it. Pinned by
 /// `the_head_schema_fingerprint_is_pinned`, so a new migration updates this alongside the ledger.
-const HEAD_SCHEMA_FINGERPRINT: u64 = 8_007_475_826_351_669_054;
+const HEAD_SCHEMA_FINGERPRINT: u64 = 15_465_560_498_841_717_748;
 
 /// A digest of every table's columns, independent of how the table came to have them.
 ///
@@ -5605,6 +5613,55 @@ fn memories_carry_scope(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Re
     Ok(())
 }
 
+/// `sessions.shell` records the shell a session runs on. A row written before the column
+/// takes the shell its working directory implies: a WSL directory's sessions take `wsl`;
+/// every other row takes `host`. A row that already
+/// records a shell is left alone, so a replay writes nothing.
+fn sessions_record_their_shell(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    if !table_has_column(transaction, "sessions", "shell")? {
+        transaction
+            .execute_batch("ALTER TABLE sessions ADD COLUMN shell TEXT NOT NULL DEFAULT ''")?;
+    }
+    let rows: Vec<(String, Option<String>)> = {
+        let mut statement =
+            transaction.prepare("SELECT id, working_directory FROM sessions WHERE shell = ''")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, working_directory) in rows {
+        let shell = match working_directory.as_deref() {
+            Some(directory) if is_wsl_spelling(directory) => "wsl",
+            _ => "host",
+        };
+        transaction.execute(
+            "UPDATE sessions SET shell = ?1 WHERE id = ?2",
+            rusqlite::params![shell, id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether `directory`, as a stored working directory is spelled, names a WSL directory: an
+/// Explorer spelling of either alias, in either separator. Classified textually, like every
+/// stored WSL spelling, never through the filesystem.
+fn is_wsl_spelling(directory: &str) -> bool {
+    let rest = directory.trim_start_matches(['\\', '/']);
+    if directory.len() - rest.len() < 2 {
+        return false;
+    }
+    let mut components = rest.split(['\\', '/']);
+    let server = match components.next() {
+        Some("?" | ".") => match components.next() {
+            Some(namespace) if namespace.eq_ignore_ascii_case("unc") => components.next(),
+            _ => None,
+        },
+        server => server,
+    };
+    server.is_some_and(|server| {
+        server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$")
+    })
+}
+
 /// `projects` holds the projects, `sessions` and `memories` record the one they are on, and a
 /// memory's name is unique within its tier rather than across the store.
 ///
@@ -5870,6 +5927,10 @@ const ARCHIVE_FORMAT_0_96: u64 = 30;
 /// recorded answers and their sub-agent specs as the store held them then, a flag or a term
 /// short where an older build wrote the row.
 const ARCHIVE_FORMAT_0_97_DEVELOPMENT: u64 = 31;
+/// The archive `format_version` the 0.97 development builds wrote, whose sessions named no
+/// shell; an older archive's sessions take the shell their working directory implies, as the
+/// ledger gives a store's rows.
+const ARCHIVE_FORMAT_0_97: u64 = 32;
 
 /// How the text Meka wrote into a user message on another's behalf began before 0.76 typed it,
 /// as 0.76's own renderers wrote it: the header above an inbox item with a named source and
@@ -6468,7 +6529,8 @@ pub(crate) fn bring_archive_forward(document: &mut serde_json::Value, current: u
         | Some(ARCHIVE_FORMAT_0_94)
         | Some(ARCHIVE_FORMAT_0_95_DEVELOPMENT)
         | Some(ARCHIVE_FORMAT_0_96)
-        | Some(ARCHIVE_FORMAT_0_97_DEVELOPMENT) => {}
+        | Some(ARCHIVE_FORMAT_0_97_DEVELOPMENT)
+        | Some(ARCHIVE_FORMAT_0_97) => {}
         _ => return false,
     }
     require_fields_0_65(document);
@@ -6536,8 +6598,38 @@ pub(crate) fn bring_archive_forward(document: &mut serde_json::Value, current: u
     name_every_flag_in_archive_0_97(document);
     name_every_term_in_archive_0_97(document);
     name_redacted_items_in_archive_0_97(document);
+    if from <= ARCHIVE_FORMAT_0_97 {
+        record_session_shells_in_archive(document);
+    }
     document["format_version"] = current.into();
     true
+}
+
+/// Every session of an archive written before sessions recorded a shell takes the one its
+/// working directory implies, as [`sessions_record_their_shell`] gives a store's rows: a WSL
+/// directory's sessions take `wsl`; every other session takes `host`.
+/// A session that already names a shell is left alone, so a second pass changes nothing.
+fn record_session_shells_in_archive(document: &mut serde_json::Value) {
+    let Some(sessions) = document
+        .get_mut("sessions")
+        .and_then(|sessions| sessions.as_array_mut())
+    else {
+        return;
+    };
+    for session in sessions {
+        let Some(fields) = session.as_object_mut() else {
+            continue;
+        };
+        if fields.contains_key("shell") {
+            continue;
+        }
+        let shell = fields
+            .get("working_directory")
+            .and_then(|directory| directory.as_str())
+            .filter(|directory| is_wsl_spelling(directory))
+            .map_or("host", |_| "wsl");
+        fields.insert("shell".to_string(), shell.into());
+    }
 }
 
 /// The keys 0.97 reads an archive's session with, which the exporter writes `null` when there is

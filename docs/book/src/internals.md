@@ -651,7 +651,10 @@ host that died without closing loses the workspace rather than leaving it foreve
 The boundary trusts the distro's system runtime, the runner selected by the caller, and the guest
 administrator. Confinement does not validate the contents of an admitted writable root. The guest
 PID namespace is torn down when its PID 1 exits, including children that start new process
-sessions.
+sessions. A native WSL shell command at `unrestricted` is the one guest command with no sandbox at
+all: it runs in the distro's own namespace with no Bubblewrap, no Landlock layer, no seccomp filter
+and `no_new_privs` clear, so setuid and file-capability helpers behave as they do under a native
+host at the same level; the managed route and every confined native backend keep all of them.
 
 To exercise the guest integration in a compatible distro, set `TMPDIR` to a writable directory on
 the distro's root ext4 mount, then run the guest tests:

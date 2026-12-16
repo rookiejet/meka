@@ -1366,6 +1366,7 @@ impl Agent {
             vision: self.cells.profile.current().vision,
             one_shot: self.options.one_shot,
             permission,
+            shell: self.cells.shell.get(),
             approvals: self.cells.permission.approvals(),
             cwd: &cwd,
             roots: &roots,
@@ -1783,6 +1784,7 @@ impl Agent {
                 // through `session/set_mode`. The approvals switch travels beside it for a resume.
                 permission: self.cells.permission.get(),
                 approvals: self.cells.permission.approvals(),
+                shell: self.cells.shell.get(),
                 profile: self.profile(),
                 project: self.project().unwrap_or_default(),
             })

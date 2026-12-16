@@ -1014,6 +1014,28 @@ network = "none"     # cut off the network; "remote" keeps other machines reacha
 
 Settings for shell command execution.
 
+### `shell.default`
+
+The shell a new session starts on when nothing names one: `"host"` or `"wsl"`.
+Overridden by `--shell` and `MEKA_SHELL`. A session opened in a WSL directory takes the `wsl`
+shell instead of this default, and an explicit selection at a door
+beats both.
+
+```toml
+[shell]
+default = "wsl"
+```
+
+`host` is this process's own shell (PowerShell on a Windows host, `sh` elsewhere). `wsl` is a
+native shell inside the distribution [`[shell.wsl]`](#shellwsl) names, confined there as a native
+Linux host confines its shell: the whole filesystem readable unless reads are confined, writes only
+beneath the workspace roots, under one of the Linux sandbox backends. A
+WSL shell needs `[shell.wsl]`, `[shell].sandbox = true`, and, on a served process, `wsl` in
+[`serve.command_targets`](#servecommand_targets); a `wsl` default naming machinery
+the configuration lacks is refused at startup.
+
+Default: `"host"`.
+
 ### `shell.sandbox`
 
 Whether to enable read-only filesystem sandboxing for shell commands at `read`. When enabled (default), shell commands can be executed at `read` and `workspace` but with the filesystem write-protected outside the workspace roots. When disabled, shell commands require `unrestricted`.
@@ -1108,6 +1130,18 @@ Use the name from `wsl --list --verbose`, including its exact spelling in a WSL 
 Windows build, but a runner that is present and fails the installation checks is an error. A
 `wsl` entry in [`serve.command_targets`](#servecommand_targets) needs this table and a usable
 sandbox; an entry naming no configured target is refused at startup.
+
+`sandbox_backend` pins the backend a native WSL shell (`wsl`) runs under inside
+the distribution: `"bubblewrap"`, `"bubblewrap-landlock"` or `"landlock"`. Unset lets the guest
+pick, as a native Linux host picks: Bubblewrap where it probes usable, Landlock otherwise. A
+pinned backend the distribution cannot use fails closed with the reason and the remedy, never a
+quieter backend. Any other value is refused at startup.
+
+```toml
+[shell.wsl]
+distribution = "Ubuntu"
+sandbox_backend = "bubblewrap"
+```
 
 ### `[shell.ssh]`
 

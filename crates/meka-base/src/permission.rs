@@ -242,6 +242,31 @@ pub fn parse_recorded_permission(
     }
 }
 
+/// The store's reader for a session's recorded shell, beside
+/// [`parse_recorded_permission`]: every session row is parsed once, where it is read, into the
+/// [`crate::shell::SessionShell`] its spelling names. An absent or empty column is a row no
+/// door wrote a shell to, which reads as [`crate::shell::SessionShell::Host`] without a
+/// warning; an unreadable one is noticed, as a level's is, because it silently changes where
+/// a session's commands run.
+pub fn parse_recorded_shell(
+    recorded: &str,
+    subject: &dyn fmt::Display,
+) -> crate::shell::SessionShell {
+    if recorded.is_empty() {
+        return crate::shell::SessionShell::Host;
+    }
+    match recorded.parse() {
+        Ok(shell) => shell,
+        Err(error) => {
+            tracing::warn!(
+                "{subject} records shell '{recorded}', which Meka does not recognize ({error}); \
+                 the row is read as the host shell"
+            );
+            crate::shell::SessionShell::Host
+        }
+    }
+}
+
 /// Set of permission levels the user is allowed to switch into at runtime. Backed by a `u8`
 /// bitmask indexed by [`Permission`]'s `repr(u8)` discriminant. Constructed via
 /// [`EnabledPermissions::from_levels`] (or the constants); the constructor guarantees the set is

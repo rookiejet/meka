@@ -137,6 +137,7 @@ enum Drawn<'a> {
 enum Mark {
     Level(Permission),
     Approvals(bool),
+    Shell(meka_base::config::SessionShell),
     Profile(String),
     Project(Option<String>),
 }
@@ -146,6 +147,7 @@ impl Mark {
         match change {
             SettingChange::Level(level) => Some(Self::Level(*level)),
             SettingChange::Approvals(approvals) => Some(Self::Approvals(*approvals)),
+            SettingChange::Shell(shell) => Some(Self::Shell(*shell)),
             SettingChange::Profile(profile) => Some(Self::Profile(profile.clone())),
             SettingChange::Project(project) => Some(Self::Project(project.clone())),
             SettingChange::Title(_) | SettingChange::Pinned(_) | SettingChange::Directory(_) => {
@@ -159,6 +161,7 @@ impl Mark {
         match self {
             Self::Level(level) => settings.level == *level,
             Self::Approvals(approvals) => settings.approvals == *approvals,
+            Self::Shell(shell) => settings.shell == *shell,
             Self::Profile(profile) => settings.profile == *profile,
             Self::Project(project) => settings.project == *project,
         }
@@ -1269,6 +1272,7 @@ impl Updates {
             Mark::Approvals(now.approvals),
             now.approvals != was.settings.approvals,
         );
+        let shell = changed(Mark::Shell(now.shell), now.shell != was.settings.shell);
         let profile = changed(
             Mark::Profile(now.profile.clone()),
             now.profile != was.settings.profile,
@@ -1283,7 +1287,7 @@ impl Updates {
                 said,
             );
         }
-        if level || approvals || profile || project {
+        if level || approvals || shell || profile || project {
             said.push(Said::Options(Box::new(now.clone())));
         }
         // The first title, said once the turn that derived it has ended.

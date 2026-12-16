@@ -154,6 +154,7 @@ impl Fixture {
         let session = within(self.runtime.create(NewSession {
             level: meka_base::permission::Permission::Read,
             approvals: false,
+            shell: None,
             profile: None,
             project: None,
             directory: self.root.path().to_path_buf(),

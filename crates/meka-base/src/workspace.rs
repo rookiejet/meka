@@ -191,6 +191,13 @@ pub(crate) fn usable_roots(
 /// refused with a warning rather than followed. One that does not resolve is not there (yet),
 /// and drops out silently.
 fn pinned_root(held: &Path) -> Option<PathBuf> {
+    // A WSL directory is classified textually, never resolved through the share: canonicalizing
+    // it follows Windows resolution to a spelling the guest does not use, and the native
+    // shell's roots are translated from this spelling alone. Its recorded form is already the
+    // canonical one ([`judge_session_directory`]), so it stands as held.
+    if let Ok(Some(directory)) = crate::paths::WslDirectory::from_run_directory(held) {
+        return Some(wsl_spelling(&directory));
+    }
     match resolves_to_itself(held)? {
         Ok(canonical) => Some(canonical),
         Err(ResolvesElsewhere { held, resolved }) => {
@@ -264,6 +271,17 @@ pub fn pin_root(path: &Path) -> PathBuf {
 /// backend.
 fn is_usable_root(path: &Path, directories: &Directories) -> bool {
     let displayed = path.display();
+    // A WSL directory's existence is the guest's to answer, and the system masks are guest
+    // spellings beside it: the host's directory test and masked-root list say nothing about a
+    // path in another filesystem. Asking them here drops every WSL root from the boundary,
+    // and at `workspace` the native shell confines writes to nothing.
+    if crate::paths::WslDirectory::from_run_directory(path)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return true;
+    }
     if !path.is_dir() {
         tracing::warn!("workspace directory '{displayed}' is not a directory; ignoring it");
         return false;
@@ -1292,6 +1310,9 @@ pub fn additional_readable_directories(
 /// every door holds in its cells.
 pub struct ScopeLines<'a> {
     pub permission: Permission,
+    /// The shell the session runs its commands in. A WSL working directory states the managed
+    /// contract under the host shell and the native one under the `wsl` shell.
+    pub shell: crate::config::SessionShell,
     pub cwd: &'a std::path::Path,
     /// The additional workspace directories as held; the lines name the usable ones.
     pub roots: &'a [std::path::PathBuf],
@@ -1335,15 +1356,29 @@ pub fn render_scope_lines(scope: &ScopeLines<'_>) -> String {
         Ok(Some(wsl)) => {
             #[cfg(windows)]
             {
-                format!(
-                    "Working directory: {} (WSL distribution {:?}; Windows spelling `{wsl}`)\n\
-                     This is a managed WSL directory: the native shell and cwd-relative native file \
-                     tools are refused here. Run POSIX commands through `shell_execute`'s `wsl` \
-                     route or the `subshell_*` tools; `/workspace` and `/references/0` in tool \
-                     output are sandbox-local aliases, not host paths.\n",
-                    wsl.guest_path(),
-                    wsl.distribution(),
-                )
+                if scope.shell == crate::config::SessionShell::Wsl {
+                    // The native shell runs in the distribution, so commands are POSIX and a
+                    // relative native file path resolves through the share to the same files.
+                    format!(
+                        "Working directory: {} (WSL distribution {:?}; Windows spelling `{wsl}`)\n\
+                         This session's shell is the native WSL shell: `shell_execute` runs POSIX \
+                         commands inside the distribution at the working directory, confined by \
+                         the session's level as a native Linux shell is, and native file tools \
+                         resolve relative paths against it.\n",
+                        wsl.guest_path(),
+                        wsl.distribution(),
+                    )
+                } else {
+                    format!(
+                        "Working directory: {} (WSL distribution {:?}; Windows spelling `{wsl}`)\n\
+                         This is a managed WSL directory: the native shell and cwd-relative native file \
+                         tools are refused here. Run POSIX commands through `shell_execute`'s `wsl` \
+                         route or the `subshell_*` tools; `/workspace` and `/references/0` in tool \
+                         output are sandbox-local aliases, not host paths.\n",
+                        wsl.guest_path(),
+                        wsl.distribution(),
+                    )
+                }
             }
             #[cfg(not(windows))]
             {

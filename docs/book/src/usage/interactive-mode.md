@@ -359,8 +359,8 @@ PgDn and the wheel scroll it, its footer says how many rows are above and below,
 **Enter** closes it, and nothing of it stays on the transcript. What the screen holds the answer to
 works at any time, a turn running or not: the
 listings and pickers (`/skill`, `/memory`, `/schedule`, `/task`, `/session`, `/help`, `/log`), the
-settings (`/permission`, `/approvals`, `/title`, `/pin`), `/task cancel` and `/schedule cancel`, and `/exit`.
-A change of level, approvals, title or pin takes effect once the session has served it, a moment after the
+settings (`/permission`, `/approvals`, `/shell`, `/title`, `/pin`), `/task cancel` and `/schedule cancel`, and `/exit`.
+A change of level, approvals, shell, title or pin takes effect once the session has served it, a moment after the
 key, and is refused when the session's row cannot record it.
 `/status`, `/usage`, `/import`, `/remove`, `/mcp` and its verbs work while a turn runs too, but
 not while the screen still waits on an answer of its own (a slow `/usage`, an `/mcp login` waiting
@@ -378,7 +378,7 @@ refusal, a failure or an empty list, is a panel as well, closed with Esc, and le
 the transcript: a warning is a row as it happens, and the debug lines around it are there to read
 without restarting.
 
-A bare `/permission`, `/approvals`, `/pin`, `/profile`, `/project` or `/resume` is a **picker**: the choices in a panel with the
+A bare `/permission`, `/approvals`, `/shell`, `/pin`, `/profile`, `/project` or `/resume` is a **picker**: the choices in a panel with the
 cursor on the current one, Up and Down (or **j** and **k**) to move it, PgUp and PgDn to move it by
 a page, Ctrl+Home and Ctrl+End to the ends, **Enter** to apply, **Esc** to leave it as it was. In `/resume`'s list, **/** starts typing a filter that keeps only the rows
 matching the text; **Esc** stops typing and keeps the filter, and a second **Esc** closes the list. With an argument each sets the value directly. A bare `/skill`, `/memory`, `/task` or
@@ -396,6 +396,7 @@ with their state, and **Enter** offers reconnect, login and logout for the picke
 | `/pin [on\|off]` | Pick or set whether this session is [pinned](./sessions.md#pinning-a-session) |
 | `/permission [level]` | Pick or set the permission level |
 | `/approvals [on\|off]` | Pick or set whether calls above the level are submitted for approval |
+| `/shell [name]` | Pick or set the shell this session runs its commands in |
 | `/profile [name]` | Pick or set the profile this session runs on |
 | `/project [open <name>\|close]` | Pick, open or close the [project](./projects.md) this session is on |
 | `/resume [session]` | Pick a session to switch to, or switch to one by id or unique prefix |
@@ -420,14 +421,17 @@ with their state, and **Enter** offers reconnect, login and logout for the picke
 | `/log` | Show the recent log lines, at every level |
 | `/usage` | Show account rate-limit usage (subscription backends) |
 
-On Windows, `/cd` also accepts a managed WSL spelling such as
-`\\wsl.localhost\Ubuntu\home\dev\project`. The screen records one canonical spelling and the move
-is admitted by the runner before it commits; work still running under the old scope must stop first.
-In that directory the native shell and cwd-relative native file paths are refused with the remedy
+On Windows, `/cd` also accepts a WSL spelling such as
+`\\wsl.localhost\Ubuntu\home\dev\project`. The move settles the shell with it: a WSL directory takes
+the `wsl` shell, a native directory the `host` shell, and a session already on a WSL shell keeps
+the one it has. The screen records one canonical spelling and the move is admitted before it
+commits; work still running under the old scope must stop first. Under the `host`
+shell, the native shell and cwd-relative native file paths are refused there with the remedy
 named: use `shell_execute`'s `wsl` route or the `subshell_*` tools for POSIX commands, and an
-absolute native path for a native file call. A recorded WSL directory is re-admitted when the
-session opens again; a spelling the effective configuration no longer admits stays in the row as
-history with execution refused.
+absolute native path for a native file call. Under the `wsl` shell, `shell_execute` runs POSIX
+commands inside the distribution and relative native paths resolve. A recorded WSL directory is
+re-admitted when the session opens again; a spelling the effective configuration no longer admits
+stays in the row as history with execution refused.
 
 Some of the grammar the table compresses: a bare `/mcp` is `/mcp list`, and the picker shows each
 server the session's MCP client holds with its live state (`pending` / `connected` / `failed` /
@@ -452,7 +456,7 @@ browser's address bar when the browser cannot reach Meka, and Esc on it ends the
 Typing `/` opens the list of commands above the composer, each with its description, and the list
 narrows as you type. **Up** and **Down** move the pick, **Enter** runs the picked command, **Tab**
 fills it in so you can go on to an argument, and **Esc** closes the list until you type again. An
-argument's list opens the same way: permission levels for `/permission`, `on`/`off` for
+argument's list opens the same way: permission levels for `/permission`, shell names for `/shell`, `on`/`off` for
 `/approvals` and `/pin`, configured profile names for `/profile`, `open` and `close` then the project names
 for `/project`, installed skill names for `/skill`, the
 subcommands and configured servers for `/mcp`, and directory paths for `/cd` (Tab after a completed

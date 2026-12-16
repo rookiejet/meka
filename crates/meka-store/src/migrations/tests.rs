@@ -5684,10 +5684,13 @@ fn a_format_11_archive_takes_only_its_stamp_and_its_links() {
         {"type": "thinking", "opaque": {"type": "signed", "signature": "MAC"},
          "parts": [{"kind": "reasoning", "text": "hmm"}]}
     );
+    // An archive before sessions recorded a shell takes the host shell its native directory
+    // implies.
+    before["sessions"][0]["shell"] = "host".into();
     assert!(bring_archive_forward(&mut document, current));
     assert_eq!(
         document, before,
-        "nothing else to convert but the version stamp"
+        "nothing else to convert but the version stamp and the recorded shell"
     );
     let export = crate::export::parse_session_export(document.to_string().as_bytes())
         .expect("a 0.76 archive reads");
@@ -5764,10 +5767,14 @@ fn a_format_12_archive_s_turns_take_a_level_and_name_every_key() {
     for key in ["refusal", "cancel_reason", "profile"] {
         before["sessions"][0]["turns"][0][key] = serde_json::Value::Null;
     }
+    // An archive before sessions recorded a shell takes the host shell its native directory
+    // implies.
+    before["sessions"][0]["shell"] = "host".into();
     assert!(bring_archive_forward(&mut document, current));
     assert_eq!(
         document, before,
-        "nothing to convert but the version stamp, the turn's level, its keys and the tools"
+        "nothing to convert but the version stamp, the turn's level, its keys, the tools and \
+         the recorded shell"
     );
     let once = document.clone();
     document["format_version"] = 12.into();
@@ -5845,10 +5852,14 @@ fn a_format_13_archive_s_turns_take_a_level_and_name_every_key() {
     for key in ["refusal", "profile"] {
         before["sessions"][0]["turns"][0][key] = serde_json::Value::Null;
     }
+    // An archive before sessions recorded a shell takes the host shell its native directory
+    // implies.
+    before["sessions"][0]["shell"] = "host".into();
     assert!(bring_archive_forward(&mut document, current));
     assert_eq!(
         document, before,
-        "nothing to convert but the version stamp, the turn's level, its keys and the tools"
+        "nothing to convert but the version stamp, the turn's level, its keys, the tools and \
+         the recorded shell"
     );
     let once = document.clone();
     document["format_version"] = 13.into();
@@ -7119,9 +7130,13 @@ fn a_format_16_archive_imports_as_it_is() {
     // no tool it called.
     before[0]["events"][0]["copy_of"] = serde_json::Value::Null;
     before[0]["stats"]["tools_used"] = serde_json::json!([]);
+    before[0]["shell"] = "host".into();
     let current = u64::from(crate::export::SESSION_EXPORT_FORMAT_VERSION);
     assert!(bring_archive_forward(&mut document, current));
-    assert_eq!(document["sessions"], before, "nothing to convert");
+    assert_eq!(
+        document["sessions"], before,
+        "the recorded shell apart, nothing to convert"
+    );
     assert_eq!(document["format_version"], current);
     let export = crate::export::parse_session_export(document.to_string().as_bytes())
         .expect("a format 16 archive reads");

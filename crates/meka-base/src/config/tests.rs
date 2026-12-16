@@ -2433,6 +2433,235 @@ fn resolve_with_config(body: &str) -> ResolvedConfig {
     )
 }
 
+/// The default shell resolves `--shell` over `MEKA_SHELL` over `[shell].default` over the host
+/// shell, and a value that is not a shell is refused in the environment's own words.
+#[test]
+fn the_default_shell_follows_the_flag_the_environment_and_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[shell]\ndefault = \"wsl\"\n",
+    )
+    .expect("write config.toml");
+    let directories = Directories::new(Some(dir.path().to_path_buf()), None);
+    let resolve = |shell: Option<SessionShell>, environment: &str| {
+        let environment = Environment {
+            shell: Some(environment.to_string()),
+            ..Environment::default()
+        };
+        ResolvedConfig::resolve(
+            CliOverrides {
+                shell,
+                ..CliOverrides::default()
+            },
+            &environment,
+            &directories,
+        )
+    };
+    assert_eq!(
+        resolve(None, "").default_shell,
+        SessionShell::Wsl,
+        "the file"
+    );
+    assert_eq!(
+        resolve(None, "host").default_shell,
+        SessionShell::Host,
+        "the environment over the file"
+    );
+    assert_eq!(
+        resolve(Some(SessionShell::Wsl), "host").default_shell,
+        SessionShell::Wsl,
+        "the flag over the environment"
+    );
+    let refused = resolve(None, "zsh");
+    assert_eq!(refused.default_shell, SessionShell::Host);
+    assert!(
+        refused
+            .require_readable_config()
+            .expect_err("a word that is not a shell must not resolve")
+            .to_string()
+            .contains("`MEKA_SHELL`: 'zsh' is not a shell"),
+        "{refused:?}"
+    );
+
+    let empty = tempfile::tempdir().expect("tempdir");
+    let directories = Directories::new(Some(empty.path().to_path_buf()), None);
+    assert_eq!(
+        ResolvedConfig::resolve(
+            CliOverrides::default(),
+            &Environment::default(),
+            &directories
+        )
+        .default_shell,
+        SessionShell::Host,
+        "no file, no flag, no environment: the host shell"
+    );
+}
+
+/// A WSL shell is admitted only where its target is configured: the distribution named, the
+/// sandbox on, and on a served process `wsl` among the command targets. The host shell is
+/// admitted everywhere.
+#[test]
+fn a_wsl_shell_is_admitted_only_where_its_target_is_configured() {
+    let bare = resolve_with_config("");
+    assert!(bare.check_shell(SessionShell::Host).is_ok());
+    #[cfg(windows)]
+    assert!(
+        bare.check_shell(SessionShell::Wsl)
+            .expect_err("no target")
+            .contains("[shell.wsl]"),
+        "{:?}",
+        bare.check_shell(SessionShell::Wsl)
+    );
+    #[cfg(not(windows))]
+    assert!(bare.check_shell(SessionShell::Wsl).is_err());
+
+    #[cfg_attr(
+        not(windows),
+        allow(unused_variables, reason = "the WSL assertions run only on Windows")
+    )]
+    let target =
+        resolve_with_config("[shell]\nsandbox = true\n\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    #[cfg(windows)]
+    assert!(target.check_shell(SessionShell::Wsl).is_ok());
+
+    #[cfg_attr(
+        not(windows),
+        allow(unused_variables, reason = "the WSL assertions run only on Windows")
+    )]
+    let sandboxed_off =
+        resolve_with_config("[shell]\nsandbox = false\n\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    #[cfg(windows)]
+    assert!(
+        sandboxed_off
+            .check_shell(SessionShell::Wsl)
+            .expect_err("sandbox off")
+            .contains("[shell].sandbox = true"),
+        "{:?}",
+        sandboxed_off.check_shell(SessionShell::Wsl)
+    );
+}
+
+/// The native `wsl` shell is paired with its directory: admitted over a WSL directory in the
+/// configured distribution, refused over a native directory (which names no guest path for it
+/// to start in) and over a malformed WSL spelling, each refusal naming the share to use. The
+/// host shell admits every directory here. On any other host the pairing refuses
+/// the `wsl` shell outright, as [`ResolvedConfig::check_shell`] does.
+#[test]
+fn the_wsl_shell_is_paired_with_a_directory_in_its_distribution() {
+    #[cfg_attr(
+        not(windows),
+        allow(unused_variables, reason = "the WSL assertions run only on Windows")
+    )]
+    let target =
+        resolve_with_config("[shell]\nsandbox = true\n\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let native = std::path::Path::new(r"C:\Users\dev\project");
+    #[cfg(windows)]
+    {
+        let wsl = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\dev\project");
+        let other = std::path::Path::new(r"\\wsl.localhost\Debian\home\dev\project");
+        let malformed = std::path::Path::new(r"\\wsl.localhost\Ubuntu");
+        assert!(
+            target
+                .check_shell_in_directory(SessionShell::Wsl, wsl)
+                .is_ok(),
+            "the distribution's own directory admits the shell"
+        );
+        let refused = target
+            .check_shell_in_directory(SessionShell::Wsl, native)
+            .expect_err("a native directory");
+        assert!(
+            refused.contains("not a WSL directory") && refused.contains("wsl.localhost"),
+            "a native directory: {refused}"
+        );
+        let refused = target
+            .check_shell_in_directory(SessionShell::Wsl, other)
+            .expect_err("another distribution's directory");
+        assert!(
+            refused.contains("is not in the configured WSL distribution \"Ubuntu\""),
+            "another distribution: {refused}"
+        );
+        let refused = target
+            .check_shell_in_directory(SessionShell::Wsl, malformed)
+            .expect_err("a malformed WSL spelling");
+        assert!(
+            refused.contains("not a valid WSL directory") && refused.contains("distribution root"),
+            "{refused}"
+        );
+        assert!(
+            target
+                .check_shell_in_directory(SessionShell::Host, native)
+                .is_ok(),
+            "the host shell admits the native directory"
+        );
+        assert!(
+            target
+                .check_shell_in_directory(SessionShell::Host, malformed)
+                .is_ok(),
+            "the host shell admits every directory here"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(
+            target
+                .check_shell_in_directory(SessionShell::Wsl, native)
+                .is_err(),
+            "the wsl shell exists only on Windows"
+        );
+        assert!(
+            target
+                .check_shell_in_directory(SessionShell::Host, native)
+                .is_ok()
+        );
+    }
+}
+
+/// `[shell.wsl].sandbox_backend` takes the three Linux backends a native WSL shell may run
+/// under and refuses the rest in the file's own words, beside the other startup refusals.
+#[test]
+fn the_native_wsl_sandbox_backend_takes_only_the_linux_backends() {
+    for backend in ["bubblewrap", "bubblewrap-landlock", "landlock"] {
+        let config = resolve_with_config(&format!(
+            "[shell.wsl]\ndistribution = \"Ubuntu\"\nsandbox_backend = \"{backend}\"\n"
+        ));
+        assert!(
+            config.require_readable_config().is_ok(),
+            "{backend} must be admitted: {:?}",
+            config.require_readable_config()
+        );
+    }
+    // A backend that parses as a sandbox backend and is not a Linux one is refused by name.
+    for backend in ["appcontainer", "restricted-token"] {
+        let config = resolve_with_config(&format!(
+            "[shell]\nsandbox_backend = \"{backend}\"\n\n[shell.wsl]\ndistribution = \"Ubuntu\"\nsandbox_backend = \"{backend}\"\n"
+        ));
+        let refused = config
+            .require_readable_config()
+            .expect_err("a non-Linux backend must be refused")
+            .to_string();
+        assert!(
+            refused.contains("[shell.wsl].sandbox_backend"),
+            "{backend}: {refused}"
+        );
+    }
+    // `jailbroker` and `none` are not values the backend takes at all: the file refuses them at
+    // parse, naming the values it does take, which is the same refusal one door earlier.
+    for backend in ["jailbroker", "none"] {
+        let config = resolve_with_config(&format!(
+            "[shell.wsl]\ndistribution = \"Ubuntu\"\nsandbox_backend = \"{backend}\"\n"
+        ));
+        let refused = config
+            .require_readable_config()
+            .expect_err("a word that is not a backend must be refused")
+            .to_string();
+        assert!(
+            refused.contains("is not a sandbox backend"),
+            "{backend}: {refused}"
+        );
+    }
+}
+
 /// `[shell.wsl]` and `[shell.ssh.<name>]` parse on every platform, and both tables refuse a key
 /// they do not model rather than dropping it.
 #[test]

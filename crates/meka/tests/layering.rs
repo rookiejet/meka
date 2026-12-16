@@ -100,6 +100,9 @@ const RANKS: &[(&str, u32)] = &[
     ("stats", 17),
     ("entry", 17),
     ("checklist", 17),
+    // The session's shell and the native backend's pin: named by the wire below config and by
+    // the row readers beside it, so below both as `network` is.
+    ("shell", 19),
     ("permission", 18),
     // The redaction a stat counts.
     ("image", 18),

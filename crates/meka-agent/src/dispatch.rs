@@ -19,8 +19,8 @@ pub(super) fn approval_input(input: &serde_json::Value, detach: bool) -> serde_j
 }
 
 /// The built-in native file tools a WSL working directory constrains, each with the arguments
-/// its schema resolves against the session's working directory — the only arguments a WSL cwd can
-/// break. One table, kept beside its only reader [`wsl_dispatch_refusal`], so a new path-valued
+/// its schema resolves against the session's working directory (the only arguments a WSL cwd can
+/// break). One table, kept beside its only reader [`wsl_dispatch_refusal_in`], so a new path-valued
 /// built-in has one place to join.
 const NATIVE_FILE_PATH_ARGUMENTS: &[(&str, &[&str])] = &[
     ("file_edit", &["path"]),
@@ -52,17 +52,25 @@ const RELATIVE_FILE_IN_WSL_REFUSAL: &str = "this session's working directory is 
 /// here, whether or not the working directory classifies; a native-route `shell_execute` is.
 /// Among the native file tools, a relative path argument is refused, an absolute one runs. A
 /// WSL-looking spelling that classifies as an error is never a native path: there, the native
-/// shell and every native file call are refused outright, absolute arguments included.
-fn wsl_dispatch_refusal(
+/// shell and every native file call are refused outright, absolute arguments included. A
+/// session whose shell is `wsl` meets no refusal from a valid WSL directory: its native-route
+/// `shell_execute` is the native WSL command, and a relative native file path resolves through
+/// the share the same way it does on the host. A malformed WSL-looking path refuses every native
+/// call under either shell, since it is never a native directory.
+fn wsl_dispatch_refusal_in(
     cwd: &std::path::Path,
     name: &str,
     input: &serde_json::Value,
+    shell: meka_base::config::SessionShell,
 ) -> Option<String> {
     let malformed = match meka_base::paths::WslDirectory::from_run_directory(cwd) {
         Ok(None) => return None,
         Ok(Some(_)) => None,
         Err(reason) => Some(reason),
     };
+    if malformed.is_none() && shell == meka_base::config::SessionShell::Wsl {
+        return None;
+    }
     if name == "shell_execute" {
         let routed = ["wsl", "ssh"]
             .iter()
@@ -448,7 +456,9 @@ impl Agent {
         // A managed WSL working directory leaves the native shell and cwd-relative native file
         // paths with nothing honest to resolve against. Decided here, at dispatch, and nowhere
         // else: the tool catalog and the prompt state the same contract.
-        if let Some(refusal) = wsl_dispatch_refusal(&self.cells.cwd.get(), name, input) {
+        if let Some(refusal) =
+            wsl_dispatch_refusal_in(&self.cells.cwd.get(), name, input, self.cells.shell.get())
+        {
             return meka_tools::ToolOutput::text(refusal, true);
         }
         // Read at the enforcement site, so a level cycled or a switch toggled during dispatch

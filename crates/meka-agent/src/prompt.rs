@@ -1344,6 +1344,8 @@ pub(crate) fn render_checklist_nudge(
 /// What the per-turn preamble describes: the session as it stands when the turn starts.
 pub(crate) struct TurnContext<'a> {
     pub(crate) permission: Permission,
+    /// The shell the session runs its commands in.
+    pub(crate) shell: meka_base::config::SessionShell,
     /// Whether a call above the level is submitted for approval, which changes what the model is
     /// told it may attempt.
     pub(crate) approvals: bool,
@@ -1383,6 +1385,7 @@ pub(crate) struct TurnContext<'a> {
 pub(crate) fn build_turn_context(context: TurnContext<'_>) -> String {
     let TurnContext {
         permission,
+        shell,
         approvals,
         vision,
         one_shot,
@@ -1436,6 +1439,7 @@ pub(crate) fn build_turn_context(context: TurnContext<'_>) -> String {
     let environment_context = build_environment_context(
         &meka_base::workspace::ScopeLines {
             permission,
+            shell,
             cwd,
             roots,
             readable,

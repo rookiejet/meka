@@ -3207,6 +3207,7 @@ fn background_section_lists_running_tasks() {
         vision: true,
         one_shot: false,
         permission: Permission::Read,
+        shell: meka_base::config::SessionShell::Host,
         approvals: false,
         cwd: std::path::Path::new("."),
         roots: &[],
@@ -3254,6 +3255,7 @@ fn background_section_is_absent_with_nothing_running() {
         vision: true,
         one_shot: false,
         permission: Permission::Read,
+        shell: meka_base::config::SessionShell::Host,
         approvals: false,
         cwd: std::path::Path::new("."),
         roots: &[],
@@ -3282,6 +3284,7 @@ fn background_section_carries_no_outcomes() {
         vision: true,
         one_shot: false,
         permission: Permission::Read,
+        shell: meka_base::config::SessionShell::Host,
         approvals: false,
         cwd: std::path::Path::new("."),
         roots: &[],
@@ -3558,6 +3561,7 @@ fn the_prompt_states_the_turn_window_and_the_block_dates_the_record() {
     );
     let block = build_turn_context(TurnContext {
         permission: Permission::Read,
+        shell: meka_base::config::SessionShell::Host,
         approvals: false,
         vision: false,
         one_shot: false,
@@ -3580,6 +3584,7 @@ fn the_prompt_states_the_turn_window_and_the_block_dates_the_record() {
     assert!(
         !build_turn_context(TurnContext {
             permission: Permission::Read,
+            shell: meka_base::config::SessionShell::Host,
             approvals: false,
             vision: false,
             one_shot: false,
@@ -3616,6 +3621,7 @@ fn the_environment_block_names_the_additional_readable_directories() {
             let context = build_environment_context(
                 &meka_base::workspace::ScopeLines {
                     permission: level,
+                    shell: meka_base::config::SessionShell::Host,
                     cwd: &cwd,
                     roots: &roots,
                     readable: Some(&readable),
@@ -3647,6 +3653,7 @@ fn the_environment_block_names_the_additional_readable_directories() {
     let open = build_environment_context(
         &meka_base::workspace::ScopeLines {
             permission: Permission::Workspace,
+            shell: meka_base::config::SessionShell::Host,
             cwd: &cwd,
             roots: &roots,
             readable: None,
@@ -3664,6 +3671,7 @@ fn the_environment_block_names_the_additional_readable_directories() {
     let none = build_environment_context(
         &meka_base::workspace::ScopeLines {
             permission: Permission::Read,
+            shell: meka_base::config::SessionShell::Host,
             cwd: &cwd,
             roots: &roots,
             readable: Some(&[]),
@@ -3680,6 +3688,7 @@ fn the_environment_block_names_the_additional_readable_directories() {
     let unrestricted = build_environment_context(
         &meka_base::workspace::ScopeLines {
             permission: Permission::Unrestricted,
+            shell: meka_base::config::SessionShell::Host,
             cwd: &cwd,
             roots: &roots,
             readable: None,
@@ -3728,6 +3737,7 @@ fn environment_context_names_the_working_directory_and_the_date() {
     let context = build_environment_context(
         &meka_base::workspace::ScopeLines {
             permission: Permission::Read,
+            shell: meka_base::config::SessionShell::Host,
             cwd: std::path::Path::new("."),
             roots: &[],
             readable: None,
@@ -3747,6 +3757,7 @@ fn environment_context_none_mode() {
     let context = build_environment_context(
         &meka_base::workspace::ScopeLines {
             permission: Permission::None,
+            shell: meka_base::config::SessionShell::Host,
             cwd: std::path::Path::new("."),
             roots: &[],
             readable: None,
@@ -3767,6 +3778,7 @@ fn environment_context_omits_the_workspace_line_when_there_is_nothing_to_list() 
     let context = build_environment_context(
         &meka_base::workspace::ScopeLines {
             permission: Permission::Read,
+            shell: meka_base::config::SessionShell::Host,
             cwd: std::path::Path::new("/work"),
             roots: &[],
             readable: None,
@@ -3799,6 +3811,7 @@ fn environment_context_names_the_additional_workspace_directories() {
     let context = build_environment_context(
         &meka_base::workspace::ScopeLines {
             permission: Permission::Read,
+            shell: meka_base::config::SessionShell::Host,
             cwd: &cwd,
             roots: &roots,
             readable: None,
@@ -3841,6 +3854,7 @@ fn the_environment_names_only_the_directories_that_will_hold() {
         let context = build_environment_context(
             &meka_base::workspace::ScopeLines {
                 permission: level,
+                shell: meka_base::config::SessionShell::Host,
                 cwd: &cwd,
                 roots: &roots,
                 readable: None,
@@ -3869,6 +3883,7 @@ fn turn_context_always_has_permission_context() {
         vision: true,
         one_shot: false,
         permission: Permission::None,
+        shell: meka_base::config::SessionShell::Host,
         approvals: false,
         cwd: std::path::Path::new("."),
         roots: &[],
@@ -3900,6 +3915,7 @@ fn resumed_notice_leads_the_turn_context() {
         vision: true,
         one_shot: false,
         permission: Permission::None,
+        shell: meka_base::config::SessionShell::Host,
         approvals: false,
         cwd: std::path::Path::new("."),
         roots: &[],
@@ -4022,6 +4038,7 @@ fn turn_context_includes_the_budget() {
         vision: true,
         one_shot: false,
         permission: Permission::Read,
+        shell: meka_base::config::SessionShell::Host,
         approvals: false,
         cwd: std::path::Path::new("."),
         roots: &[],
@@ -4050,6 +4067,7 @@ fn turn_context_has_environment_at_read() {
         vision: true,
         one_shot: false,
         permission: Permission::Read,
+        shell: meka_base::config::SessionShell::Host,
         approvals: false,
         cwd: std::path::Path::new("."),
         roots: &[],
@@ -4074,6 +4092,7 @@ fn turn_context_none_mode_omits_environment() {
         vision: true,
         one_shot: false,
         permission: Permission::None,
+        shell: meka_base::config::SessionShell::Host,
         approvals: false,
         cwd: std::path::Path::new("."),
         roots: &[],
@@ -4571,6 +4590,7 @@ fn mock_run_turn_user_message(
         vision: true,
         one_shot: false,
         permission,
+        shell: meka_base::config::SessionShell::Host,
         approvals: false,
         cwd: std::path::Path::new("."),
         roots: &[],
@@ -5095,6 +5115,7 @@ async fn permission_toggle_preserves_cache_prefix() {
     let u1_text = {
         let block = build_turn_context(TurnContext {
             vision: true,
+            shell: meka_base::config::SessionShell::Host,
             one_shot: false,
             permission: Permission::Read,
             approvals: false,
@@ -5132,6 +5153,7 @@ async fn permission_toggle_preserves_cache_prefix() {
     let u2_text = {
         let block = build_turn_context(TurnContext {
             vision: true,
+            shell: meka_base::config::SessionShell::Host,
             one_shot: false,
             permission: Permission::Unrestricted,
             approvals: false,
@@ -5263,6 +5285,7 @@ async fn load_tool_preserves_system_prompt_cache() {
     let u1_text = {
         let block = build_turn_context(crate::prompt::TurnContext {
             vision: true,
+            shell: meka_base::config::SessionShell::Host,
             one_shot: false,
             permission: Permission::Unrestricted,
             approvals: false,

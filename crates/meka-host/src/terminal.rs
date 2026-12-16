@@ -391,6 +391,7 @@ pub fn stopped(
 #[derive(Clone)]
 pub struct Opening {
     level: Option<meka_base::permission::Permission>,
+    shell: Option<meka_base::config::SessionShell>,
     profile: Option<String>,
     project: Option<String>,
     roots: Vec<std::path::PathBuf>,
@@ -405,6 +406,7 @@ impl Opening {
         let request = &config.request;
         Self {
             level: request.requested_permission,
+            shell: request.requested_shell,
             profile: request.requested_profile.clone(),
             project: request.requested_project.clone(),
             roots: request.additional_workspace_directories.clone(),
@@ -421,6 +423,7 @@ impl Opening {
         launch_directory: &std::path::Path,
     ) -> meka_runtime::process::OpenOptions {
         meka_runtime::process::OpenOptions {
+            shell: self.shell,
             fallback_directory: Some(launch_directory.to_path_buf()),
             roots: Some(self.roots.clone()),
             readable_roots: Some(self.readable_roots.clone()),
@@ -465,6 +468,7 @@ impl Opening {
                     .create(meka_runtime::process::NewSession {
                         level: self.permission,
                         approvals: self.approvals,
+                        shell: self.shell,
                         profile: self.profile.clone(),
                         project: self.project.clone(),
                         directory: launch_directory,

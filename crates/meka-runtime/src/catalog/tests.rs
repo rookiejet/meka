@@ -36,6 +36,44 @@ use crate::{
     stream::ProcessSubscription,
 };
 
+/// A dormant session refuses the `wsl` shell over the native directory its row records, and the
+/// row keeps its shell: the resident check and the dormant one are one rule
+/// ([`check_change`]), so this door is held to the same pairing. The refusal names the shell,
+/// the directory, and the share to name instead.
+#[cfg(windows)]
+#[tokio::test(start_paused = true)]
+async fn a_dormant_session_refuses_the_wsl_shell_over_its_native_directory() {
+    use crate::handle::SettingChange;
+
+    let install = Install::with("\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let scripts = Scripts::new();
+    let runtime = install.runtime(&scripts).await;
+    let store = runtime.store_for_test();
+    let id = stored(&install, &runtime).await;
+    let refused = within(runtime.catalog().set(
+        id,
+        SettingChange::Shell(meka_base::config::SessionShell::Wsl),
+    ))
+    .await;
+    let error = refused.expect_err("a dormant shell change to wsl over a native directory");
+    assert!(
+        matches!(error, meka_base::error::MekaError::Usage(_)),
+        "{error:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("shell 'wsl'")
+            && text.contains("not a WSL directory")
+            && text.contains("wsl.localhost"),
+        "{text}"
+    );
+    assert_eq!(
+        row(&store, id).await.shell,
+        meka_base::config::SessionShell::Host,
+        "a refused dormant change writes nothing"
+    );
+}
+
 /// Let the store answer `rounds` reads of the test's, one after the other: on the store's one
 /// connection, which serves in the order asked, each comes after what any task asked of it before,
 /// so a task that could go on has gone on that far by then.

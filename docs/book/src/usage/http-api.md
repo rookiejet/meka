@@ -274,6 +274,17 @@ already in flight; cancel first. A `PATCH` naming any of `working_directory`, `p
 meanwhile waits for it rather than starting under it. `permission` and `approvals` are the two fields that apply during
 a turn; see [Permission levels over HTTP](#permission-levels-over-http).
 
+`shell` names the shell a session runs its commands in: `host` or `wsl`. Set it at
+creation or move it with `PATCH /v1/sessions/{id}`, and every session response echoes it back.
+Omitted at creation, it settles from the working directory: a WSL directory takes `wsl`, any other
+the server's configured default. A name that is not a shell is a `422`. A `wsl` shell
+needs `[shell.wsl]`, `[shell].sandbox = true`, and `wsl` in
+[`serve.command_targets`](../configuration/config-file.md#servecommand_targets). The `wsl` shell
+also needs a working directory in the configured distribution: it is refused over any other
+directory, at creation, at a `PATCH`, and at a forked copy's opening, naming the share to use
+instead. Like
+`working_directory`, a `PATCH` naming `shell` is a `409` while a turn is in flight; cancel first.
+
 A `PATCH` naming a profile moves the session to that profile, and the profile is the whole story:
 the model, the account and every model-tied setting come from it, so there is nothing else on the
 row to reconcile. The row is the record every change is written to first: a change the store

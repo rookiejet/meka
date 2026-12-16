@@ -371,14 +371,33 @@ pub(super) async fn build_worker(
     let stated_scope = spec.stated_scope().map_err(MekaError::Usage)?;
     if stated_scope.is_none() {
         sub_cells.ssh_targets = params.cells.ssh_targets.clone();
+        sub_cells.shell = params.cells.shell.clone();
         #[cfg(windows)]
         {
             sub_cells.wsl = params.cells.wsl.clone();
+            sub_cells.native_wsl = params.cells.native_wsl.clone();
         }
     } else {
         sub_cells.ssh_targets.clear();
+        // A stated scope settles its own shell from its directory, as a session's does:
+        // the parent's shell never widens a narrowed worker. The row records the parent's
+        // shell (copied with the row), so the cell is settled from the directory the
+        // worker actually runs in, and its reach follows the settled shell.
+        let settled = crate::assembly::shell_for_directory(
+            &sub_cells.cwd.get(),
+            meka_base::config::SessionShell::Host,
+            None,
+        );
+        sub_cells.shell.set(settled);
         #[cfg(windows)]
-        sub_cells.set_managed_wsl(None);
+        {
+            sub_cells.set_managed_wsl(None);
+            // No native target is rebuilt for a stated scope: the worker's shell above says
+            // `wsl` for a WSL directory, and `shell_execute` on it refuses for want of a
+            // target rather than running a parent's reach the spawn never granted. A worker
+            // that wants the native shell states no scope and inherits the parent's.
+            sub_cells.native_wsl.set(None);
+        }
     }
     sub_cells.scope_switch = meka_tools::session::ScopeSwitch::default();
     sub_cells.session_id = sub_shared_session_id;

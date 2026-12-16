@@ -425,6 +425,8 @@ pub struct SessionMetaRow {
     pub permission: Option<Permission>,
     /// Whether calls above the level are submitted for approval.
     pub approvals: bool,
+    /// The shell the session runs on, parsed once here as on a summary row.
+    pub shell: meka_base::config::SessionShell,
     pub(crate) capabilities_json: Option<String>,
     /// Workspace roots beyond `cwd`. Empty for every non-ACP session, all of which are
     /// single-root.
@@ -466,6 +468,9 @@ pub struct ImportSessionRecord {
     pub permission: Permission,
     /// Whether calls above the level are submitted for approval.
     pub approvals: bool,
+    /// The shell the imported row starts on, which the planner settles from the archive's
+    /// recorded shell, else the shell its working directory implies.
+    pub shell: meka_base::config::SessionShell,
     pub(crate) capabilities_json: Option<String>,
     /// Workspace roots beyond `cwd`, carried across an export/import round trip.
     pub(crate) additional_roots: Vec<PathBuf>,
@@ -706,6 +711,10 @@ pub struct SessionSummary {
     /// Whether a call above the level is submitted for approval rather than refused. Recorded
     /// beside the level, for the same readers.
     pub approvals: bool,
+    /// The shell the session runs its commands on, named at its start and recorded beside the
+    /// level, for the same readers. Parsed once, here; a row that records none, or one Meka
+    /// cannot read (warned about at the read), reads as the host shell.
+    pub shell: meka_base::config::SessionShell,
     /// The name of the profile this session runs on, and nothing else: a profile is an
     /// indivisible bundle, so the name is the whole binding.
     pub profile: String,
@@ -907,6 +916,8 @@ impl SessionFilter {
 pub struct SessionPatch {
     pub permission: Option<Permission>,
     pub approvals: Option<bool>,
+    /// The shell to move the session onto.
+    pub shell: Option<meka_base::config::SessionShell>,
     pub cwd: Option<PathBuf>,
     pub profile: Option<String>,
     /// The project to move the session onto; empty moves it off its project.
@@ -934,6 +945,7 @@ impl SessionPatch {
     pub(crate) fn moves_updated_at(&self) -> bool {
         self.permission.is_some()
             || self.approvals.is_some()
+            || self.shell.is_some()
             || self.cwd.is_some()
             || self.project.is_some()
             || self.profile.is_some()
@@ -952,6 +964,9 @@ impl std::fmt::Display for SessionPatch {
                 "approvals {}",
                 if approvals { "on" } else { "off" }
             ));
+        }
+        if let Some(shell) = self.shell {
+            parts.push(format!("shell '{shell}'"));
         }
         if let Some(cwd) = &self.cwd {
             parts.push(format!("working directory '{}'", cwd.display()));
@@ -1899,6 +1914,7 @@ impl Store {
             cwd,
             permission,
             approvals,
+            meka_base::config::SessionShell::Host.name().to_string(),
             capabilities_json,
             token_id,
             profile.into(),
@@ -1942,6 +1958,9 @@ impl Store {
         cwd: Option<std::path::PathBuf>,
         permission: String,
         approvals: bool,
+        // The shell the session opens on: what the host, the run or the directory selected,
+        // recorded with the row so every later process reads the same answer.
+        shell: String,
         capabilities_json: Option<String>,
         token_id: Option<String>,
         profile: impl Into<String>,
@@ -1962,6 +1981,7 @@ impl Store {
                 cwd,
                 permission,
                 approvals,
+                shell,
                 capabilities_json,
                 token_id,
                 profile.into(),
@@ -2235,6 +2255,7 @@ impl Store {
         cwd: Option<std::path::PathBuf>,
         permission: String,
         approvals: bool,
+        shell: String,
         capabilities_json: Option<String>,
         token_id: Option<String>,
         profile: String,
@@ -2257,9 +2278,9 @@ impl Store {
                     return Ok(Decided::Refused(refusal));
                 }
                 transaction.execute(
-                    "INSERT INTO sessions (id, created_at, updated_at, working_directory, permission, approvals, \
+                    "INSERT INTO sessions (id, created_at, updated_at, working_directory, permission, approvals, shell, \
                      capabilities_json, token_id, profile, project)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     rusqlite::params![
                         session_id.to_string(),
                         created_at_for_db,
@@ -2267,6 +2288,7 @@ impl Store {
                         cwd_string,
                         permission,
                         approvals,
+                        shell,
                         capabilities_json,
                         token_id,
                         profile,
@@ -2389,9 +2411,9 @@ impl Store {
                     // is read off it: a sub-agent shares its parent's switch.
                     "INSERT INTO sessions
                          (id, created_at, updated_at, parent_session_id, working_directory,
-                          additional_workspace_directories_json, subagent_spec_json, permission, approvals,
+                          additional_workspace_directories_json, subagent_spec_json, permission, approvals, shell,
                           profile, project)
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, approvals, ?9, ?10
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, approvals, shell, ?9, ?10
                      FROM sessions WHERE id = ?4",
                     rusqlite::params![
                         session_id.to_string(),
@@ -2667,7 +2689,7 @@ impl Store {
                 let rows = transaction.execute(
                     "INSERT INTO sessions (
                          id, created_at, updated_at, parent_session_id, subagent_spec_json,
-                         working_directory, permission, approvals,
+                         working_directory, permission, approvals, shell,
                          capabilities_json, token_id, additional_workspace_directories_json, profile,
                          project, turns,
                          input_tokens, output_tokens,
@@ -2677,7 +2699,7 @@ impl Store {
                          context_tokens, title, incomplete
                      )
                      SELECT ?1, ?2, ?2, parent_session_id, subagent_spec_json,
-                            COALESCE(?3, working_directory), permission, approvals,
+                            COALESCE(?3, working_directory), permission, approvals, shell,
                             capabilities_json, ?4,
                             CASE WHEN ?5 THEN ?6 ELSE additional_workspace_directories_json END, profile,
                             project, turns,
@@ -3305,6 +3327,7 @@ impl Store {
             cwd: Option<String>,
             permission: String,
             approvals: bool,
+            shell: String,
             capabilities_json: Option<String>,
             additional_roots_json: Option<String>,
             subagent_spec_json: Option<String>,
@@ -3378,6 +3401,7 @@ impl Store {
                 cwd: record.cwd.map(|path| path.to_string_lossy().into_owned()),
                 permission: record.permission.to_string(),
                 approvals: record.approvals,
+                shell: record.shell.name().to_string(),
                 capabilities_json: record.capabilities_json,
                 additional_roots_json: encode_additional_roots(&record.additional_roots)?,
                 subagent_spec_json: record.subagent_spec_json,
@@ -3470,12 +3494,12 @@ impl Store {
                         "INSERT INTO sessions (
                              id, created_at, updated_at, parent_session_id, working_directory, permission,
                              capabilities_json, additional_workspace_directories_json, subagent_spec_json,
-                             profile, approvals,
+                             profile, approvals, shell,
                              turns, input_tokens, output_tokens,
                              cache_creation_input_tokens, cache_read_input_tokens,
                              redactions, redacted_images, redacted_bytes,
                              title, pinned_at, prompt_index, turn_index, project, tools_used, incomplete
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 1)",
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, 1)",
                         rusqlite::params![
                             session.id,
                             session.created_at,
@@ -3488,6 +3512,7 @@ impl Store {
                             session.subagent_spec_json,
                             session.profile,
                             session.approvals,
+                            session.shell,
                             session.stats.turns as i64,
                             session.stats.input_tokens as i64,
                             session.stats.output_tokens as i64,
@@ -3752,7 +3777,7 @@ impl Store {
                      SELECT s.id, s.parent_session_id, s.created_at, s.updated_at,
                             s.working_directory, s.permission, s.capabilities_json, s.additional_workspace_directories_json,
                             s.subagent_spec_json, s.profile, s.approvals, s.title, s.pinned_at,
-                            s.project
+                            s.project, s.shell
                      FROM sessions s JOIN tree ON s.id = tree.id
                      ORDER BY tree.depth ASC, s.created_at ASC, s.id ASC"
                 ))?;
@@ -3786,6 +3811,10 @@ impl Store {
                         title: row.get(11)?,
                         pinned_at: row.get(12)?,
                         project: row.get(13)?,
+                        shell: meka_base::permission::parse_recorded_shell(
+                            &row.get::<_, String>(14)?,
+                            &format_args!("session {id}"),
+                        ),
                     })
                 })?;
                 let mut out = Vec::new();
@@ -4833,7 +4862,7 @@ impl Store {
                     (super::turns::TURN_COLUMNS, super::turns::LATEST_TURN_JOIN);
                 let query = format!(
                     "SELECT s.id, s.created_at, s.updated_at, s.working_directory, s.permission, s.capabilities_json, s.additional_workspace_directories_json, s.parent_session_id, s.profile, s.approvals,
-                            s.title, s.pinned_at, s.project,
+                            s.title, s.pinned_at, s.project, s.shell,
                             COALESCE(
                               (SELECT content FROM messages
                                WHERE {title_row}
@@ -4884,9 +4913,10 @@ impl Store {
                     let title_set = set_title.is_some();
                     let pinned_at: Option<String> = row.get(11)?;
                     let project: String = row.get(12)?;
-                    let title = effective_title(set_title, &id_str, row.get(13)?, title_chars);
-                    let spent = spent_from_row(row, 14)?;
-                    let last_turn = latest_turn_from_row(row, 19)?;
+                    let shell: String = row.get(13)?;
+                    let title = effective_title(set_title, &id_str, row.get(14)?, title_chars);
+                    let spent = spent_from_row(row, 15)?;
+                    let last_turn = latest_turn_from_row(row, 20)?;
                     Ok((
                         id_str,
                         created_at,
@@ -4898,6 +4928,7 @@ impl Store {
                         parent_id,
                         profile,
                         project,
+                        shell,
                         approvals,
                         (title, title_set),
                         pinned_at,
@@ -4919,6 +4950,7 @@ impl Store {
                         parent_id,
                         profile,
                         project,
+                        shell,
                         approvals,
                         (title, title_set),
                         pinned_at,
@@ -4940,6 +4972,7 @@ impl Store {
                             &format_args!("session {id}"),
                         ),
                         approvals,
+                        shell: meka_base::permission::parse_recorded_shell(&shell, &format_args!("session {id}")),
                         profile,
                         project,
                         capabilities_json,
@@ -4977,7 +5010,7 @@ impl Store {
                     (super::turns::TURN_COLUMNS, super::turns::LATEST_TURN_JOIN);
                 let mut statement = connection.prepare(&format!(
                     "SELECT s.id, s.created_at, s.updated_at, s.working_directory, s.permission, s.capabilities_json, s.additional_workspace_directories_json, s.parent_session_id, s.profile, s.approvals,
-                            s.title, s.pinned_at, s.project,
+                            s.title, s.pinned_at, s.project, s.shell,
                             COALESCE(
                               (SELECT content FROM messages
                                WHERE {title_row}
@@ -5005,9 +5038,10 @@ impl Store {
                     let title_set = set_title.is_some();
                     let pinned_at: Option<String> = row.get(11)?;
                     let project: String = row.get(12)?;
-                    let title = effective_title(set_title, &id_str, row.get(13)?, meka_base::conversation::TITLE_CHARS);
-                    let spent = spent_from_row(row, 14)?;
-                    let last_turn = latest_turn_from_row(row, 19)?;
+                    let shell: String = row.get(13)?;
+                    let title = effective_title(set_title, &id_str, row.get(14)?, meka_base::conversation::TITLE_CHARS);
+                    let spent = spent_from_row(row, 15)?;
+                    let last_turn = latest_turn_from_row(row, 20)?;
                     Ok((
                         id_str,
                         created_at,
@@ -5019,6 +5053,7 @@ impl Store {
                         parent_id,
                         profile,
                         project,
+                        shell,
                         approvals,
                         (title, title_set),
                         pinned_at,
@@ -5039,6 +5074,7 @@ impl Store {
                             parent_id,
                             profile,
                             project,
+                            shell,
                             approvals,
                             (title, title_set),
                             pinned_at,
@@ -5060,6 +5096,7 @@ impl Store {
                                 &format_args!("session {id}"),
                             ),
                             approvals,
+                            shell: meka_base::permission::parse_recorded_shell(&shell, &format_args!("session {id}")),
                             profile,
                             project,
                             additional_roots: decode_additional_roots(
@@ -5621,6 +5658,7 @@ impl Store {
         let SessionPatch {
             permission,
             approvals,
+            shell,
             cwd,
             profile,
             project,
@@ -5629,6 +5667,7 @@ impl Store {
             pinned,
         } = patch;
         let permission = permission.map(|level| level.to_string());
+        let shell = shell.map(|shell| shell.name().to_string());
         let cwd = cwd.map(|path| path.to_string_lossy().into_owned());
         // `Some(None)` clears the column: the difference between "leave the roots" and "no roots".
         let roots = match roots {
@@ -5665,6 +5704,10 @@ impl Store {
                 if let Some(approvals) = &approvals {
                     assignments.push("approvals = :approvals");
                     params.push((":approvals", approvals));
+                }
+                if let Some(shell) = &shell {
+                    assignments.push("shell = :shell");
+                    params.push((":shell", shell));
                 }
                 if let Some(cwd) = &cwd {
                     assignments.push("working_directory = :cwd");
@@ -5959,6 +6002,7 @@ impl ImportSessionRecord {
             cwd: None,
             permission: meka_base::permission::Permission::Read,
             approvals: false,
+            shell: meka_base::config::SessionShell::Host,
             capabilities_json: None,
             additional_roots: Vec::new(),
             subagent_spec_json,
@@ -6011,6 +6055,7 @@ impl SessionMetaRow {
             cwd: None,
             permission: None,
             approvals: false,
+            shell: meka_base::config::SessionShell::Host,
             capabilities_json: None,
             additional_roots: Vec::new(),
             subagent_spec_json: None,

@@ -48,11 +48,13 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[cfg(windows)]
+use super::assembly::publish_shell;
 use super::{
     arrivals::{SessionArrivals, Take},
     assembly::{
-        prepare_working_directory, publish_working_directory, refuse_a_spawned_session,
-        release_what_the_deleted_held,
+        canonical_directory, prepare_working_directory, publish_working_directory,
+        refuse_a_spawned_session, release_what_the_deleted_held, shell_for_directory,
     },
     edits::{self, Compact, Compacted, Fork, ForkedCopy, RewindTo, Rewound, Transcript},
     event::{
@@ -2523,9 +2525,34 @@ impl Session {
         if matches!(self.state, State::Closing { .. }) {
             return Err(MekaError::SessionClosed);
         }
+        // A directory in the batch settles the shell it runs under before its admission is
+        // asked, as its row write carries it: an explicitly asked shell stands, a WSL
+        // directory keeps a WSL shell, a native directory takes the host shell.
+        let settled_shell = {
+            let asked = changes.iter().rev().find_map(|change| match change {
+                SettingChange::Shell(shell) => Some(*shell),
+                _ => None,
+            });
+            let directory = changes.iter().rev().find_map(|change| match change {
+                SettingChange::Directory(directory) => Some(directory.clone()),
+                _ => None,
+            });
+            match directory {
+                Some(directory) => {
+                    let current = self.settings.shell;
+                    match canonical_directory(&directory) {
+                        Ok(spelling) => shell_for_directory(&spelling, current, asked),
+                        // An uncanonical directory is refused at its check; the shell it
+                        // would settle on never reaches a publish.
+                        Err(_) => asked.unwrap_or(current),
+                    }
+                }
+                None => asked.unwrap_or(self.settings.shell),
+            }
+        };
         let mut checked = Vec::with_capacity(changes.len());
         for change in changes {
-            checked.push(self.check(change).await?);
+            checked.push(self.check(change, settled_shell).await?);
         }
         // A label is the row's: another process sets one on a session held here without its
         // lock, so a change is compared with the labels the row has, which the session holds from
@@ -2536,6 +2563,28 @@ impl Session {
             self.settings.title = labels.title;
             self.settings.pinned = labels.pinned;
             self.show();
+        }
+        // A directory in the batch settles the shell with it: an explicitly asked shell
+        // stands, a WSL directory keeps a WSL shell, a native directory takes the host
+        // shell. The settled shell joins the batch, so the row write and the publish below
+        // carry one outcome.
+        {
+            let asked = checked.iter().rev().find_map(|checked| match checked {
+                Checked::Shell(shell) => Some(*shell),
+                _ => None,
+            });
+            let inferred = checked.iter().rev().find_map(|checked| match checked {
+                Checked::Directory(directory) => {
+                    Some(shell_for_directory(directory, self.settings.shell, asked))
+                }
+                _ => None,
+            });
+            if let Some(shell) = inferred
+                && asked.is_none()
+                && shell != self.settings.shell
+            {
+                checked.push(Checked::Shell(shell));
+            }
         }
         let settings = Checked::held_all(&checked, &self.settings);
         // The session can hold what its row does not record: a name a rename gave it and not the
@@ -2557,8 +2606,16 @@ impl Session {
             _ => None,
         });
         let moving = directory_move.is_some();
+        // The shell the batch settles on: an explicitly asked one stands, and the settled
+        // shell of a directory move is the one `change` computed before the checks, so a
+        // move publishes under it and a shell-only change under the one it asked.
+        let shell_change = checked.iter().rev().find_map(|checked| match checked {
+            Checked::Shell(shell) => Some(*shell),
+            _ => None,
+        });
         let row = if let Some(path) = directory_move {
-            self.commit_working_directory(&checked, path).await?
+            self.commit_working_directory(&checked, path, shell_change.unwrap_or(settled_shell))
+                .await?
         } else {
             match self.id.get().copied() {
                 Some(id) => {
@@ -2586,12 +2643,32 @@ impl Session {
             .iter()
             .any(|checked| matches!(checked, Checked::Profile(_)));
         for checked in checked {
-            // A directory move published its replacement scope and cwd together, after the row
-            // write; applying the checked path again would move the cell separately.
+            // A directory move published its replacement scope, cwd and settled shell
+            // together, after the row write; applying the checked path again would move the
+            // cell separately, and a shell change in the same batch published with it, so
+            // applying it again would move only the cell beside a scope already published
+            // for it.
             match checked {
                 Checked::Directory(_) if moving => {}
+                Checked::Shell(_) if moving => {}
                 checked => checked.apply(&self.agent),
             }
+        }
+        // A shell change without a directory move publishes its reach with the cell here,
+        // after the row write, as a directory move does: the native target and the managed
+        // family swap under the registry beside the shell cell, so dispatch never sees one
+        // without the other.
+        if !moving && let Some(shell) = shell_change {
+            #[cfg(windows)]
+            publish_shell(
+                self.config.as_ref(),
+                &self.core,
+                self.agent.cells(),
+                self.agent.tool_registry(),
+                shell,
+            );
+            #[cfg(not(windows))]
+            self.agent.cells().set_shell(shell);
         }
         if moves_the_window {
             self.show_gauge();
@@ -2618,6 +2695,7 @@ impl Session {
         &mut self,
         checked: &[Checked],
         path: PathBuf,
+        shell: meka_base::config::SessionShell,
     ) -> Result<Option<SessionSummary>> {
         let switch = self.agent.cells().scope_switch.clone();
         switch.bar();
@@ -2652,6 +2730,7 @@ impl Session {
             self.agent.cells(),
             self.agent.tool_registry(),
             path,
+            shell,
         );
         drop(bar);
         Ok(row)
@@ -2679,7 +2758,11 @@ impl Session {
     /// `change`, checked by the rule a dormant session's is checked by, against what this session
     /// holds: refused while anything is in flight for a setting that waits for idle, in the words
     /// of what is in flight ([`Self::busy`]).
-    async fn check(&self, change: SettingChange) -> Result<Checked> {
+    async fn check(
+        &self,
+        change: SettingChange,
+        settled_shell: meka_base::config::SessionShell,
+    ) -> Result<Checked> {
         check_change(change, Checking {
             idle: matches!(self.state, State::Idle { .. }),
             // The cell's own set, the one its every other setter refuses by.
@@ -2688,6 +2771,8 @@ impl Session {
             config: self.config.as_ref(),
             store: &self.store,
             session: self.id.get().copied(),
+            settled_shell,
+            directory: self.settings.directory.clone(),
         })
         .await
         .map_err(|refused| match refused {
@@ -4657,14 +4742,23 @@ pub(super) struct Checking<'a> {
     pub(super) config: &'a ResolvedConfig,
     pub(super) store: &'a Store,
     pub(super) session: Option<Uuid>,
+    /// The shell a directory change settles on before its admission is asked: the shell the
+    /// session runs on, as the batch it rides in settles it, which the door that owns the
+    /// batch computes before it checks anything.
+    pub(super) settled_shell: meka_base::config::SessionShell,
+    /// The session's working directory as it stands, for a shell change that rides in no
+    /// directory move: the directory a settled shell is paired against when the batch moves
+    /// none. A batch that moves one pairs the asked shell against the moved-to directory in
+    /// the directory arm's admission instead.
+    pub(super) directory: std::path::PathBuf,
 }
 
 /// `change`, checked: the one rule a change of a setting is held to, on a session resident here
 /// and on a dormant one alike. A sub-agent's session takes a label and nothing else, its other
 /// settings being its parent's terms; a setting that waits for idle is refused while a turn runs;
 /// a level is refused unless enabled, a profile unless the installation resolves it, a project
-/// unless the store has it, and a directory unless its canonical spelling and managed WSL
-/// admission both answer.
+/// unless the store has it, and a directory unless its canonical spelling and the admission its
+/// settled shell asks both answer.
 pub(super) async fn check_change(change: SettingChange, checking: Checking<'_>) -> Result<Checked> {
     let Checking {
         idle,
@@ -4673,6 +4767,8 @@ pub(super) async fn check_change(change: SettingChange, checking: Checking<'_>) 
         config,
         store,
         session,
+        settled_shell,
+        directory,
     } = checking;
     if !change.is_label() {
         refuse_a_spawned_session(store, session).await?;
@@ -4692,6 +4788,22 @@ pub(super) async fn check_change(change: SettingChange, checking: Checking<'_>) 
             Checked::Level(level)
         }
         SettingChange::Approvals(approvals) => Checked::Approvals(approvals),
+        SettingChange::Shell(shell) => {
+            when_idle("change the session's shell")?;
+            // Paired against the directory the session holds (or, when the batch moves
+            // one, the one it settles into; the directory arm asks the same pairing of the
+            // settled shell, so an asked shell that does not fit the moved-to directory is
+            // refused there whatever order the batch carries them in).
+            config
+                .check_shell_in_directory(shell, &directory)
+                .map_err(|reason| {
+                    MekaError::Usage(format!(
+                        "shell '{shell}' with working directory '{}' {reason}",
+                        directory.display()
+                    ))
+                })?;
+            Checked::Shell(shell)
+        }
         SettingChange::Title(title) => Checked::Title(match title {
             Some(title) => meka_store::normalize_title(&title)?,
             None => None,
@@ -4710,7 +4822,7 @@ pub(super) async fn check_change(change: SettingChange, checking: Checking<'_>) 
         }
         SettingChange::Directory(directory) => {
             when_idle("change the session's working directory")?;
-            Checked::Directory(prepare_working_directory(config, &directory).await?)
+            Checked::Directory(prepare_working_directory(config, &directory, settled_shell).await?)
         }
     })
 }
@@ -4720,6 +4832,7 @@ pub(super) async fn check_change(change: SettingChange, checking: Checking<'_>) 
 pub(super) enum Checked {
     Level(Permission),
     Approvals(bool),
+    Shell(meka_base::config::SessionShell),
     Title(Option<String>),
     Pinned(bool),
     Profile(Box<ResolvedProfile>),
@@ -4734,6 +4847,7 @@ impl Checked {
         match self {
             Self::Level(level) => held.level = *level,
             Self::Approvals(approvals) => held.approvals = *approvals,
+            Self::Shell(shell) => held.shell = *shell,
             Self::Title(title) => held.title.clone_from(title),
             Self::Pinned(pinned) => held.pinned = *pinned,
             Self::Profile(resolved) => held.profile.clone_from(&resolved.profile),
@@ -4757,6 +4871,7 @@ impl Checked {
         let SessionPatch {
             permission,
             approvals,
+            shell,
             cwd,
             profile,
             project,
@@ -4767,6 +4882,7 @@ impl Checked {
         } = Self::patch_all(checked);
         permission.is_none_or(|level| row.permission == Some(level))
             && approvals.is_none_or(|approvals| row.approvals == approvals)
+            && shell.is_none_or(|shell| row.shell == shell)
             && cwd.is_none_or(|directory| row.cwd.as_ref() == Some(&directory))
             && profile.is_none_or(|profile| row.profile == profile)
             && project.is_none_or(|project| row.project == project)
@@ -4782,6 +4898,7 @@ impl Checked {
             match checked {
                 Self::Level(level) => patch.permission = Some(*level),
                 Self::Approvals(approvals) => patch.approvals = Some(*approvals),
+                Self::Shell(shell) => patch.shell = Some(*shell),
                 Self::Title(title) => patch.title = Some(title.clone()),
                 Self::Pinned(pinned) => patch.pinned = Some(*pinned),
                 Self::Profile(resolved) => patch.profile = Some(resolved.profile.clone()),
@@ -4801,6 +4918,10 @@ impl Checked {
             // Checked against the cell's own set already.
             Self::Level(level) => cells.permission.set_unchecked(level),
             Self::Approvals(approvals) => cells.permission.set_approvals(approvals),
+            // The shell cell alone: its tool reach (the native target, the managed family)
+            // is republished by the publish door every shell change goes through, which
+            // owns the registry swap beside the cell, as a directory move does.
+            Self::Shell(shell) => cells.shell.set(shell),
             Self::Profile(resolved) => agent.set_provider(*resolved),
             Self::Project(project) => agent.set_project(project),
             Self::Directory(directory) => cells.cwd.set(directory),

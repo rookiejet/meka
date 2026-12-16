@@ -4,6 +4,69 @@ use crate::{
     tests::{SendFileFixture, send_file_registry},
 };
 
+/// The refusal a call meets in a WSL working directory, under each shell: the native shell
+/// meets none from a valid directory, a routed call meets none under any shell, and a malformed
+/// WSL path refuses every native call under either shell.
+#[cfg(windows)]
+#[test]
+fn a_wsl_directory_refuses_dispatch_under_the_host_shell_only() {
+    use meka_base::config::SessionShell;
+    let cwd = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\dev\project");
+    let malformed = std::path::Path::new(r"\\wsl.localhost\Ubuntu");
+    let native = std::path::Path::new("/work/project");
+    let shell_call = serde_json::json!({"command": "true"});
+    let routed = serde_json::json!({"command": "true", "wsl": {"working_directory": "/workspace"}});
+    let relative = serde_json::json!({"path": "src/main.rs"});
+    let absolute =
+        serde_json::json!({"path": r"\\wsl.localhost\Ubuntu\home\dev\project\src\main.rs"});
+    let posix_absolute = serde_json::json!({"path": "/home/dev/project/src/main.rs"});
+
+    {
+        let shell = SessionShell::Host;
+        assert!(
+            wsl_dispatch_refusal_in(cwd, "shell_execute", &shell_call, shell).is_some(),
+            "{shell} native shell in a WSL directory"
+        );
+        assert!(
+            wsl_dispatch_refusal_in(cwd, "file_read", &relative, shell).is_some(),
+            "{shell} relative file in a WSL directory"
+        );
+        assert!(
+            wsl_dispatch_refusal_in(cwd, "file_read", &absolute, shell).is_none(),
+            "{shell} absolute file in a WSL directory"
+        );
+        // A POSIX spelling is not absolute on the Windows host, so it refuses like a relative one.
+        assert!(
+            wsl_dispatch_refusal_in(cwd, "file_read", &posix_absolute, shell).is_some(),
+            "{shell} POSIX-spelled file in a WSL directory"
+        );
+    }
+    // The native shell meets no refusal from a valid WSL directory.
+    for (name, input) in [
+        ("shell_execute", &shell_call),
+        ("shell_execute", &routed),
+        ("file_read", &relative),
+        ("file_read", &absolute),
+    ] {
+        assert!(
+            wsl_dispatch_refusal_in(cwd, name, input, SessionShell::Wsl).is_none(),
+            "native shell {name} in a WSL directory"
+        );
+    }
+    // A routed call meets none under any shell, and a native directory none at all.
+    for shell in [SessionShell::Host, SessionShell::Wsl] {
+        assert!(wsl_dispatch_refusal_in(cwd, "shell_execute", &routed, shell).is_none());
+        assert!(wsl_dispatch_refusal_in(native, "shell_execute", &shell_call, shell).is_none());
+        assert!(wsl_dispatch_refusal_in(native, "file_read", &relative, shell).is_none());
+    }
+    // A malformed WSL path refuses every native call under either shell.
+    for shell in [SessionShell::Host, SessionShell::Wsl] {
+        assert!(wsl_dispatch_refusal_in(malformed, "shell_execute", &shell_call, shell).is_some());
+        assert!(wsl_dispatch_refusal_in(malformed, "file_read", &absolute, shell).is_some());
+        assert!(wsl_dispatch_refusal_in(malformed, "file_read", &posix_absolute, shell).is_some());
+    }
+}
+
 /// A result with nothing in it, as an MCP server's empty `content` arrives, is said as one,
 /// with the failure flag it came with; a result with words in it is left alone.
 #[test]

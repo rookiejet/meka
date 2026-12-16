@@ -265,6 +265,7 @@ fn record(parent: Option<Uuid>) -> SessionRecord {
         settings: SessionSettings {
             level: Permission::Workspace,
             approvals: true,
+            shell: meka_base::config::SessionShell::Host,
             profile: "mock".to_string(),
             project: None,
             directory: "/work/now".into(),
@@ -281,6 +282,7 @@ fn record(parent: Option<Uuid>) -> SessionRecord {
             cwd: Some("/work/then".into()),
             permission: Some(Permission::Read),
             approvals: false,
+            shell: meka_base::config::SessionShell::Host,
             profile: "mock".to_string(),
             project: String::new(),
             capabilities_json: Some(

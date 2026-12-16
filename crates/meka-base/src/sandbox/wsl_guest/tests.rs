@@ -542,6 +542,62 @@ fn resolve_windows_guest_path_refuses_an_unmounted_path() {
     assert!(resolve_windows_guest_path(DRIVE_MOUNTS, "Z:\\nowhere").is_err());
 }
 
+/// The appended Windows directories are rendered through this guest's mounts: a drive root,
+/// a nested drive's longest-prefix mount, an unmounted drive dropped, an unexpanded variable
+/// dropped (the host expands before the value travels), and a repeat searched only once.
+#[test]
+fn an_appended_windows_path_renders_through_the_mount_table_and_dedupes() {
+    let appended = appended_windows_path_in(
+        DRIVE_MOUNTS,
+        r"C:\Windows\system32;C:\Windows;D:\data\bin;%SystemRoot%\System32;Z:\nowhere;C:\WINDOWS\SYSTEM32;",
+    );
+    assert_eq!(
+        appended, "/mnt/c/Windows/system32:/mnt/c/Windows:/mnt/wsl/PHYSICALDRIVE0p1/bin",
+        "each covered entry once, in order, through the mount that serves it"
+    );
+    assert_eq!(
+        appended_windows_path_in(DRIVE_MOUNTS, ""),
+        "",
+        "no entries append nothing"
+    );
+}
+
+/// The socket families a confined command may open: vsock is the interop channel, and the
+/// filter that refuses it in a confined command never runs for the unconfined one, which
+/// opens it by design.
+#[test]
+fn vsock_is_refused_to_every_confined_command() {
+    for family in [
+        libc::AF_UNIX as u32,
+        libc::AF_INET as u32,
+        libc::AF_INET6 as u32,
+        libc::AF_NETLINK as u32,
+    ] {
+        assert!(
+            socket_family_allowed(family),
+            "family {family} serves a confined command"
+        );
+    }
+    assert!(
+        !socket_family_allowed(libc::AF_VSOCK as u32),
+        "vsock reaches no confined command"
+    );
+    assert!(
+        !socket_family_allowed(libc::AF_PACKET as u32),
+        "packet reaches no confined command"
+    );
+}
+
+/// The unconfined predicate is the one switch for everything the native shell at
+/// `unrestricted` skips: interop and its appended `PATH` ride it, and so does the absence of
+/// `no_new_privs` and the seccomp filter — no other level reaches either.
+#[test]
+fn interop_alone_marks_the_unconfined_native_command() {
+    assert!(interop(Permission::Unrestricted));
+    assert!(!interop(Permission::Workspace));
+    assert!(!interop(Permission::Read));
+}
+
 /// The host's start gate answers the lease and the deadline before a shell can exist: a
 /// readiness notice is not permission to run, and neither a lost lease nor an expired budget
 /// is overridden by one.
@@ -903,6 +959,8 @@ fn copy_request(root: &std::path::Path) -> Request {
         scratch: None,
         transfer: None,
         admit: false,
+        native: None,
+        windows_path: None,
     }
 }
 
@@ -1135,7 +1193,6 @@ fn a_failed_copy_removes_the_partial_destination() {
     );
     std::fs::remove_dir_all(base.path()).expect("cleanup");
 }
-
 /// One publish stream as the host sends it: the manifest line naming the destination, then the
 /// announced bytes.
 async fn publish_stream(
@@ -1388,4 +1445,166 @@ fn a_copy_keeps_the_source_mode_at_its_destination() {
         "the copied script stays executable"
     );
     std::fs::remove_dir_all(base.path()).expect("cleanup");
+}
+
+/// A process that only waits, as the stand-ins below do: the victim an operator's terminal
+/// shell stands for, and the background process a command leaves behind.
+fn wait_forever() -> ! {
+    loop {
+        // SAFETY: pause takes no arguments and answers only to a caught signal.
+        let _paused = unsafe { libc::pause() };
+    }
+}
+
+/// Ending a command ends its process group and nothing beyond it: a same-uid process in its
+/// own session, as an operator's terminal shell is, survives the teardown a guest runner
+/// runs where there is no private PID namespace to sweep instead. The command leader reports
+/// the background process it leaves in its group over a pipe, formatted by hand so neither
+/// child allocates between fork and wait.
+#[test]
+fn ending_a_command_spares_processes_outside_its_group() {
+    let mut descriptors = [0; 2];
+    // SAFETY: descriptors is a two-element array the call fills on success.
+    assert_eq!(
+        unsafe { libc::pipe(descriptors.as_mut_ptr()) },
+        0,
+        "the report pipe"
+    );
+    let (report_read, report_write) = (descriptors[0], descriptors[1]);
+    // SAFETY: fork has no preconditions; only async-signal-safe calls follow in the child.
+    let unrelated = unsafe { libc::fork() };
+    assert!(
+        unrelated >= 0,
+        "fork the unrelated process: {}",
+        io::Error::last_os_error()
+    );
+    if unrelated == 0 {
+        // SAFETY: setsid has no precondition here beyond this child not leading a group
+        // already, which a freshly forked child never does.
+        unsafe {
+            libc::setsid();
+        }
+        wait_forever();
+    }
+    // SAFETY: fork has no preconditions; only async-signal-safe calls follow in the child.
+    let leader = unsafe { libc::fork() };
+    assert!(
+        leader >= 0,
+        "fork the command leader: {}",
+        io::Error::last_os_error()
+    );
+    if leader == 0 {
+        // SAFETY: setpgid, fork, write and pause are async-signal-safe; the digits are
+        // formatted into a stack buffer because nothing may allocate after this fork.
+        unsafe {
+            libc::setpgid(0, 0);
+            let background = libc::fork();
+            if background == 0 {
+                wait_forever();
+            }
+            let mut digits = [0u8; 16];
+            let mut value = background;
+            let mut count = 0;
+            while value > 0 {
+                digits[count] = b'0' + (value % 10) as u8;
+                count += 1;
+                value /= 10;
+            }
+            digits[..count].reverse();
+            libc::write(report_write, digits.as_ptr().cast(), count);
+            wait_forever();
+        }
+    }
+    // SAFETY: report_write is this process's own descriptor; both children hold theirs
+    // still, so one read returns the reported digits.
+    unsafe {
+        libc::close(report_write);
+    }
+    let mut report = [0u8; 16];
+    // SAFETY: the buffer is initialized and the descriptor is the pipe's read end.
+    let read = unsafe { libc::read(report_read, report.as_mut_ptr().cast(), report.len()) };
+    assert!(read > 0, "the leader reports its background process");
+    let background = report[..read as usize]
+        .iter()
+        .fold(0, |pid: i32, digit| pid * 10 + i32::from(digit - b'0'));
+    // The command's own teardown, as the runner runs it at a command's end.
+    end_command_processes(leader);
+    // The background process dies with its group; poll its absence within a bounded wait.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: signal 0 asks after a process this uid owns; ESRCH says it is gone.
+        let answered = unsafe { libc::kill(background, 0) };
+        if answered == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the background process outlived its command's teardown"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The unrelated process survives or not: a killed child still answers signal 0 while it
+    // waits unreaped, so ask with waitpid, which reports an exit whether or not it is reaped.
+    let mut status = 0;
+    // SAFETY: the status buffer is initialized and unrelated is this test's own child.
+    let waited = unsafe { libc::waitpid(unrelated, &mut status, libc::WNOHANG) };
+    assert_eq!(
+        waited, 0,
+        "a process outside the command's group survives its teardown"
+    );
+    // Cleanup: kill the survivor, then reap both children this test forked.
+    // SAFETY: unrelated is this test's own forked child, still waiting.
+    unsafe {
+        libc::kill(unrelated, libc::SIGKILL);
+    }
+    for child in [unrelated, leader] {
+        // SAFETY: the status buffer is initialized and each child is this test's own.
+        let mut status = 0;
+        loop {
+            let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+            if waited == child {
+                break;
+            }
+            if waited == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+    // SAFETY: the read descriptor is this test's own and is closed exactly once here.
+    unsafe {
+        libc::close(report_read);
+    }
+}
+
+/// The environment a guest command starts from names this uid and carries a PATH: the login
+/// variables are derived from the passwd entry for the runner's uid, because the bootstrap's
+/// empty environment contributes nothing a command could be trusted to keep.
+#[test]
+fn the_guest_login_environment_names_this_uid_and_a_path() {
+    let environment = guest_login_environment();
+    let get = |name: &str| {
+        environment
+            .iter()
+            .find(|(variable, _)| variable == name)
+            .map(|(_, value)| value.as_str())
+    };
+    assert!(
+        get("PATH").is_some_and(|path| path.starts_with('/')),
+        "a usable PATH: {environment:?}"
+    );
+    if let Some(home) = get("HOME") {
+        assert!(
+            home.starts_with('/'),
+            "a home directory is absolute: {home}"
+        );
+    }
+    assert_eq!(
+        get("USER"),
+        get("LOGNAME"),
+        "both name the account: {environment:?}"
+    );
+    if let Some(shell) = get("SHELL") {
+        assert!(shell.starts_with('/'), "a login shell is a path: {shell}");
+    }
 }

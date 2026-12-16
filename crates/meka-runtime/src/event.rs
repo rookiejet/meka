@@ -609,6 +609,8 @@ pub struct SessionSettings {
     pub level: Permission,
     /// Whether a call above the level is put to a person rather than refused.
     pub approvals: bool,
+    /// The shell the session runs its commands on.
+    pub shell: meka_base::config::SessionShell,
     pub profile: String,
     pub project: Option<String>,
     /// The working directory.

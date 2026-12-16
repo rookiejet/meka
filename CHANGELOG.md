@@ -30,15 +30,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Builds on FreeBSD.
 - The `binding_drop_past_reasoning` account key.
 - A WSL share path parses to its distribution and POSIX guest path.
+- Windows: a session's shell is selectable at its start (`--shell`, `MEKA_SHELL`,
+  `[shell].default`).
+- Windows: the `wsl` shell runs native POSIX commands in the configured distribution,
+  confined by its Linux sandbox backends; `/shell` and `PATCH` move a session onto it.
+- `[shell.wsl].sandbox_backend` pins the backend a native WSL shell runs under.
 
 ### Changed
 
 - **Breaking:** a background stop is recorded intent; the row stays `stopping`.
+- **Breaking:** a WSL working directory opens on the native `wsl` shell, not under the
+  `host` shell beside the managed route.
 - A subshell handle's mounts follow the session's live permission.
 - A managed WSL command holds `[permissions].network` narrowed to what the guest holds: `host`
   shares the distro's network, `remote` and `none` cut it off whole.
 - `subshell_export` takes no `overwrite` and writes fresh names only.
-- The managed WSL runner speaks one exact wire version, protocol 1.
+- The managed WSL runner speaks one exact wire version, protocol 2.
 - Exports publish only to local fixed NTFS and ReFS volumes.
 - A Windows-backed mount is admitted at `read`, read-only there.
 - The working directory is a derived grant for the managed WSL target.
@@ -60,6 +67,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A pooled connection is dropped or probed before reuse.
 - `meka serve` binds no listener on a refused `[serve]` configuration.
 - Below `unrestricted`, Meka's directories read by a second path are refused.
+- A native WSL shell command at `workspace` now runs, confined to its roots.
+- The `wsl` shell over a native directory is refused where it is named.
+- A native WSL shell command at `unrestricted` runs with no guest syscall filter and
+  `no_new_privs` clear, as a native host runs it, so setuid and file-capability helpers work
+  there; every confined guest command keeps both.
 
 ## [0.97.3] - 2026-12-10
 

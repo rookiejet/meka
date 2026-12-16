@@ -366,6 +366,26 @@ the default. Passing `--permission` alongside `-c` / `-r` repins it, the way `--
 level that is no longer in `[permissions].enabled` is not granted on resume: the session drops to
 the configured default with a warning.
 
+### `--shell <SHELL>`
+
+Set the shell this session runs its commands in: `host` or `wsl`.
+
+```bash
+meka --shell wsl
+```
+
+`host` is this process's own shell. `wsl` is a native shell inside the distribution
+[`[shell.wsl]`](./config-file.md#shellwsl) names, confined there as a native Linux host confines
+its shell. A WSL shell needs that table,
+`[shell].sandbox = true`, and, on a served process, `wsl` in
+[`serve.command_targets`](./config-file.md#servecommand_targets).
+
+Recorded on the session, so a resume comes back on the shell it was last on rather than at the
+default. Passing `--shell` alongside `-c` / `-r` repins it, the way `--permission` does. A session
+opened in a WSL directory takes the `wsl` shell. `/shell` moves a running session onto another shell.
+
+Default: `host`, or [`shell.default`](./config-file.md#shelldefault), or `MEKA_SHELL`.
+
 ### `--instructions <STRING>`
 
 Standing [instructions](../usage/instructions.md) for this run, replacing the `instructions.md` file and both `MEKA_INSTRUCTIONS*` environment variables. Takes the text itself, not a path; use `"$(cat file.md)"` to read one.

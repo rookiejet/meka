@@ -186,6 +186,8 @@ enum PanelKind {
     Pin,
     /// The profile names offered, in the order drawn.
     Profile(Vec<String>),
+    /// The shells offered, in the order drawn.
+    Shell(Vec<meka_base::config::SessionShell>),
     /// The projects offered, in the order drawn, the first row being "No project".
     Project(Vec<String>),
     /// A tool call waiting on the answer.
@@ -2000,6 +2002,11 @@ impl<'held> Screen<'held> {
                     self.run_command_line(format!("/profile {name}")).await;
                 }
             }
+            PanelKind::Shell(shells) => {
+                if let Some(shell) = shells.get(index) {
+                    self.run_command_line(format!("/shell {shell}")).await;
+                }
+            }
             PanelKind::Project(names) => match (index, names.get(index)) {
                 (0, _) => self.run_command_line("/project close".to_string()).await,
                 (_, Some(name)) => {
@@ -3036,6 +3043,37 @@ impl<'held> Screen<'held> {
                         Err(error) => self.reply(format!("Cannot read the title: {error}")),
                     },
                 }
+            }
+            SlashCommand::Shell(None) => {
+                let current = self
+                    .live()
+                    .settings
+                    .map_or(self.record.settings.shell, |settings| settings.shell);
+                let shells: Vec<meka_base::config::SessionShell> =
+                    meka_base::config::SessionShell::ALL.to_vec();
+                let choices = shells
+                    .iter()
+                    .map(|shell| Choice {
+                        label: shell.name().to_string(),
+                        key: None,
+                        description: Some(match shell {
+                            meka_base::config::SessionShell::Host => {
+                                "The native host shell".to_string()
+                            }
+                            meka_base::config::SessionShell::Wsl => {
+                                "The native Linux shell of the default WSL distribution".to_string()
+                            }
+                        }),
+                    })
+                    .collect();
+                let picked = shells
+                    .iter()
+                    .position(|shell| *shell == current)
+                    .unwrap_or(0);
+                self.open_panel(
+                    Panel::with_choices(Vec::new(), choices, picked),
+                    PanelKind::Shell(shells),
+                );
             }
             SlashCommand::Profile(None) => {
                 let current = self.profile_name();
