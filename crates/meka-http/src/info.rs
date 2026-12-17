@@ -68,7 +68,7 @@ pub(crate) async fn info(
         &scoped.principal,
         levels.default,
         &levels.enabled,
-        installation.admitted_wsl_distribution(),
+        &installation.admitted_wsl_distributions(),
     ))
 }
 
@@ -408,11 +408,12 @@ pub(crate) struct WorkingDirectoryTargets {
     pub(crate) wsl: Option<WslDirectoryTarget>,
 }
 
-/// A working directory is admitted only inside this WSL distribution, and only when the whole
-/// managed target is enabled.
+/// A working directory is admitted only inside one of these WSL distributions, and only when
+/// the whole managed target is enabled. Each session runs in the distribution its own
+/// directory names.
 #[derive(Serialize, ToSchema)]
 pub(crate) struct WslDirectoryTarget {
-    pub(crate) distribution: String,
+    pub(crate) distributions: Vec<String>,
 }
 
 /// The default directory as the answer states it: left out, and said in the log, when the server
@@ -454,7 +455,7 @@ impl InfoResponse {
         principal: &Principal,
         default: meka_base::permission::Permission,
         enabled: &meka_base::permission::EnabledPermissions,
-        wsl_distribution: Option<&str>,
+        wsl_distributions: &[String],
     ) -> Self {
         let mut scopes: Vec<String> = principal.scopes.to_vec();
         scopes.sort_unstable();
@@ -462,14 +463,15 @@ impl InfoResponse {
         let default_working_directory = sees_directories
             .then(super::sessions::default_working_directory)
             .and_then(stated_directory);
-        let working_directory_targets =
-            wsl_distribution
-                .filter(|_| sees_directories)
-                .map(|distribution| WorkingDirectoryTargets {
+        let working_directory_targets = sees_directories
+            .then(|| {
+                (!wsl_distributions.is_empty()).then(|| WorkingDirectoryTargets {
                     wsl: Some(WslDirectoryTarget {
-                        distribution: distribution.to_string(),
+                        distributions: wsl_distributions.to_vec(),
                     }),
-                });
+                })
+            })
+            .flatten();
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             default_permission: default.to_string(),

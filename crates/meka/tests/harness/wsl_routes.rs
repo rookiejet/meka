@@ -13,7 +13,7 @@ const RUNNER_VERSION: u32 = 1;
 
 const TEST_WSL_TARGET: &str = r#"
 [shell.wsl]
-distribution = "meka-test-unknown-distro"
+distribution = ["meka-test-unknown-distro"]
 "#;
 
 const TEST_WSL_PROJECT: &str = r"\\wsl.localhost\meka-test-unknown-distro\home\Project";
@@ -276,7 +276,7 @@ fn windows_wsl_uses_the_bundle_only_when_the_installed_runner_is_absent() {
     let run = |installed: &str| {
         let install = Install::new();
         install.write_config(&format!(
-            "{CAPABLE_CONFIG}\n[shell.wsl]\ndistribution = {:?}\nrunner = {installed:?}\n",
+            "{CAPABLE_CONFIG}\n[shell.wsl]\ndistribution = [{:?}]\nrunner = {installed:?}\n",
             guest.distro
         ));
         let script = serde_json::json!([
@@ -379,7 +379,7 @@ fn windows_wsl_exports_from_the_admitted_scope_into_the_write_boundary() {
 
     let install = Install::new();
     install.write_config(&format!(
-        "{CAPABLE_CONFIG}\n[shell.wsl]\ndistribution = {:?}\n",
+        "{CAPABLE_CONFIG}\n[shell.wsl]\ndistribution = [{:?}]\n",
         guest.distro
     ));
     let exported = install.root().join("exported");
@@ -502,7 +502,7 @@ fn windows_wsl_stages_a_scratch_workspace_and_deletes_it_on_close() {
 
     let install = Install::new();
     install.write_config(&format!(
-        "{CAPABLE_CONFIG}\n[shell.wsl]\ndistribution = {:?}\n",
+        "{CAPABLE_CONFIG}\n[shell.wsl]\ndistribution = [{:?}]\n",
         guest.distro
     ));
     let source_path = source.path().to_string_lossy().to_string();
@@ -665,7 +665,7 @@ fn windows_wsl_a_call_after_close_is_refused_and_never_runs() {
     );
     let install = Install::new();
     install.write_config(&format!(
-        "{CAPABLE_CONFIG}\n[shell.wsl]\ndistribution = {:?}\n",
+        "{CAPABLE_CONFIG}\n[shell.wsl]\ndistribution = [{:?}]\n",
         guest.distro
     ));
     let script = serde_json::json!([

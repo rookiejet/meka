@@ -19,7 +19,8 @@ managed route and the `subshell_*` tools. A session exported before this upgrade
 directory implies, which for a WSL directory is `wsl`. The `wsl` shell is now
 refused over a native directory where it is named (at `--shell`, a `shell` field, or `/shell`); such
 a session named no guest path to start in and refused every command. Name the directory under
-the WSL share, or another shell.
+the WSL share, or another shell. Session archives are `format_version` 35; an archive at 34 or
+older is brought forward on import.
 
 **WSL paths no longer grant native Windows tool access.** In either additional directory flag,
 `\\wsl.localhost\<distro>\...` and `\\wsl$\<distro>\...` are classified as guest directory grants
@@ -72,11 +73,20 @@ the empty `scope`. The column is added on the first open, behind the automatic b
 **Managed WSL working directories are history, not grants.** A session may open in a
 `\\wsl.localhost\<distro>\…` directory when the managed WSL target is enabled. Creation, fork, the
 working-directory setting and `/cd` record one canonical spelling after a bounded runner admission,
-and `GET /v1/info` names the distribution under `working_directory_targets.wsl.distribution`. A
+and `GET /v1/info` names the admitted distributions under
+`working_directory_targets.wsl.distributions`. A
 resume or reattach re-admits the recorded directory; one the effective configuration no longer
 admits stays in the row with execution refused until the working-directory setting names another
 directory. An imported archive keeps a recorded WSL directory in canonical form while granting
 nothing. `GET /v1/sessions/{id}/tools` now reports each command route's selector and alias.
+
+**`[shell.wsl].distribution` is a list.** It names every distribution a session may run in:
+`distribution = ["Ubuntu", "Debian"]`. The string spelling is refused at startup; write the
+name in a list. A session runs in the distribution its own working directory is in, and a
+route with no directory of its own runs in the first named distribution, so the list's order
+still says which that is. Each named distribution needs its own trusted runner where the
+table's `runner` path has one, as before. `GET /v1/info` states the list under
+`working_directory_targets.wsl.distributions`; the singular `distribution` member is gone.
 
 ## 0.99 to 0.100
 

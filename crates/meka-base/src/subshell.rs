@@ -1751,6 +1751,28 @@ fn host_windows_path() -> Option<String> {
         .then_some(value)
 }
 
+/// Whether `distribution` is a name a target may run in: non-empty, already trimmed, not
+/// option-shaped, and carrying no control character or path separator. The file's
+/// `[shell.wsl].distribution` list and every target built from it are held to this one rule.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the guest target is windows-only; the file rule is shared"
+    )
+)]
+pub fn distribution_name_is_valid(distribution: &str) -> Result<()> {
+    ensure!(
+        !distribution.is_empty()
+            && distribution.trim() == distribution
+            && !distribution.starts_with('-')
+            && !distribution
+                .chars()
+                .any(|character| character.is_control() || matches!(character, '"' | '/' | '\\')),
+        "invalid WSL distribution name: {distribution:?}"
+    );
+    Ok(())
+
 /// The operator's per-invocation guest grants. No native Windows path participates in this scope.
 #[cfg(windows)]
 #[derive(Debug)]
@@ -2036,15 +2058,8 @@ impl Target {
         windows_workspace: &[String],
         directories: &crate::paths::Directories,
     ) -> Result<Self> {
-        ensure!(
-            !distribution.is_empty()
-                && distribution.trim() == distribution
-                && !distribution.starts_with('-')
-                && !distribution.chars().any(
-                    |character| character.is_control() || matches!(character, '"' | '/' | '\\')
-                ),
-            "invalid `[shell.wsl].distribution`"
-        );
+        distribution_name_is_valid(distribution)
+            .map_err(|_| anyhow::anyhow!("invalid `[shell.wsl].distribution`"))?;
         ensure!(
             runner
                 .strip_prefix('/')
