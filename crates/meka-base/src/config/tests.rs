@@ -2535,8 +2535,9 @@ fn a_wsl_shell_is_admitted_only_where_its_target_is_configured() {
         not(windows),
         allow(unused_variables, reason = "the WSL assertions run only on Windows")
     )]
-    let target =
-        resolve_with_config("[shell]\nsandbox = true\n\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let target = resolve_with_config(
+        "[shell]\nsandbox = true\n\n[shell.wsl]\ndistribution = [\"Ubuntu\"]\n",
+    );
     #[cfg(windows)]
     assert!(target.check_shell(SessionShell::Wsl).is_ok());
 
@@ -2544,8 +2545,9 @@ fn a_wsl_shell_is_admitted_only_where_its_target_is_configured() {
         not(windows),
         allow(unused_variables, reason = "the WSL assertions run only on Windows")
     )]
-    let sandboxed_off =
-        resolve_with_config("[shell]\nsandbox = false\n\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let sandboxed_off = resolve_with_config(
+        "[shell]\nsandbox = false\n\n[shell.wsl]\ndistribution = [\"Ubuntu\"]\n",
+    );
     #[cfg(windows)]
     assert!(
         sandboxed_off
@@ -2557,8 +2559,132 @@ fn a_wsl_shell_is_admitted_only_where_its_target_is_configured() {
     );
 }
 
-/// The native `wsl` shell is paired with its directory: admitted over a WSL directory in the
-/// configured distribution, refused over a native directory (which names no guest path for it
+/// Every distribution `[shell.wsl].distribution` names admits a directory: the pairing admits
+/// the `wsl` shell over either, the managed admission admits either, and a target built for a
+/// directory runs in that directory's own distribution. A directory in a distribution nobody
+/// named is refused, naming the admitted ones. The first named distribution is the one a route
+/// with no directory of its own runs in.
+#[test]
+fn every_named_distribution_admits_a_directory_and_runs_in_its_own() {
+    let config = resolve_with_config(
+        "[shell]\nsandbox = true\n\n[shell.wsl]\ndistribution = [\"Ubuntu\", \"Debian\"]\n",
+    );
+    #[cfg(windows)]
+    {
+        for name in ["Ubuntu", "Debian"] {
+            let directory =
+                std::path::PathBuf::from(format!(r"\\wsl.localhost\{name}\home\dev\project"));
+            let guest = WslDirectory::from_run_directory(&directory)
+                .expect("classifies")
+                .expect("a WSL directory");
+            assert!(
+                config
+                    .check_shell_in_directory(SessionShell::Wsl, &directory)
+                    .is_ok(),
+                "{name}: the native pairing admits it"
+            );
+            assert!(
+                config.check_wsl_working_directory(&guest).is_ok(),
+                "{name}: the managed admission admits it"
+            );
+            let native = config
+                .native_wsl(Some(&directory))
+                .expect("builds")
+                .expect("a native target");
+            assert_eq!(
+                native.distribution(),
+                name,
+                "the native target runs in the directory's distribution"
+            );
+            let managed = config
+                .managed_wsl(Some(&directory))
+                .expect("builds")
+                .expect("a managed target");
+            assert_eq!(
+                managed.distribution(),
+                name,
+                "the managed target runs in the directory's distribution"
+            );
+        }
+        // No directory names a distribution, so the first named one is the default.
+        let native = config
+            .native_wsl(None)
+            .expect("builds")
+            .expect("a native target");
+        assert_eq!(native.distribution(), "Ubuntu");
+
+        let unlisted = std::path::Path::new(r"\\wsl.localhost\Fedora\home\dev\project");
+        let refused = config
+            .check_shell_in_directory(SessionShell::Wsl, unlisted)
+            .expect_err("a distribution nobody named");
+        assert!(
+            refused.contains("\"Ubuntu\"") && refused.contains("\"Debian\""),
+            "the refusal names the admitted distributions: {refused}"
+        );
+        assert_eq!(
+            config.admitted_wsl_distributions(),
+            ["Ubuntu", "Debian"],
+            "discovery states every admitted distribution"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(
+            config.admitted_wsl_distributions().is_empty(),
+            "no distribution is admitted off Windows"
+        );
+    }
+}
+
+/// An empty `[shell.wsl].distribution` admits none and refuses at load naming the remedy; a
+/// repeated name is one distribution named twice; a name no target can run in refuses there.
+#[test]
+fn an_empty_or_repeated_distribution_list_is_held_at_load() {
+    let empty = resolve_with_config("[shell.wsl]\ndistribution = []\n");
+    let refused = empty
+        .require_readable_config()
+        .expect_err("an empty list admits none")
+        .to_string();
+    assert!(
+        refused.contains("`[shell.wsl].distribution` is empty")
+            && refused.contains("distribution = [\"Ubuntu\"]"),
+        "{refused}"
+    );
+
+    let repeated = resolve_with_config("[shell.wsl]\ndistribution = [\"Ubuntu\", \"Ubuntu\"]\n");
+    #[cfg(windows)]
+    assert_eq!(
+        repeated.admitted_wsl_distributions(),
+        ["Ubuntu"],
+        "a repeated name collapses to one"
+    );
+    #[cfg(not(windows))]
+    assert!(
+        repeated.admitted_wsl_distributions().is_empty(),
+        "nothing is admitted off Windows"
+    );
+
+    let bad = resolve_with_config("[shell.wsl]\ndistribution = [\"Bad/Name\"]\n");
+    let refused = bad
+        .require_readable_config()
+        .expect_err("a name no target can run in")
+        .to_string();
+    assert!(
+        refused.contains("[shell.wsl].distribution") && refused.contains("Bad/Name"),
+        "{refused}"
+    );
+
+    // The retired string spelling is refused by name, with the new shape beside it.
+    let string = resolve_with_config("[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let refused = string
+        .require_readable_config()
+        .expect_err("the string spelling")
+        .to_string();
+    assert!(refused.contains("distribution"), "{refused}");
+}
+
+/// The native `wsl` shell is paired with its directory: admitted over a WSL directory in a
+/// named distribution, refused over a native directory (which names no guest path for it
 /// to start in) and over a malformed WSL spelling, each refusal naming the share to use. The
 /// host and managed shells admit every directory here. On any other host the pairing refuses
 /// the `wsl` shell outright, as [`ResolvedConfig::check_shell`] does.
@@ -2568,8 +2694,9 @@ fn the_wsl_shell_is_paired_with_a_directory_in_its_distribution() {
         not(windows),
         allow(unused_variables, reason = "the WSL assertions run only on Windows")
     )]
-    let target =
-        resolve_with_config("[shell]\nsandbox = true\n\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let target = resolve_with_config(
+        "[shell]\nsandbox = true\n\n[shell.wsl]\ndistribution = [\"Ubuntu\"]\n",
+    );
     let native = std::path::Path::new(r"C:\Users\dev\project");
     #[cfg(windows)]
     {
@@ -2593,7 +2720,7 @@ fn the_wsl_shell_is_paired_with_a_directory_in_its_distribution() {
             .check_shell_in_directory(SessionShell::Wsl, other)
             .expect_err("another distribution's directory");
         assert!(
-            refused.contains("is not in the configured WSL distribution \"Ubuntu\""),
+            refused.contains("is not in a configured WSL distribution (\"Ubuntu\")"),
             "another distribution: {refused}"
         );
         let refused = target
@@ -2638,7 +2765,7 @@ fn the_wsl_shell_is_paired_with_a_directory_in_its_distribution() {
 fn the_native_wsl_sandbox_backend_takes_only_the_linux_backends() {
     for backend in ["bubblewrap", "bubblewrap-landlock", "landlock"] {
         let config = resolve_with_config(&format!(
-            "[shell.wsl]\ndistribution = \"Ubuntu\"\nsandbox_backend = \"{backend}\"\n"
+            "[shell.wsl]\ndistribution = [\"Ubuntu\"]\nsandbox_backend = \"{backend}\"\n"
         ));
         assert!(
             config.require_readable_config().is_ok(),
@@ -2649,7 +2776,7 @@ fn the_native_wsl_sandbox_backend_takes_only_the_linux_backends() {
     // A backend that parses as a sandbox backend and is not a Linux one is refused by name.
     for backend in ["appcontainer", "restricted-token"] {
         let config = resolve_with_config(&format!(
-            "[shell]\nsandbox_backend = \"{backend}\"\n\n[shell.wsl]\ndistribution = \"Ubuntu\"\nsandbox_backend = \"{backend}\"\n"
+            "[shell]\nsandbox_backend = \"{backend}\"\n\n[shell.wsl]\ndistribution = [\"Ubuntu\"]\nsandbox_backend = \"{backend}\"\n"
         ));
         let refused = config
             .require_readable_config()
@@ -2664,7 +2791,7 @@ fn the_native_wsl_sandbox_backend_takes_only_the_linux_backends() {
     // parse, naming the values it does take, which is the same refusal one door earlier.
     for backend in ["jailbroker", "none"] {
         let config = resolve_with_config(&format!(
-            "[shell.wsl]\ndistribution = \"Ubuntu\"\nsandbox_backend = \"{backend}\"\n"
+            "[shell.wsl]\ndistribution = [\"Ubuntu\"]\nsandbox_backend = \"{backend}\"\n"
         ));
         let refused = config
             .require_readable_config()
@@ -2684,7 +2811,7 @@ fn wsl_and_ssh_target_configs_parse_and_refuse_unknown_keys() {
     let config: ConfigFile = toml::from_str(
         r#"
 [shell.wsl]
-distribution = "Test Linux"
+distribution = ["Test Linux"]
 runner = "/usr/local/bin/meka-runner"
 
 [shell.ssh.build]
@@ -2699,13 +2826,13 @@ command_targets = ["wsl", "ssh:build"]
     )
     .expect("the target tables parse");
     let shell = config.shell.expect("a shell section");
-    assert_eq!(shell.wsl.expect("wsl").distribution, "Test Linux");
+    assert_eq!(shell.wsl.expect("wsl").distribution, ["Test Linux"]);
     assert_eq!(shell.ssh.expect("ssh").len(), 1);
     assert_eq!(
         config.serve.expect("serve").command_targets,
         Some(vec!["wsl".to_string(), "ssh:build".to_string()])
     );
-    for table in ["[shell.wsl]\ndistribution = \"d\"\n", "[shell.ssh.a]\n"] {
+    for table in ["[shell.wsl]\ndistribution = [\"d\"]\n", "[shell.ssh.a]\n"] {
         let error = toml::from_str::<ConfigFile>(&format!("{table}not_a_key = 1\n"))
             .expect_err("a key no table models must not parse")
             .to_string();

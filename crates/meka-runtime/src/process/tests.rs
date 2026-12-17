@@ -1423,7 +1423,7 @@ async fn a_session_opens_at_the_level_asked_else_the_recorded_one_else_the_confi
 async fn a_session_opens_on_the_shell_asked_for_and_records_it() {
     use meka_base::config::SessionShell;
 
-    let install = Install::with("\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let install = Install::with("\n[shell.wsl]\ndistribution = [\"Ubuntu\"]\n");
     let scripts = Scripts::new();
     let runtime = install.runtime(&scripts).await;
     let store = runtime.store_for_test();
@@ -1473,7 +1473,7 @@ async fn a_session_opens_on_the_shell_asked_for_and_records_it() {
 async fn the_wsl_shell_is_refused_over_a_native_directory_at_every_door() {
     use meka_base::config::SessionShell;
 
-    let install = Install::with("\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let install = Install::with("\n[shell.wsl]\ndistribution = [\"Ubuntu\"]\n");
     let scripts = Scripts::new();
     let runtime = install.runtime(&scripts).await;
     let store = runtime.store_for_test();

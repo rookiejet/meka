@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: a scratch handle stages a snapshot of an admitted source under a quota.
 - Windows: `shell_execute` takes a `wsl` route through the managed WSL target.
 - `[shell.ssh]` targets with a pinned `host_key`; `shell_execute` takes an `ssh` route.
-- `[shell.wsl]` names a managed WSL distribution and its trusted Linux runner path.
+- `[shell.wsl]` names the managed WSL distributions and their trusted Linux runner path.
 - `[serve].command_targets` names the targets a served session may reach.
 - Windows releases bundle the WSL guest runner and deployment loader.
 - Windows: a session may open in a managed WSL directory.
@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A WSL share path parses to its distribution and POSIX guest path.
 - Windows: a session's shell is selectable at its start (`--shell`, `MEKA_SHELL`,
   `[shell].default`).
-- Windows: the `wsl` shell runs native POSIX commands in the configured distribution,
+- Windows: the `wsl` shell runs native POSIX commands in its directory's distribution,
   confined by its Linux sandbox backends; `/shell` and `PATCH` move a session onto it.
 - `[shell.wsl].sandbox_backend` pins the backend a native WSL shell runs under.
 
@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** a background stop is recorded intent; the row stays `stopping`.
 - **Breaking:** a WSL working directory opens on the native `wsl` shell, not the bounded
   runner; name `managed` for the old scope.
+- **Breaking:** `[shell.wsl].distribution` is a list; the string spelling is refused.
 - A subshell handle's mounts follow the session's live permission.
 - A managed WSL command holds `[permissions].network` narrowed to what the guest holds: `host`
   shares the distro's network, `remote` and `none` cut it off whole.

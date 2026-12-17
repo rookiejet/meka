@@ -30552,7 +30552,7 @@ fn each_field_changed_on_a_session_that_cannot_be_opened_is_answered_as_made_and
 #[test]
 fn a_served_session_gets_the_subshell_tools_when_command_targets_names_wsl() {
     let harness = ServeTestHarness::spawn_with_prelude(
-        "[shell.wsl]\ndistribution = \"Test Linux\"\n",
+        "[shell.wsl]\ndistribution = [\"Test Linux\"]\n",
         "command_targets = [\"wsl\"]\n",
         serde_json::json!([]),
     );
@@ -30585,7 +30585,7 @@ fn a_served_session_gets_the_subshell_tools_when_command_targets_names_wsl() {
 #[test]
 fn a_served_session_gets_no_subshell_tools_when_command_targets_names_nothing() {
     let harness = ServeTestHarness::spawn_with_prelude(
-        "[shell.wsl]\ndistribution = \"Test Linux\"\n",
+        "[shell.wsl]\ndistribution = [\"Test Linux\"]\n",
         "command_targets = []\n",
         serde_json::json!([]),
     );

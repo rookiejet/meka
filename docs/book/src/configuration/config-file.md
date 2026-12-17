@@ -1123,19 +1123,23 @@ jailbroker_socket = "/var/run/jailbroker.sock"
 
 ### `[shell.wsl]`
 
-Windows only. Configure one trusted WSL 2 distribution. Unset by default; no distribution is
-selected automatically. The table requires `shell.sandbox = true` and is independent of
-`shell.sandbox_backend`, which selects the native Windows sandbox.
+Windows only. Configure the trusted WSL 2 distributions a session may run in. Unset by default;
+no distribution is selected automatically. The table requires `shell.sandbox = true` and is
+independent of `shell.sandbox_backend`, which selects the native Windows sandbox.
 
 ```toml
 [shell.wsl]
-distribution = "Ubuntu"
+distribution = ["Ubuntu", "Debian"]
 # runner = "/usr/local/bin/meka-runner"
 ```
 
-Use the name from `wsl --list --verbose`, including its exact spelling in a WSL grant path.
-`runner` overrides the absolute Linux path checked for an installed binary; it defaults to
-`/usr/local/bin/meka-runner`. An absent runner selects the bundled copy if one was embedded in the
+Use the names from `wsl --list --verbose`, including their exact spelling in a WSL grant path.
+A session runs in the distribution its own working directory is in, so any of them admits a
+directory there; a route with no directory of its own runs in the first named distribution, so
+the list's order says which that is. An empty list is refused at startup, and a repeated name
+is one distribution named twice. `runner` overrides the absolute Linux path checked for an
+installed binary in each named distribution; it defaults to `/usr/local/bin/meka-runner`, the
+same in every one. An absent runner selects the bundled copy if one was embedded in the
 Windows build, but a runner that is present and fails the installation checks is an error. A
 `wsl` entry in [`serve.command_targets`](#servecommand_targets) needs this table and a usable
 sandbox; an entry naming no configured target is refused at startup.
@@ -1148,7 +1152,7 @@ quieter backend. Any other value is refused at startup.
 
 ```toml
 [shell.wsl]
-distribution = "Ubuntu"
+distribution = ["Ubuntu"]
 sandbox_backend = "bubblewrap"
 ```
 

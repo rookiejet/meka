@@ -39,30 +39,25 @@ fn only_a_sessions_scope_shows_where_sessions_work() {
     ])));
 }
 
-/// The managed WSL distribution is stated only to a token that can already see where sessions
+/// The managed WSL distributions are stated only to a token that can already see where sessions
 /// work, and omitted for one that cannot or for a server that admits no distribution.
 #[test]
-fn info_states_the_admitted_wsl_distribution_to_session_readers() {
+fn info_states_the_admitted_wsl_distributions_to_session_readers() {
     let enabled = meka_base::permission::EnabledPermissions::DEFAULT;
     let default = meka_base::permission::Permission::Read;
-    let info = InfoResponse::new(
-        &principal(&["sessions:r"]),
-        default,
-        &enabled,
-        Some("Ubuntu"),
-    );
+    let admitted = vec!["Ubuntu".to_string(), "Debian".to_string()];
+    let info = InfoResponse::new(&principal(&["sessions:r"]), default, &enabled, &admitted);
     let document = serde_json::to_value(&info).expect("serializes");
     assert_eq!(
-        document["working_directory_targets"]["wsl"]["distribution"],
-        "Ubuntu"
+        document["working_directory_targets"]["wsl"]["distributions"],
+        serde_json::json!(["Ubuntu", "Debian"])
     );
 
-    let without_scope =
-        InfoResponse::new(&principal(&["config:r"]), default, &enabled, Some("Ubuntu"));
+    let without_scope = InfoResponse::new(&principal(&["config:r"]), default, &enabled, &admitted);
     let document = serde_json::to_value(&without_scope).expect("serializes");
     assert!(document.get("working_directory_targets").is_none());
 
-    let no_target = InfoResponse::new(&principal(&["sessions:r"]), default, &enabled, None);
+    let no_target = InfoResponse::new(&principal(&["sessions:r"]), default, &enabled, &[]);
     let document = serde_json::to_value(&no_target).expect("serializes");
     assert!(document.get("working_directory_targets").is_none());
 }

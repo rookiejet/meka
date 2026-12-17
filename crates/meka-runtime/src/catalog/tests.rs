@@ -45,7 +45,7 @@ use crate::{
 async fn a_dormant_session_refuses_the_wsl_shell_over_its_native_directory() {
     use crate::handle::SettingChange;
 
-    let install = Install::with("\n[shell.wsl]\ndistribution = \"Ubuntu\"\n");
+    let install = Install::with("\n[shell.wsl]\ndistribution = [\"Ubuntu\"]\n");
     let scripts = Scripts::new();
     let runtime = install.runtime(&scripts).await;
     let store = runtime.store_for_test();

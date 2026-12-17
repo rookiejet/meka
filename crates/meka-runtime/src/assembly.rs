@@ -561,7 +561,7 @@ pub(crate) async fn build_session_agent(
             .transpose()?
             .flatten();
         let native = (shell == SessionShell::Wsl)
-            .then(|| shared.config.native_wsl())
+            .then(|| shared.config.native_wsl(admitted.as_deref()))
             .transpose()?
             .flatten();
         cells.set_managed_wsl(managed.map(Arc::new));
@@ -883,7 +883,7 @@ pub(crate) fn publish_working_directory(
         };
         let managed = (shell != SessionShell::Wsl).then_some(wsl).flatten();
         let native = (shell == SessionShell::Wsl)
-            .then(|| config.native_wsl().ok().flatten())
+            .then(|| config.native_wsl(Some(&path)).ok().flatten())
             .flatten();
         cells.set_managed_wsl(managed.map(Arc::new));
         cells.set_shell(shell, native.map(Arc::new));
@@ -924,7 +924,7 @@ pub(crate) fn publish_shell(
     };
     let managed = (shell != SessionShell::Wsl).then_some(wsl).flatten();
     let native = (shell == SessionShell::Wsl)
-        .then(|| config.native_wsl().ok().flatten())
+        .then(|| config.native_wsl(Some(&path)).ok().flatten())
         .flatten();
     cells.set_managed_wsl(managed.map(Arc::new));
     cells.set_shell(shell, native.map(Arc::new));

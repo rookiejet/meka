@@ -280,9 +280,9 @@ Omitted at creation, it settles from the working directory: a WSL directory take
 the server's configured default. A name that is not a shell is a `422`. A `wsl` or `managed` shell
 needs `[shell.wsl]`, `[shell].sandbox = true`, and `wsl` in
 [`serve.command_targets`](../configuration/config-file.md#servecommand_targets). The `wsl` shell
-also needs a working directory in the configured distribution: it is refused over any other
+also needs a working directory in one of the configured distributions: it is refused over any other
 directory, at creation, at a `PATCH`, and at a forked copy's opening, naming the share to use
-instead. Like
+instead, and it runs in the distribution the directory itself names. Like
 `working_directory`, a `PATCH` naming `shell` is a `409` while a turn is in flight; cancel first.
 
 A `PATCH` naming a profile moves the session to that profile, and the profile is the whole story:
@@ -320,7 +320,7 @@ On Windows, a `\\wsl.localhost\<distro>\…` spelling (or one of its aliases) na
 directory instead of a native path. It is accepted only when `[shell.wsl]` is enabled, the sandbox
 is on and a served process holds `wsl` in `[serve].command_targets`; the directory is recorded in
 one canonical spelling and a bounded runner admission runs before the row is written. `GET /v1/info`
-states the admitted distribution under `working_directory_targets.wsl.distribution`, to tokens that
+states the admitted distributions under `working_directory_targets.wsl.distributions`, to tokens that
 hold a `sessions` scope. A recorded WSL spelling is history rather than a grant: a resume or
 reattach re-admits it, and a spelling the effective configuration no longer admits stays in the row
 with execution refused until the working-directory setting names another directory. A bare POSIX
@@ -1462,7 +1462,7 @@ These endpoints help clients inspect the server's capabilities at runtime.
 | `GET /v1/health/ready` | None | Readiness probe: 200 if the store is healthy, at least one profile is configured, and no `required` MCP server has failed. A failed *optional* server doesn't affect readiness, since it can't stop a turn either. Returns `status`, `session_db`, `profile_configured`, and `mcp_servers_healthy` (boolean, no server names). **`profile_configured` means a profile exists in `config.toml`, not that it has a usable credential**: a profile's credential is checked when a session first needs it, so a server can be ready and still answer 422 to `POST /v1/sessions`. |
 | `GET /v1/projects` | Any read scope | Projects, as `{"projects": [...]}`: every project, each with `name`, `created_at` (RFC 3339), `memories` (in its tier) and `sessions` (root sessions on it). `POST /v1/projects` adds one, `PATCH /v1/projects/{name}` renames one and `DELETE /v1/projects/{name}` removes one, under `memory:w`; see [Projects](projects.md#defining-a-project) |
 | `GET /v1/profiles` | Any read scope | Configured profiles, as `{"profiles": [...]}`. Each carries `name`, `account`, `backend` (omitted when the profile names an account that is not configured), `model` (omitted when the profile names none), `fallbacks`, the profiles a turn moves to when this one cannot serve it (omitted when it names none), `vision`, whether a session on it accepts [image attachments](#image-attachments), and `default: true` on the one a session gets when it names none. `POST`, `PATCH` and `DELETE` on `/v1/profiles` manage them under `config:w`; see [Managing the installation](#managing-the-installation) |
-| `GET /v1/info` | Any read scope | Server version and permission surface, and `scopes`, the ones the calling token holds, so a client can show only the controls it may use. `default_working_directory` is the directory a session works in when its creation names none; it is stated to a token holding `sessions:r` or `sessions:w` and omitted for any other. On Windows, `working_directory_targets.wsl.distribution` names the only distribution a managed WSL working directory may be in, under the same scope rule, and is omitted when the server admits none. Where the installation is, and whether it awaits a reload or a restart, is `GET /v1/config`'s, under `config:r` (see [Managing the installation](#managing-the-installation)). Carries no profile, model or capability of one: `GET /v1/profiles` reports those per profile and marks the default with `default` |
+| `GET /v1/info` | Any read scope | Server version and permission surface, and `scopes`, the ones the calling token holds, so a client can show only the controls it may use. `default_working_directory` is the directory a session works in when its creation names none; it is stated to a token holding `sessions:r` or `sessions:w` and omitted for any other. On Windows, `working_directory_targets.wsl.distributions` names the distributions a managed WSL working directory may be in, under the same scope rule, and is omitted when the server admits none. Where the installation is, and whether it awaits a reload or a restart, is `GET /v1/config`'s, under `config:r` (see [Managing the installation](#managing-the-installation)). Carries no profile, model or capability of one: `GET /v1/profiles` reports those per profile and marks the default with `default` |
 | `GET /v1/skills` | Any read scope | Installed skills |
 | `GET /v1/mcp` | Any read scope | MCP server connection status, with the protocol version a connected one speaks, and `orphaned_credentials` |
 | `GET /v1/openapi.json` | None, and off unless `[serve].docs` is set | OpenAPI 3 spec |
