@@ -3192,17 +3192,34 @@ mod workspace_shell_boundary {
         }
         let mut crossed = Vec::new();
         for capability in backends {
-            crossed.extend(a_link_at_a_root_moves_nothing_under(capability).await);
+            if let Some(under) = a_link_at_a_root_moves_nothing_under(capability).await {
+                crossed.extend(under);
+            }
         }
         assert!(crossed.is_empty(), "{}", crossed.join("\n"));
     }
 
     /// What crossed the boundary under `capability` once a confined command made a link at a
-    /// root, one line each: the file tools' fence, and a later command's write.
+    /// root, one line each: the file tools' fence, and a later command's write. `None` when the
+    /// backend's policy grants no path a workspace root may be, which is a host where this
+    /// boundary cannot be exercised and the check says so instead of failing.
     async fn a_link_at_a_root_moves_nothing_under(
         capability: meka_base::sandbox::SandboxCapability,
-    ) -> Vec<String> {
-        let temp = tempfile::tempdir().expect("tempdir");
+    ) -> Option<Vec<String>> {
+        // Placed as the boundary check above places its fixture: under a jailbroker whose
+        // policy grants no writable path there, a root in the default temporary directory is
+        // refused by name before the link is ever made.
+        let Some(temp) = fixture_directory(&capability) else {
+            #[cfg(target_os = "freebsd")]
+            eprintln!(
+                "SKIPPED-LIVE-JAILBROKER: the link check did not run for {capability:?}; the \
+                 live jailbroker path is UNCOVERED in this run because its policy grants no \
+                 path a workspace root may be"
+            );
+            #[cfg(not(target_os = "freebsd"))]
+            eprintln!("skipping {capability:?}: its policy grants no path a workspace root may be");
+            return None;
+        };
         let base = meka_base::workspace::canonical_for_test(temp.path());
         let work = base.join("work");
         let outside = base.join("outside");
@@ -3265,7 +3282,7 @@ mod workspace_shell_boundary {
                 "{capability:?}: a confined command wrote outside the workspace: {result:?}"
             ));
         }
-        crossed
+        Some(crossed)
     }
 }
 
