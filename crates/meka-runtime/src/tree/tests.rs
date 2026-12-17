@@ -6891,11 +6891,28 @@ fn permissions_enabling(enabled: &str, more: &str) -> String {
 
 /// Whether `answer` states a network of `none` held at a sandboxed level. The line names the shell
 /// beside `web_fetch` wherever the shell's backend holds the setting. The restricted token, which a
-/// Windows host without AppContainer resolves to, has no say over a command's network, so there the
-/// line names `web_fetch` alone.
+/// Windows host without AppContainer resolves to, and a FreeBSD jail, which shares the host's
+/// network stack, have no say over a command's network, so there the line names `web_fetch` alone
+/// (see `meka_base::sandbox::held_network`).
 fn states_no_network(answer: &str) -> bool {
     answer.contains("Network: none (shell and web_fetch)\n")
-        || cfg!(windows) && answer.contains("Network: none (web_fetch)\n")
+        || (cfg!(windows) || shell_holds_no_network())
+            && answer.contains("Network: none (web_fetch)\n")
+}
+
+/// Whether the shell's backend on this host has no say over a command's network: a jailbroker
+/// jail on FreeBSD, where the daemon's policy is what decides what a command reaches.
+#[cfg(target_os = "freebsd")]
+fn shell_holds_no_network() -> bool {
+    matches!(
+        meka_base::sandbox::detect(),
+        meka_base::sandbox::SandboxCapability::Jailbroker { .. }
+    )
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn shell_holds_no_network() -> bool {
+    false
 }
 
 /// What opens a root at `level` in `directory`, holding `roots` beside it.
