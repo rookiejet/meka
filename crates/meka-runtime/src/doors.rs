@@ -519,10 +519,10 @@ impl Installation {
         crate::assembly::prepare_working_directory(self.config.as_ref(), path, shell).await
     }
 
-    /// The distribution a managed WSL working directory must name, omitted when this installation
-    /// admits none. `GET /v1/info` states it to a token that can see session directories.
-    pub fn admitted_wsl_distribution(&self) -> Option<&str> {
-        self.config.admitted_wsl_distribution()
+    /// The distributions a managed WSL working directory must name, empty when this installation
+    /// admits none. `GET /v1/info` states them to a token that can see session directories.
+    pub fn admitted_wsl_distributions(&self) -> Vec<String> {
+        self.config.admitted_wsl_distributions()
     }
 
     /// `[serve].inbox_retry_ceiling` as the settings have it, the default when it is unset: how
@@ -1158,7 +1158,7 @@ impl BuiltinTools {
                 .transpose()?
                 .flatten();
             let native = (shell == SessionShell::Wsl)
-                .then(|| config.native_wsl())
+                .then(|| config.native_wsl(Some(&cwd)))
                 .transpose()?
                 .flatten();
             cells.set_managed_wsl(managed.map(Arc::new));

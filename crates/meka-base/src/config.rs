@@ -1354,15 +1354,19 @@ pub(crate) struct ShellConfig {
     pub(crate) ssh: Option<std::collections::BTreeMap<String, SshTargetConfig>>,
 }
 
-/// A managed WSL distro and its optional override for the installed runner path.
+/// The managed WSL distributions a session may run in, and the optional override for the
+/// installed runner path shared by them all.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WslTargetConfig {
+    /// Every distribution a session may run in, in the order the file names them: the first
+    /// is the one a route with no directory of its own runs in. A directory in any of them
+    /// is admitted; a directory in another distribution is not.
     #[cfg_attr(
         not(windows),
         allow(dead_code, reason = "a shared config parses on every platform")
     )]
-    pub(crate) distribution: String,
+    pub(crate) distribution: Vec<String>,
     #[cfg_attr(
         not(windows),
         allow(dead_code, reason = "a shared config parses on every platform")
@@ -3818,11 +3822,44 @@ impl ResolvedConfig {
         // `[shell.wsl].sandbox_backend`, held to the three Linux backends it may name and
         // carried below the wire in the native backend's own spelling. A bad value is a file
         // error here, beside the other placeholders `validate` refuses on.
-        let wsl_target = file_shell.wsl;
+        let mut wsl_target = file_shell.wsl;
         if let Some(backend) = wsl_target.as_ref().map(|target| target.sandbox_backend)
             && let Err(refusal) = wsl_sandbox_backend(backend)
         {
             config_error.get_or_insert(refusal);
+        }
+        // `[shell.wsl].distribution` names the distributions a session may run in: an empty
+        // list admits none and refuses here, beside the file errors above, and a repeated
+        // name is one distribution named twice. Each name is held to the shape a target
+        // accepts, since the admission compares against these names before any target is
+        // built.
+        if let Some(target) = wsl_target.as_mut() {
+            if target.distribution.is_empty() {
+                config_error.get_or_insert(
+                    "`[shell.wsl].distribution` is empty; name at least one distribution, \
+                     for example `distribution = [\"Ubuntu\"]`"
+                        .to_string(),
+                );
+            }
+            let mut seen: Vec<String> = Vec::new();
+            target.distribution.retain(|name| {
+                if seen.contains(name) {
+                    false
+                } else {
+                    seen.push(name.clone());
+                    true
+                }
+            });
+            for name in &target.distribution {
+                if crate::subshell::distribution_name_is_valid(name).is_err() {
+                    config_error.get_or_insert_with(|| {
+                        format!(
+                            "`[shell.wsl].distribution` names {name:?}, which is not a \
+                             distribution name Meka can run in"
+                        )
+                    });
+                }
+            }
         }
 
         // The socket the broker listens on. Nothing resolves it: the broker's configuration is the
@@ -4129,9 +4166,22 @@ impl ResolvedConfig {
             let Some(target) = self.wsl_target.as_ref() else {
                 return Ok(None);
             };
+            // The target runs in the working directory's distribution where it has one, and
+            // in the first named distribution where it does not: grants from this run name
+            // their own, and a route with no directory of its own has none to name.
+            let distribution = wsl_cwd
+                .as_ref()
+                .map(|directory| directory.distribution())
+                .or_else(|| target.distribution.first().map(String::as_str))
+                .ok_or_else(|| {
+                    MekaError::Config(
+                        "`[shell.wsl].distribution` is empty; name at least one distribution"
+                            .to_string(),
+                    )
+                })?;
             let cwd_grant: Vec<WslDirectory> = wsl_cwd.iter().cloned().collect();
             return crate::subshell::Target::from_grants(
-                &target.distribution,
+                distribution,
                 target
                     .runner
                     .as_deref()
@@ -4157,16 +4207,48 @@ impl ResolvedConfig {
         let target = self.wsl_target.as_ref().ok_or_else(|| {
             MekaError::Config("WSL directory flags require a managed WSL execution target in `[shell.wsl]`; they are not native Windows workspace roots".to_string())
         })?;
-        let mut workspace = grants.workspace.clone();
+        // A target runs in one distribution: the working directory's where it has one, else
+        // the first grant's, else the first named. Grants in another named distribution
+        // are left behind, never carried into a target that cannot reach them.
+        let seed = wsl_cwd
+            .as_ref()
+            .map(|directory| directory.distribution().to_string())
+            .or_else(|| {
+                grants
+                    .workspace
+                    .first()
+                    .map(|grant| grant.distribution().to_string())
+            })
+            .or_else(|| target.distribution.first().cloned())
+            .ok_or_else(|| {
+                MekaError::Config(
+                    "`[shell.wsl].distribution` is empty; name at least one distribution"
+                        .to_string(),
+                )
+            })?;
+        let in_seed = |grant: &WslDirectory| grant.distribution() == seed;
+        let mut workspace: Vec<WslDirectory> = grants
+            .workspace
+            .iter()
+            .filter(|grant| in_seed(grant))
+            .cloned()
+            .collect();
         workspace.extend(wsl_cwd);
+        workspace.dedup();
+        let readable: Vec<WslDirectory> = grants
+            .readable
+            .iter()
+            .filter(|grant| in_seed(grant))
+            .cloned()
+            .collect();
         crate::subshell::Target::from_grants(
-            &target.distribution,
+            &seed,
             target
                 .runner
                 .as_deref()
                 .unwrap_or(crate::subshell::DEFAULT_RUNNER),
             &workspace,
-            &grants.readable,
+            &readable,
             &windows,
             &self.directories,
         )
@@ -4174,9 +4256,10 @@ impl ResolvedConfig {
         .map_err(|error| MekaError::Config(error.to_string()))
     }
 
-    /// Whether `directory` lies in the distribution the configuration's WSL target names.
-    /// Every WSL shell runs in that one distribution, so a session opening in a WSL
-    /// directory must be in it whichever WSL shell it runs on.
+    /// Whether `directory` lies in one of the distributions the configuration's WSL target
+    /// names, and why not when it does not. A WSL shell runs in whichever of them the
+    /// directory itself is in, so a session opening in a WSL directory must be in one of
+    /// them whichever WSL shell it runs on. The refusal names the admitted distributions.
     #[cfg(windows)]
     pub fn wsl_directory_in_target(&self, directory: &WslDirectory) -> Result<(), String> {
         let Some(target) = self.wsl_target.as_ref() else {
@@ -4185,20 +4268,61 @@ impl ResolvedConfig {
                     .to_string(),
             );
         };
-        if directory.distribution() != target.distribution {
+        if !target
+            .distribution
+            .iter()
+            .any(|name| name == directory.distribution())
+        {
             return Err(format!(
-                "is not in the configured WSL distribution {:?}",
-                target.distribution
+                "is not in a configured WSL distribution ({}); name a directory in one of them",
+                target
+                    .distribution
+                    .iter()
+                    .map(|name| format!("{name:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         Ok(())
     }
 
+    /// The distributions a WSL working directory may be admitted in: those
+    /// `[shell.wsl].distribution` names, while the managed target is enabled (the sandbox
+    /// on, and on a served process `wsl` among the command targets). Empty where this
+    /// configuration admits none.
+    pub fn admitted_wsl_distributions(&self) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            let Some(target) = self.wsl_target.as_ref() else {
+                return Vec::new();
+            };
+            if !self.sandbox {
+                return Vec::new();
+            }
+            let held = !self.request.profile_named_per_session
+                || self
+                    .serve_command_targets()
+                    .map(|targets| targets.contains(&CommandTarget::Wsl))
+                    .unwrap_or(false);
+            if !held {
+                return Vec::new();
+            }
+            target.distribution.clone()
+        }
+        #[cfg(not(windows))]
+        {
+            // Managed WSL execution runs through `wsl.exe` on the Windows side; anywhere else
+            // there is no target to admit a directory through, however the file is configured.
+            let _ = self;
+            Vec::new()
+        }
+    }
+
     /// Whether the effective configuration admits `directory` as a session's working directory,
-    /// and why not when it does not: the managed target must be enabled (`[shell.wsl]` naming the
-    /// distribution, the sandbox on, and a served process holding `wsl` in
-    /// `[serve].command_targets`), the directory must be in the configured distribution, and it
-    /// must construct the one Linux-native grant this build resolves.
+    /// and why not when it does not: the managed target must be enabled (`[shell.wsl]` naming
+    /// the distributions, the sandbox on, and a served process holding `wsl` in
+    /// `[serve].command_targets`), the directory must be in one of them, and it must
+    /// construct the one Linux-native grant this build resolves.
     #[cfg(windows)]
     pub fn check_wsl_working_directory(&self, directory: &WslDirectory) -> Result<(), String> {
         let Some(target) = self.wsl_target.as_ref() else {
@@ -4222,55 +4346,43 @@ impl ResolvedConfig {
                     .to_string(),
             );
         }
-        if directory.distribution() != target.distribution {
-            return Err(format!(
-                "is not in the configured WSL distribution {:?}",
-                target.distribution
-            ));
+        self.wsl_directory_in_target(directory)?;
+        let runner = target
+            .runner
+            .as_deref()
+            .unwrap_or(crate::subshell::DEFAULT_RUNNER);
+        let mut workspace: Vec<WslDirectory> = Vec::new();
+        for grant in self
+            .request
+            .wsl_directories
+            .workspace
+            .iter()
+            .filter(|grant| grant.distribution() == directory.distribution())
+        {
+            if !workspace.contains(grant) {
+                workspace.push(grant.clone());
+            }
         }
-        let mut workspace = self.request.wsl_directories.workspace.clone();
         workspace.push(directory.clone());
+        // Grants in another named distribution are this directory's to leave behind: a
+        // target runs in one distribution, so they are not its to carry.
         crate::subshell::Target::from_grants(
-            &target.distribution,
-            target
-                .runner
-                .as_deref()
-                .unwrap_or(crate::subshell::DEFAULT_RUNNER),
+            directory.distribution(),
+            runner,
             &workspace,
-            &self.request.wsl_directories.readable,
+            &self
+                .request
+                .wsl_directories
+                .readable
+                .iter()
+                .filter(|grant| grant.distribution() == directory.distribution())
+                .cloned()
+                .collect::<Vec<_>>(),
             &[],
             &self.directories,
         )
         .map_err(|error| error.to_string())?;
         Ok(())
-    }
-
-    /// The distribution a working directory must be in to be admitted as a managed WSL one, or
-    /// `None` when this configuration would admit none.
-    pub fn admitted_wsl_distribution(&self) -> Option<&str> {
-        #[cfg(windows)]
-        {
-            let target = self.wsl_target.as_ref()?;
-            if !self.sandbox {
-                return None;
-            }
-            let held = !self.request.profile_named_per_session
-                || self
-                    .serve_command_targets()
-                    .map(|targets| targets.contains(&CommandTarget::Wsl))
-                    .unwrap_or(false);
-            if !held {
-                return None;
-            }
-            Some(target.distribution.as_str())
-        }
-        #[cfg(not(windows))]
-        {
-            // Managed WSL execution runs through `wsl.exe` on the Windows side; anywhere else
-            // there is no target to admit a directory through, however the file is configured.
-            let _ = self;
-            None
-        }
     }
 
     /// Resolve the named SSH targets from `[shell.ssh]`. Each target pins its host key.
@@ -4382,7 +4494,7 @@ impl ResolvedConfig {
     pub fn check_shell_in_directory(
         &self,
         shell: SessionShell,
-        directory: &Path,
+        #[cfg_attr(not(windows), allow(unused_variables))] directory: &Path,
     ) -> Result<(), String> {
         self.check_shell(shell)?;
         if shell != SessionShell::Wsl {
@@ -4445,12 +4557,17 @@ impl ResolvedConfig {
         }
     }
 
-    /// The native WSL target for a session on the `wsl` shell: the configured distribution and
-    /// runner, with no directory grants (the native shell reaches the distro's filesystem at
-    /// real paths, confined by the guest, so the managed grants do not bound it). `None` on
-    /// any but a Windows host, and wherever [`Self::check_shell`] refuses the shell.
+    /// The native WSL target for a session on the `wsl` shell in `working_directory`: the
+    /// shared runner, in the directory's own distribution where it names one and in the
+    /// first named distribution where it does not, with no directory grants (the native
+    /// shell reaches the distro's filesystem at real paths, confined by the guest, so the
+    /// managed grants do not bound it). `None` on any but a Windows host, and wherever
+    /// [`Self::check_shell`] refuses the shell.
     #[cfg(windows)]
-    pub fn native_wsl(&self) -> crate::error::Result<Option<crate::subshell::Target>> {
+    pub fn native_wsl(
+        &self,
+        working_directory: Option<&std::path::Path>,
+    ) -> crate::error::Result<Option<crate::subshell::Target>> {
         use crate::error::MekaError;
         if self.check_shell(SessionShell::Wsl).is_err() {
             return Ok(None);
@@ -4468,8 +4585,25 @@ impl ResolvedConfig {
             SandboxBackend::Landlock => Some(crate::shell::NativeBackend::Landlock),
             _ => None,
         });
+        let in_directory = working_directory
+            .and_then(|path| WslDirectory::from_run_directory(path).ok().flatten())
+            .filter(|directory| {
+                target
+                    .distribution
+                    .iter()
+                    .any(|name| name == directory.distribution())
+            })
+            .map(|directory| directory.distribution().to_string());
+        let distribution = in_directory
+            .or_else(|| target.distribution.first().cloned())
+            .ok_or_else(|| {
+                MekaError::Config(
+                    "`[shell.wsl].distribution` is empty; name at least one distribution"
+                        .to_string(),
+                )
+            })?;
         crate::subshell::Target::from_grants(
-            &target.distribution,
+            &distribution,
             target
                 .runner
                 .as_deref()
