@@ -39,6 +39,43 @@ fn only_a_sessions_scope_shows_where_sessions_work() {
     ])));
 }
 
+/// The SSH target names a session may reach are stated on the same terms as the WSL
+/// distributions: only to a token that can already see where sessions work, named in the order
+/// given (the configuration's, which is sorted), and omitted for any other token or when the
+/// server admits none. A name a session cannot reach is thus tellable from one no target is
+/// configured under, without the answer stating where a target dials.
+#[test]
+fn info_states_the_reachable_ssh_targets_to_session_readers() {
+    let enabled = meka_base::permission::EnabledPermissions::DEFAULT;
+    let default = meka_base::permission::Permission::Read;
+    let targets = vec![
+        "blackhole".to_string(),
+        "comet".to_string(),
+        "mercury-freebsd".to_string(),
+    ];
+    let info = InfoResponse::new(
+        &principal(&["sessions:r"]),
+        default,
+        &enabled,
+        &[],
+        &targets,
+    );
+    let document = serde_json::to_value(&info).expect("serializes");
+    assert_eq!(
+        document["ssh_targets"],
+        serde_json::json!(["blackhole", "comet", "mercury-freebsd"])
+    );
+
+    let without_scope =
+        InfoResponse::new(&principal(&["config:r"]), default, &enabled, &[], &targets);
+    let document = serde_json::to_value(&without_scope).expect("serializes");
+    assert!(document.get("ssh_targets").is_none());
+
+    let no_target = InfoResponse::new(&principal(&["sessions:r"]), default, &enabled, &[], &[]);
+    let document = serde_json::to_value(&no_target).expect("serializes");
+    assert!(document.get("ssh_targets").is_none());
+}
+
 /// The managed WSL distributions are stated only to a token that can already see where sessions
 /// work, and omitted for one that cannot or for a server that admits no distribution.
 #[test]
@@ -46,18 +83,25 @@ fn info_states_the_admitted_wsl_distributions_to_session_readers() {
     let enabled = meka_base::permission::EnabledPermissions::DEFAULT;
     let default = meka_base::permission::Permission::Read;
     let admitted = vec!["Ubuntu".to_string(), "Debian".to_string()];
-    let info = InfoResponse::new(&principal(&["sessions:r"]), default, &enabled, &admitted);
+    let info = InfoResponse::new(
+        &principal(&["sessions:r"]),
+        default,
+        &enabled,
+        &admitted,
+        &[],
+    );
     let document = serde_json::to_value(&info).expect("serializes");
     assert_eq!(
         document["working_directory_targets"]["wsl"]["distributions"],
         serde_json::json!(["Ubuntu", "Debian"])
     );
 
-    let without_scope = InfoResponse::new(&principal(&["config:r"]), default, &enabled, &admitted);
+    let without_scope =
+        InfoResponse::new(&principal(&["config:r"]), default, &enabled, &admitted, &[]);
     let document = serde_json::to_value(&without_scope).expect("serializes");
     assert!(document.get("working_directory_targets").is_none());
 
-    let no_target = InfoResponse::new(&principal(&["sessions:r"]), default, &enabled, &[]);
+    let no_target = InfoResponse::new(&principal(&["sessions:r"]), default, &enabled, &[], &[]);
     let document = serde_json::to_value(&no_target).expect("serializes");
     assert!(document.get("working_directory_targets").is_none());
 }

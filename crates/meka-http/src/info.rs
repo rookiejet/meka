@@ -69,6 +69,7 @@ pub(crate) async fn info(
         levels.default,
         &levels.enabled,
         &installation.admitted_wsl_distributions(),
+        &installation.admitted_ssh_targets(),
     ))
 }
 
@@ -399,6 +400,12 @@ pub(crate) struct InfoResponse {
     /// [`Self::default_working_directory`], and omitted when the server admits none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) working_directory_targets: Option<WorkingDirectoryTargets>,
+    /// The named SSH targets a session may reach through `shell_execute`'s `ssh` route, sorted.
+    /// Stated with [`Self::working_directory_targets`] and omitted with it, so a client tells a
+    /// name no session can reach from one no target is configured under before naming it. Names
+    /// only: no address or credential is stated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ssh_targets: Option<Vec<String>>,
 }
 
 /// The managed execution targets a session's working directory can be admitted through.
@@ -456,6 +463,7 @@ impl InfoResponse {
         default: meka_base::permission::Permission,
         enabled: &meka_base::permission::EnabledPermissions,
         wsl_distributions: &[String],
+        ssh_targets: &[String],
     ) -> Self {
         let mut scopes: Vec<String> = principal.scopes.to_vec();
         scopes.sort_unstable();
@@ -472,6 +480,9 @@ impl InfoResponse {
                 })
             })
             .flatten();
+        let ssh_targets = sees_directories
+            .then(|| (!ssh_targets.is_empty()).then(|| ssh_targets.to_vec()))
+            .flatten();
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             default_permission: default.to_string(),
@@ -479,6 +490,7 @@ impl InfoResponse {
             scopes,
             default_working_directory,
             working_directory_targets,
+            ssh_targets,
         }
     }
 }
