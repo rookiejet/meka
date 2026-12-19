@@ -552,7 +552,7 @@ sub-agent rolls no activity into the card, both because `ToolContext::live_call_
 
 ## Managed WSL guest runner
 
-The Windows controller and the Linux runner share one typed wire, protocol version 1, defined in
+The Windows controller and the Linux runner share one typed wire, protocol version 2, defined in
 `meka-base/src/subshell.rs`. The controller starts System32 `wsl.exe` with a fixed bootstrap and a
 cleared environment; no command or grant is a Windows argument. The bootstrap checks the installed
 runner and every strict ancestor of its path, then emits an installed marker. When the path is

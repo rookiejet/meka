@@ -525,6 +525,12 @@ impl Installation {
         self.config.admitted_wsl_distributions()
     }
 
+    /// The SSH target names a session may reach, empty when none is admitted. `GET /v1/info`
+    /// states them to a token that can see session directories.
+    pub fn admitted_ssh_targets(&self) -> Vec<String> {
+        self.config.admitted_ssh_targets()
+    }
+
     /// `[serve].inbox_retry_ceiling` as the settings have it, the default when it is unset: how
     /// long a `meka serve` on these settings retries an item, from when it was enqueued. Not what
     /// this process retries by, which for a command's process is nothing, since it opens no turn.

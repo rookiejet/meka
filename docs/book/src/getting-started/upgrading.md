@@ -27,7 +27,7 @@ rather than native roots, and require a configured `[shell.wsl]` target. Alterna
 inside the distribution and pass Linux directory paths. The default installed runner path is
 `/usr/local/bin/meka-runner`; an explicit `runner` path is still accepted.
 
-**The managed WSL runner speaks one exact wire version, protocol version 1.** A runner
+**The managed WSL runner speaks one exact wire version, protocol version 2.** A runner
 that speaks any other version is refused at the first exchange with both versions named; replace it
 with the matching Linux `meka` binary, or remove it so the bundled runner deploys. The protocol
 frames a command's stdout and stderr beside `ready`, `started`, `stopped` and `done` control

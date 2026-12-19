@@ -4440,6 +4440,19 @@ impl ResolvedConfig {
             .collect())
     }
 
+    /// The SSH target names a session may reach, in the order they sort: the configured
+    /// `[shell.ssh]` names, held to `[serve].command_targets` on a served process exactly as
+    /// [`Self::session_ssh`] holds them. Discovery states these so a client can tell a name no
+    /// session can reach from one no target is configured under; a target that exists but is
+    /// never named serves no session and is otherwise silent. The names only: nothing about a
+    /// target's address or credentials is stated.
+    pub fn admitted_ssh_targets(&self) -> Vec<String> {
+        match self.session_ssh() {
+            Ok(targets) => targets.into_keys().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Every `[serve].command_targets` entry names a target this installation can build. The
     /// reach methods answer what a session holds; this refuses a file naming nothing behind that
     /// answer whenever the configuration is validated, in every mode, so a dangling entry is a

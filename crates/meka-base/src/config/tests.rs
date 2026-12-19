@@ -2907,8 +2907,11 @@ command_targets = ["ssh:build"]
             .collect::<Vec<_>>()
     };
     assert_eq!(keys(&config), ["build", "prod"]);
+    assert_eq!(config.admitted_ssh_targets(), ["build", "prod"]);
     config.request.profile_named_per_session = true;
     assert_eq!(keys(&config), ["build"]);
+    assert_eq!(config.admitted_ssh_targets(), ["build"]);
     config.serve = Some(ServeConfig::default());
     assert!(keys(&config).is_empty());
+    assert!(config.admitted_ssh_targets().is_empty());
 }
