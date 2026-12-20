@@ -3324,6 +3324,7 @@ fn a_routed_shell_needs_only_read_permission() {
                 "/k",
                 "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
                 None,
+                None,
             )
             .expect("a target"),
         ),
@@ -3333,12 +3334,43 @@ fn a_routed_shell_needs_only_read_permission() {
     assert!(schema["properties"]["ssh"].is_object(), "{schema}");
 }
 
-/// An SSH route that runs only at `unrestricted` and host networking says so ahead of the
-/// approval prompt.
+/// An SSH route below its target's level, and a route that names nothing configured, are
+/// refused ahead of the approval prompt; a target stated at `workspace` is reachable from
+/// there and not from `read`, which is the whole of the per-target permission.
 #[tokio::test]
 async fn an_ssh_route_is_refused_below_its_authority() {
-    let tool = tool_for_test(shared_permission_for_test(), false);
-    let input = serde_json::json!({"ssh": {"target": "unknown"}});
-    let refusal = tool.refusal_at_level(Permission::Read, &input).await;
+    let mut tool = tool_for_test(shared_permission_for_test(), false);
+    let unknown = serde_json::json!({"ssh": {"target": "unknown"}});
+    let refusal = tool.refusal_at_level(Permission::Read, &unknown).await;
     assert!(refusal.is_some(), "an unknown target is refused");
+
+    let input = serde_json::json!({"command": "true", "ssh": {"target": "build"}});
+    tool.ssh_targets.insert(
+        "build".to_string(),
+        std::sync::Arc::new(
+            meka_base::subshell::SshTarget::new(
+                "build",
+                "host.example",
+                22,
+                "deploy",
+                "/k",
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
+                None,
+                Some(Permission::Workspace),
+            )
+            .expect("a target"),
+        ),
+    );
+    let refusal = tool.refusal_at_level(Permission::Read, &input).await;
+    let text = refusal.expect("below the target's level").text_content().to_string();
+    assert!(
+        text.contains("`workspace`") && text.contains("\"build\""),
+        "the refusal names the target and the level it needs: {text}"
+    );
+    assert!(
+        tool.refusal_at_level(Permission::Workspace, &input)
+            .await
+            .is_none(),
+        "at the stated level the route is admitted"
+    );
 }

@@ -1349,8 +1349,8 @@ pub(crate) struct ShellConfig {
         allow(dead_code, reason = "a shared config parses on every platform")
     )]
     pub(crate) wsl: Option<WslTargetConfig>,
-    /// Named SSH targets. Each target pins its server's host key and runs only at
-    /// `unrestricted`.
+    /// Named SSH targets. Each target pins its server's host key; the least permission a
+    /// session needs to reach one is its own `permission`, or `unrestricted` when unstated.
     pub(crate) ssh: Option<std::collections::BTreeMap<String, SshTargetConfig>>,
 }
 
@@ -1393,9 +1393,9 @@ pub struct WslTargetConfig {
 /// take.
 pub use crate::shell::SessionShell;
 
-/// A named SSH target. The target address is itself the scope, and the transport runs at
-/// `unrestricted` only. The server's identity is pinned by `host_key`; `certificate` supplies a
-/// client certificate for the key, not proof of the server.
+/// A named SSH target. The target address is itself the scope. The server's identity is pinned
+/// by `host_key`; `certificate` supplies a client certificate for the key, not proof of the
+/// server.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(
@@ -1416,6 +1416,15 @@ pub struct SshTargetConfig {
     pub(crate) host_key: String,
     /// Path to a client certificate for `key`. Optional, and not a substitute for `host_key`.
     pub(crate) certificate: Option<String>,
+    /// The least permission a session needs to reach this target through `shell_execute`'s
+    /// `ssh` route. Typed, like `[permissions]`, so a level Meka does not have is refused
+    /// where the file is parsed. Unset is `unrestricted`: a remote login reaches a machine
+    /// this process has no boundary on, so the level is granted only where the operator
+    /// states it, the way an MCP server's `permission` grants its tools below `unrestricted`.
+    /// Stating `workspace` (or lower) reaches the target from that level: the route still
+    /// needs a `host` network, and the session's own level still bounds what it may do on
+    /// the target from there.
+    pub(crate) permission: Option<Permission>,
 }
 
 /// Where `jailbrokerd` listens unless `[shell].jailbroker_socket` names another path.
@@ -4403,6 +4412,7 @@ impl ResolvedConfig {
                 &config.key,
                 config.host_key.clone(),
                 config.certificate.clone(),
+                config.permission,
             )
             .map_err(|error| MekaError::Config(error.to_string()))?;
             result.insert(name.to_owned(), target);

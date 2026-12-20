@@ -1,5 +1,6 @@
 //! SSH target tests, split out of `subshell.rs` beside the module they read.
 use super::*;
+use crate::permission::Permission;
 
 /// A credential file that exists for the life of the test process. `ssh_args` opens what it is
 /// given, so the fixtures have to be real files.
@@ -20,9 +21,34 @@ fn target() -> (SshTarget, std::path::PathBuf) {
         &key.display().to_string(),
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
         None,
+        None,
     )
     .unwrap();
     (target, key)
+}
+
+/// The least permission a target needs is the one its entry states, and `unrestricted` when it
+/// states none: silence grants nothing below the top rung, which is what keeps an unconfigured
+/// target unreachable from `workspace` exactly as an MCP tool with no override is.
+#[test]
+fn an_ssh_target_needs_its_stated_permission_and_unrestricted_when_unstated() {
+    let (unstated, _key) = target();
+    assert_eq!(unstated.minimum_permission(), Permission::Unrestricted);
+
+    let stated = SshTarget::new(
+        "build",
+        "build.example",
+        22,
+        "deploy",
+        "/k",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
+        None,
+        Some(Permission::Workspace),
+    )
+    .unwrap();
+    assert_eq!(stated.minimum_permission(), Permission::Workspace);
+    assert!(stated.minimum_permission().is_within(Permission::Workspace));
+    assert!(!stated.minimum_permission().is_within(Permission::Read));
 }
 
 #[test]
@@ -86,7 +112,7 @@ fn ssh_arguments_pin_the_host_key_and_keep_ambient_config_out() {
 #[test]
 fn ssh_targets_refuse_an_unpinned_or_malformed_identity() {
     let build = |host: &str, user: &str, key: String| {
-        SshTarget::new("build", host, 22, user, "/k", key, None)
+        SshTarget::new("build", host, 22, user, "/k", key, None, None)
     };
     for (host, user, key) in [
         ("-oProxyCommand=x", "deploy", "ssh-ed25519 AAAA".to_string()),
@@ -111,6 +137,7 @@ fn ssh_targets_refuse_an_unpinned_or_malformed_identity() {
         &credential("key", "not a real key").display().to_string(),
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
         Some(certificate_path.display().to_string()),
+        None,
     )
     .unwrap();
     let (args, _known_hosts) = certificate.ssh_args("true").unwrap();
@@ -134,6 +161,7 @@ fn ssh_arguments_refuse_a_missing_credential() {
         &missing.display().to_string(),
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
         None,
+        None,
     )
     .unwrap();
     let error = target.ssh_args("true").err().expect("a missing key");
@@ -151,6 +179,7 @@ fn ssh_arguments_refuse_a_missing_credential() {
         &credential("key", "not a real key").display().to_string(),
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
         Some(missing.display().to_string()),
+        None,
     )
     .unwrap();
     let error = target
@@ -182,6 +211,7 @@ fn ssh_arguments_quote_credential_paths_with_spaces() {
         &key.display().to_string(),
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
         Some(certificate.display().to_string()),
+        None,
     )
     .unwrap();
     let (args, _known_hosts) = target.ssh_args("true").unwrap();

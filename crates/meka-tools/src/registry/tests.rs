@@ -2355,7 +2355,10 @@ async fn the_store_backed_ports_reach_their_tools_over_the_session_s_own_cells()
 #[test]
 fn command_routes_name_the_aliases_and_requirements() {
     let mut ssh_targets = std::collections::BTreeMap::new();
-    for name in ["build", "alpha"] {
+    for (name, permission) in [
+        ("alpha", Some(Permission::Workspace)),
+        ("build", None),
+    ] {
         ssh_targets.insert(
             name.to_string(),
             Arc::new(
@@ -2367,6 +2370,7 @@ fn command_routes_name_the_aliases_and_requirements() {
                     "/k",
                     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
                     None,
+                    permission,
                 )
                 .expect("a target"),
             ),
@@ -2386,7 +2390,13 @@ fn command_routes_name_the_aliases_and_requirements() {
         "one route per configured target, by its configured name"
     );
     for route in &routes {
-        assert_eq!(route.required_permission, Permission::Unrestricted);
+        // Each route states its target's level: `alpha` was configured at `workspace`, and
+        // `build` states none, so it stays at `unrestricted`.
+        let expected = match route.alias.as_str() {
+            "alpha" => Permission::Workspace,
+            _ => Permission::Unrestricted,
+        };
+        assert_eq!(route.required_permission, expected, "{}", route.alias);
         assert_eq!(
             route.required_network,
             Some(meka_base::config::Network::Host)

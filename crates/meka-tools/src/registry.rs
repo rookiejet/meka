@@ -1386,13 +1386,14 @@ impl ToolRegistry {
                 required_network: None,
             });
         }
-        for name in ssh_targets.keys() {
-            // The SSH transport is not a boundary this process can enforce: it runs at
-            // `unrestricted`, over the network its address needs.
+        for (name, target) in ssh_targets {
+            // The SSH transport is not a boundary this process can enforce on the remote
+            // host: a call needs the level the target's entry states (`unrestricted` when it
+            // states none), over the network its address needs.
             routes.push(crate::CommandRoute {
                 route: "ssh",
                 alias: name.clone(),
-                required_permission: Permission::Unrestricted,
+                required_permission: target.minimum_permission(),
                 required_network: Some(meka_base::config::Network::Host),
             });
         }

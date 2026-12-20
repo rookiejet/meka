@@ -3014,8 +3014,9 @@ impl Handles {
 // closing its handles leaves them to that reaper.
 
 /// A named SSH target pinned to one host key. The target address is itself the scope; the SSH
-/// transport runs at `unrestricted` only, because a remote login is not a boundary this process
-/// can enforce.
+/// transport runs outside any boundary this process can enforce on the remote host, so how far
+/// below `unrestricted` a session may reach it is the operator's stated `permission`, and
+/// `unrestricted` when none is stated.
 #[derive(Debug, Clone)]
 pub struct SshTarget {
     name: String,
@@ -3025,6 +3026,7 @@ pub struct SshTarget {
     key: String,
     host_key: String,
     certificate: Option<String>,
+    permission: crate::permission::Permission,
 }
 
 impl SshTarget {
@@ -3043,6 +3045,7 @@ impl SshTarget {
         key: &str,
         host_key: String,
         certificate: Option<String>,
+        permission: Option<crate::permission::Permission>,
     ) -> Result<Self> {
         ensure!(
             !name.is_empty()
@@ -3112,6 +3115,9 @@ impl SshTarget {
             key: key.to_owned(),
             host_key,
             certificate,
+            // Unset is the strict rung: a remote login reaches a machine this process has no
+            // boundary on, so nothing below `unrestricted` is granted by silence.
+            permission: permission.unwrap_or(crate::permission::Permission::Unrestricted),
         })
     }
 
@@ -3120,10 +3126,12 @@ impl SshTarget {
         &self.name
     }
 
-    /// The least permission this target can run at. A remote login reaches a machine this process
-    /// has no boundary on, so there is only one answer.
+    /// The least permission this target can run at: the operator's stated `permission`, or
+    /// `unrestricted` when none is stated. A remote login reaches a machine this process has no
+    /// boundary on, which is why the unstated answer stays at the top rung, exactly as an MCP
+    /// server's tool with no override does.
     pub fn minimum_permission(&self) -> crate::permission::Permission {
-        crate::permission::Permission::Unrestricted
+        self.permission
     }
 
     /// Resolve one credential path and require it to be a readable file. `what` names the

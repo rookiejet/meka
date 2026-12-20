@@ -1150,8 +1150,8 @@ sandbox_backend = "bubblewrap"
 ### `[shell.ssh]`
 
 Named SSH targets. Each target is one table under `[shell.ssh]`, named by the identifier a command
-route and a memory scope use. Every field but `port` and `certificate` is required, and a target is
-refused at startup when one is missing or ill-formed.
+route and a memory scope use. Every field but `port`, `certificate` and `permission` is required,
+and a target is refused at startup when one is missing or ill-formed.
 
 ```toml
 [shell.ssh.build]
@@ -1161,6 +1161,7 @@ key = "C:\\Users\\me\\.ssh\\id_ed25519"
 host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL0example"
 # port = 22
 # certificate = "C:\\Users\\me\\.ssh\\id_ed25519-cert.pub"
+# permission = "workspace"
 ```
 
 | Field | Description |
@@ -1171,6 +1172,7 @@ host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL0example"
 | `key` | Path to the private key used for authentication. |
 | `host_key` | Required, the server's public key in OpenSSH `<type> <base64>` form, as in a `known_hosts` line. `ssh-ed25519`, `ssh-rsa`, the ECDSA P-256/384/521 types and the FIDO `sk-` types are accepted. |
 | `certificate` | Optional, a client certificate for `key`. It is not proof of the server's identity and does not replace `host_key`. |
+| `permission` | Optional, the least permission a session needs to reach this target through `shell_execute`'s `ssh` route: `none`, `read`, `workspace` or `unrestricted`; any other value is refused at startup, naming the line. Default: `unrestricted`. A remote login reaches a machine Meka has no boundary on, so the unstated default stays at the top rung, exactly as an MCP server's `permission` leaves its tools at `unrestricted` until it states a level. Stating `workspace` (or lower) reaches the target from that level; the route still needs a `host` network, and the session's level still bounds what it may do on the target from there. |
 
 The pinned key is presented through a private known-hosts file written for that call. A served
 session reaches a target only where [`serve.command_targets`](#servecommand_targets) names it.

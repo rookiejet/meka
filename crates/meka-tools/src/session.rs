@@ -456,9 +456,9 @@ impl SessionCells {
         };
         #[cfg(not(windows))]
         let wsl: Option<String> = None;
-        // SSH is the one transport that runs at `unrestricted` alone, and only when the session
-        // admits a host network: the client dials the target's own address, which a remote-only
-        // setting cannot constrain.
+        // SSH reaches a target only at the level that target's entry states, and only when the
+        // session admits a host network: the client dials the target's own address, which a
+        // remote-only setting cannot constrain.
         let reachable = shell_reaches && network == meka_base::config::Network::Host;
         let ssh: Vec<&str> = if reachable {
             self.ssh_targets

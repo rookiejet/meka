@@ -2915,3 +2915,47 @@ command_targets = ["ssh:build"]
     assert!(keys(&config).is_empty());
     assert!(config.admitted_ssh_targets().is_empty());
 }
+
+/// An SSH target's `permission` is the least level a session needs to reach it, and unset it
+/// is `unrestricted`; a level Meka does not have is refused where the file is parsed.
+#[test]
+fn an_ssh_targets_permission_is_typed_and_defaults_to_unrestricted() {
+    let config = resolve_with_config(
+        r#"
+[shell.ssh.build]
+host = "build.example"
+user = "dev"
+key = "/home/dev/.ssh/id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
+permission = "workspace"
+
+[shell.ssh.prod]
+host = "prod.example"
+user = "dev"
+key = "/home/dev/.ssh/id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
+"#,
+    );
+    let targets = config.session_ssh().expect("targets");
+    assert_eq!(targets["build"].minimum_permission(), Permission::Workspace);
+    assert_eq!(
+        targets["prod"].minimum_permission(),
+        Permission::Unrestricted
+    );
+
+    let bad = resolve_with_config(
+        r#"
+[shell.ssh.build]
+host = "build.example"
+user = "dev"
+key = "/home/dev/.ssh/id_ed25519"
+host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
+permission = "write"
+"#,
+    );
+    assert!(
+        bad.config_error.is_some(),
+        "a level Meka does not have is refused at parse: {:?}",
+        bad.config_error
+    );
+}

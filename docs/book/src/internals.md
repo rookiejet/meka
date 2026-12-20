@@ -678,9 +678,10 @@ cargo test --locked -p meka --test cli windows_wsl_ -- --ignored
 `[shell.ssh]` names targets for `shell_execute`'s `ssh` route. Validation requires a `host_key` in
 OpenSSH public-key form and refuses a target without one; a `certificate` is a client credential
 for `key`, never proof of the server. `meka serve` sessions hold only the targets
-`[serve].command_targets` names. The route is `unrestricted` only because the remote host is not a
-boundary this process enforces; a session whose network setting is anything other than `host`
-refuses it too, since the client dials the target's own address.
+`[serve].command_targets` names. Each target's least permission is its stated `permission`, or
+`unrestricted` when unstated, because the remote host is not a boundary this process enforces; a
+session whose network setting is anything other than `host` refuses the route too, since the client
+dials the target's own address.
 
 Each call writes the target's one pinned key into a fresh known-hosts file inside a private
 per-call directory, runs an absolute `ssh` binary with `-F none -i <key> -o IdentitiesOnly=yes -o

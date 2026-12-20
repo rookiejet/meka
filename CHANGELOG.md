@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: the `wsl` shell runs native POSIX commands in its directory's distribution,
   confined by its Linux sandbox backends; `/shell` and `PATCH` move a session onto it.
 - `[shell.wsl].sandbox_backend` pins the backend a native WSL shell runs under.
+- `[shell.ssh.<name>].permission` states the least permission a session needs to reach a target.
 
 ### Changed
 
