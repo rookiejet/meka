@@ -3337,10 +3337,7 @@ fn an_agent_gives_a_sub_agent_only_what_it_reaches() {
 #[test]
 fn command_routes_name_the_aliases_and_requirements() {
     let mut ssh_targets = std::collections::BTreeMap::new();
-    for (name, permission) in [
-        ("alpha", Some(Permission::Workspace)),
-        ("build", None),
-    ] {
+    for (name, permission) in [("alpha", Some(Permission::Workspace)), ("build", None)] {
         ssh_targets.insert(
             name.to_string(),
             Arc::new(
