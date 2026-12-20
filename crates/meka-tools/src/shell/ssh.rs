@@ -74,8 +74,9 @@ pub(super) fn ssh_environment(process: &mut tokio::process::Command) {
 }
 impl ExecuteCommandTool {
     /// Route a command through a named SSH target. A remote login reaches a machine this process
-    /// has no boundary on, so the transport runs only at `unrestricted`, and only when the
-    /// session's network setting permits a remote connection. The target address is the scope.
+    /// has no boundary on, so the transport runs only at the level the target's entry states
+    /// (`unrestricted` when it states none), and only when the session's network setting
+    /// permits a remote connection. The target address is the scope.
     pub(super) fn start_ssh(
         &self,
         command: String,

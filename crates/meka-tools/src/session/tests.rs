@@ -43,6 +43,7 @@ fn active_memory_scopes_follow_the_routes_dispatch_would_admit() {
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             .to_string(),
         None,
+        Some(Permission::Workspace),
     )
     .expect("a pinned SSH target");
     cells
@@ -62,6 +63,14 @@ fn active_memory_scopes_follow_the_routes_dispatch_would_admit() {
     let narrow =
         cells.active_memory_scopes(Some(Permission::Read), Permission::Read, Network::Host);
     assert!(!scope_applies("ssh:build", &narrow));
+    // The target states `workspace`, so that level holds its scope and `read` does not: the
+    // scope follows the target's own level, not a transport-wide `unrestricted`.
+    let stated = cells.active_memory_scopes(
+        Some(Permission::Read),
+        Permission::Workspace,
+        Network::Host,
+    );
+    assert!(scope_applies("ssh:build", &stated));
     let remote = cells.active_memory_scopes(
         Some(Permission::Read),
         Permission::Unrestricted,

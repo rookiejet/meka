@@ -310,8 +310,8 @@ pub(crate) struct ExecuteCommandTool {
     /// session's resolved confinement, translated root by root.
     #[cfg(windows)]
     pub(crate) native_wsl: Option<Arc<meka_base::subshell::Target>>,
-    /// Named SSH targets this shell may reach, when configured. The SSH transport requires
-    /// `unrestricted`.
+    /// Named SSH targets this shell may reach, when configured. Each target states the least
+    /// permission a call through it needs (`unrestricted` when unstated).
     pub(crate) ssh_targets: std::collections::BTreeMap<String, Arc<meka_base::subshell::SshTarget>>,
     /// The process's workspace-ACE ledger on Windows.
     ///
@@ -449,7 +449,7 @@ impl Tool for ExecuteCommandTool {
                 "ssh".to_string(),
                 serde_json::json!({
                     "type": "object",
-                    "description": "Route this command through a named SSH target. The transport requires unrestricted permission and `[permissions].network = \"host\"`: the local client dials whatever address the target names, so a remote-only setting cannot be enforced for it. The command is interpreted by the remote login shell, not by this host's shell.",
+                    "description": "Route this command through a named SSH target. Each target requires the permission its `[shell.ssh]` entry states, `unrestricted` when it states none, and `[permissions].network = \"host\"`: the local client dials whatever address the target names, so a remote-only setting cannot be enforced for it. The command is interpreted by the remote login shell, not by this host's shell.",
                     "properties": {
                         "target": {"type": "string", "enum": self.ssh_targets.keys().cloned().collect::<Vec<_>>(), "description": "The name of the SSH target from [shell.ssh]."},
                         "working_directory": {"type": "string", "description": "An absolute path on the remote host for command placement. Not a sandbox boundary."}
@@ -522,8 +522,8 @@ impl Tool for ExecuteCommandTool {
 
     /// The level and the configuration decide whether anything can confine a command; the command
     /// itself and the user's answer do not. A routed call is judged by its route: a WSL target
-    /// confines itself, an SSH target runs only at `unrestricted`, and neither depends on a native
-    /// sandbox backend the route does not use.
+    /// confines itself, an SSH target needs the level its entry states (`unrestricted` when it
+    /// states none), and neither depends on a native sandbox backend the route does not use.
     async fn refusal_at_level(
         &self,
         level: Permission,
