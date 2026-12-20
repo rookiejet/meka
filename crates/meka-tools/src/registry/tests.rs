@@ -2355,10 +2355,7 @@ async fn the_store_backed_ports_reach_their_tools_over_the_session_s_own_cells()
 #[test]
 fn command_routes_name_the_aliases_and_requirements() {
     let mut ssh_targets = std::collections::BTreeMap::new();
-    for (name, permission) in [
-        ("alpha", Some(Permission::Workspace)),
-        ("build", None),
-    ] {
+    for (name, permission) in [("alpha", Some(Permission::Workspace)), ("build", None)] {
         ssh_targets.insert(
             name.to_string(),
             Arc::new(

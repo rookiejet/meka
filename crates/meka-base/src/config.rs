@@ -4512,7 +4512,7 @@ impl ResolvedConfig {
     /// a native directory names no guest path for it to start in. A malformed WSL spelling is
     /// refused the same way, with the spelling's own reason carried: it classifies as no
     /// directory the shell can start in. The host shell admits every directory here; a WSL
-    /// directory under it is admitted through [`Self::check_wsl_working_directory`], asked
+    /// directory under it is admitted through `check_wsl_working_directory`, asked
     /// where a WSL directory is admitted.
     pub fn check_shell_in_directory(
         &self,

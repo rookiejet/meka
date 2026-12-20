@@ -3362,7 +3362,10 @@ async fn an_ssh_route_is_refused_below_its_authority() {
         ),
     );
     let refusal = tool.refusal_at_level(Permission::Read, &input).await;
-    let text = refusal.expect("below the target's level").text_content().to_string();
+    let text = refusal
+        .expect("below the target's level")
+        .text_content()
+        .to_string();
     assert!(
         text.contains("`workspace`") && text.contains("\"build\""),
         "the refusal names the target and the level it needs: {text}"
