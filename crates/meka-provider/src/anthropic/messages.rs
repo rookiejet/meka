@@ -26,6 +26,8 @@ pub(crate) struct AnthropicMessagesProvider {
     model: String,
     /// See `AccountConfig::interleaved_thinking`.
     interleaved_thinking: bool,
+    /// See `AccountConfig::binding_drop_past_reasoning`; `None` derives it from the model name.
+    binding_drop_past_reasoning: Option<bool>,
     /// See [`meka_base::config::ProfileConfig::cache_control`].
     cache_control: bool,
     /// See `ProfileConfig::deferred_tools`: whether deferred tools are declared with
@@ -44,6 +46,9 @@ pub(crate) struct AnthropicMessagesProvider {
     max_request_bytes: Option<usize>,
     /// See [`meka_base::config::ProfileConfig::parameters`].
     parameters: serde_json::Map<String, serde_json::Value>,
+    /// See [`meka_base::config::ProfileConfig::headers`] and
+    /// [`meka_base::config::AccountConfig::headers`], as the request carries them.
+    headers: reqwest::header::HeaderMap,
 }
 
 impl AnthropicMessagesProvider {
@@ -53,6 +58,7 @@ impl AnthropicMessagesProvider {
             model,
             base_url,
             interleaved_thinking,
+            binding_drop_past_reasoning,
             cache_control,
             deferred_tools,
             thinking,
@@ -61,6 +67,7 @@ impl AnthropicMessagesProvider {
             max_output_tokens,
             max_request_bytes,
             parameters,
+            headers,
             ..
         } = settings;
         let resolved_effort = crate::resolve_effort_level(effort.as_deref());
@@ -74,6 +81,7 @@ impl AnthropicMessagesProvider {
             ),
             model,
             interleaved_thinking,
+            binding_drop_past_reasoning,
             cache_control,
             deferred_tools,
             thinking,
@@ -82,6 +90,7 @@ impl AnthropicMessagesProvider {
             max_output_tokens,
             max_request_bytes,
             parameters,
+            headers,
         })
     }
 
@@ -102,6 +111,10 @@ impl AnthropicMessagesProvider {
         // a gateway that rejects the header has a key rather than a `thinking = off`.
         if self.interleaved_thinking && self.thinking.is_on() {
             parts.push("interleaved-thinking-2025-05-14");
+        }
+        // The beta that `thinking.block_binding` needs; sent exactly when the body carries it.
+        if matches!(self.thinking, ThinkingMode::Adaptive) {
+            parts.push("thinking-binding-controls-2026-08-01");
         }
         // No `context-1m-2025-08-07`: on the direct Messages API, 1M context is the *default* for
         // the current large-context models (Opus 4.6+, Sonnet 4.6, Fable 5) with no beta header,
@@ -125,11 +138,20 @@ impl AnthropicMessagesProvider {
         // The API's own TTL. The one-hour breakpoint needs a beta this backend does not send, and
         // this endpoint is whatever `base_url` names. Whether a breakpoint goes out at all is the
         // profile's to say: a gateway may turn it into a paid cache of the whole prompt per turn.
-        let claude_messages = convert_messages_to_claude_content(
+        let mut claude_messages = convert_messages_to_claude_content(
             messages,
             self.cache_control
                 .then_some(super::shared::CacheBreakpoint::Ephemeral),
         );
+        let mode = self.thinking;
+        // Budgeted thinking cannot carry `block_binding` where the endpoint refuses it outside
+        // adaptive thinking, so the stale reasoning is removed here when the account says the
+        // endpoint does (or the model name derives it); see `drop_past_turn_reasoning`.
+        if matches!(mode, ThinkingMode::Budgeted)
+            && shared::binding_drops_reasoning(self.binding_drop_past_reasoning, &self.model)
+        {
+            shared::drop_past_turn_reasoning(&mut claude_messages);
+        }
 
         let mut body = serde_json::Map::new();
         body.insert("model".to_string(), serde_json::json!(self.model));
@@ -140,11 +162,16 @@ impl AnthropicMessagesProvider {
 
         shared::insert_thinking_fields(
             &mut body,
-            self.thinking,
+            mode,
             self.thinking_budget_tokens,
             self.max_output_tokens,
             None,
         );
+        // Budgeted and off requests send no binding field: the API accepts it only with adaptive
+        // thinking.
+        if matches!(mode, ThinkingMode::Adaptive) {
+            shared::bind_thinking_blocks(&mut body);
+        }
 
         body.insert("stream".to_string(), serde_json::json!(stream));
 
@@ -232,7 +259,11 @@ impl shared::ClaudeBackend for AnthropicMessagesProvider {
         } else {
             request
         };
-        Ok(self.apply_headers(request, declares_deferred))
+        let mut request = self.apply_headers(request, declares_deferred);
+        for (name, value) in &self.headers {
+            request = request.header(name.clone(), value.clone());
+        }
+        Ok(request)
     }
 }
 

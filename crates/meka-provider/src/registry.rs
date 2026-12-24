@@ -12,9 +12,9 @@ pub(crate) struct ProviderBuilder {
     pub(super) base_url: Option<String>,
     pub(super) client_id: Option<String>,
     pub(super) oauth_token_url: Option<String>,
-    /// See `AccountConfig::interleaved_thinking`; read by `anthropic-messages` alone.
+    /// See `AccountConfig::interleaved_thinking`; read by the API-key Messages provider.
     pub(super) interleaved_thinking: bool,
-    /// See `ProfileConfig::cache_control`; read by `anthropic-messages` alone.
+    /// See `ProfileConfig::cache_control`; read by the API-key Messages provider.
     pub(super) cache_control: bool,
     pub(super) token_store: Option<Arc<TokenStore>>,
     /// Account name the credential is stored under; OAuth providers use it to write refreshed
@@ -26,22 +26,22 @@ pub(crate) struct ProviderBuilder {
     pub(super) device_id: String,
     pub(super) effort: Option<String>,
     pub(super) thinking_display: meka_base::config::ThinkingDisplay,
-    /// See `ProfileConfig::deferred_tools`; read by every backend but Chat Completions.
+    /// See `ProfileConfig::deferred_tools`; read by every backend but the Chat Completions wires.
     pub(super) deferred_tools: meka_base::config::DeferredTools,
     pub(super) context_window: Option<u64>,
     pub(super) max_output_tokens: Option<u64>,
     pub(super) max_request_bytes: Option<usize>,
-    /// See `ProfileConfig::encrypted_reasoning`; read by `openai-responses` alone.
+    /// See `ProfileConfig::encrypted_reasoning`; read by the Responses API-key backend.
     pub(super) encrypted_reasoning: bool,
-    /// See `ProfileConfig::reasoning_summary`; read by `openai-responses` alone.
+    /// See `ProfileConfig::reasoning_summary`; read by the Responses API-key backend.
     pub(super) reasoning_summary: bool,
     /// See `ProfileConfig::cyber_access_program`; read by `chatgpt-subscription` alone.
     pub(super) cyber_access_program: Option<String>,
     /// See `ProfileConfig::parameters`, as the body carries them; read by the API-key backends.
     pub(super) parameters: serde_json::Map<String, serde_json::Value>,
-    /// See `AccountConfig::prompt_cache_key`; read by `openai-responses` alone.
+    /// See `AccountConfig::prompt_cache_key`; read by the Responses API-key backend.
     pub(super) prompt_cache_key: bool,
-    /// See `AccountConfig::stream_usage`; read by `openai-chat-completions` alone.
+    /// See `AccountConfig::stream_usage`; read by the Chat Completions API-key backend.
     pub(super) stream_usage: bool,
     /// The longest tool name the endpoint takes; the backend's own when the account states none.
     max_tool_name_bytes: Option<usize>,
@@ -89,8 +89,8 @@ impl ProviderBuilder {
         Self::new(backend, credential, "")
     }
 
-    /// Override the HTTP endpoint. Applies to every provider variant; defaults to the Claude or
-    /// OpenAI production URL.
+    /// Override the HTTP endpoint. Applies to every provider variant; defaults to the backend's
+    /// own production URL.
     pub(crate) fn base_url(mut self, value: Option<String>) -> Self {
         self.base_url = value;
         self

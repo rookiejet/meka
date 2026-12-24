@@ -2248,3 +2248,39 @@ fn a_failed_tool_result_carries_no_is_error_key() {
     assert!(tool_message.get("is_error").is_none(), "{tool_message}");
     assert_eq!(tool_message["content"], "Error: no such file");
 }
+
+/// The generic backend sends what it always sent: no session header, no Meka user agent.
+#[tokio::test]
+async fn a_generic_chat_completions_request_carries_neither_gateway_header() {
+    let (local, head_receiver) = crate::mock_endpoint_capturing_the_head().await;
+    let provider = OpenAiChatCompletionsProvider::from_settings(
+        "test-key".to_string(),
+        crate::ProviderBuilder::new(
+            meka_base::config::Backend::OpenAiChatCompletions,
+            meka_store::AuthCredential::ApiKey("test-key".to_string()),
+            "gpt-5.6-sol".to_string(),
+        )
+        .base_url(Some(format!("http://{local}"))),
+    )
+    .expect("provider");
+    let (sender, _receiver) = mpsc::channel(8);
+    if let Ok(()) = provider
+        .stream(
+            CompletionRequest::new("", &[Message::user("hello")], &[]),
+            sender,
+            CancellationToken::new(),
+        )
+        .await
+    {
+        panic!("a 400 from the endpoint must not read as a completed stream");
+    }
+    let head = head_receiver.await.expect("the mock saw the request");
+    assert!(
+        !head.contains("x-opencode-session"),
+        "a generic backend must not name a session; head:\n{head}"
+    );
+    assert!(
+        !head.contains("user-agent: meka/"),
+        "a generic backend must keep its wire identity; head:\n{head}"
+    );
+}

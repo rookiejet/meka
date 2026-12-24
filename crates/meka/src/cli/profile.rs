@@ -6,8 +6,9 @@ use meka_runtime::installation::{
     Patch,
     account::validate_backend,
     profile::{
-        ParametersChange, ProfileChanges, ProfileTuning, edit_profile, parameter_from_literal,
-        refuse_unsendable_parameters, remove_profile, rename_profile, write_profile,
+        ProfileChanges, ProfileTuning, SubtableChange, edit_profile, parameter_from_literal,
+        refuse_unsendable_headers, refuse_unsendable_parameters, remove_profile, rename_profile,
+        write_profile,
     },
 };
 
@@ -41,6 +42,7 @@ pub(crate) async fn run(
             encrypted_reasoning,
             reasoning_summary,
             cyber_access_program,
+            header,
             parameter,
         } => run_add(
             name,
@@ -62,6 +64,7 @@ pub(crate) async fn run(
                 encrypted_reasoning: *encrypted_reasoning,
                 reasoning_summary: *reasoning_summary,
                 cyber_access_program: cyber_access_program.clone(),
+                headers: header_flags(header)?,
                 parameters: parameter_flags(parameter)?,
             },
         ),
@@ -227,15 +230,17 @@ pub(super) const SETTABLE_PROFILE_KEYS: &[&str] = &[
     "encrypted_reasoning",
     "reasoning_summary",
     "cyber_access_program",
+    "headers",
     "parameters",
 ];
 
 /// [`SETTABLE_PROFILE_KEYS`] as a listing shows them: `parameters` by the spelling that sets a
-/// field of it.
+/// field of it, `headers` by the spelling that sets one entry.
 pub(super) fn settable_profile_keys_listing() -> String {
     SETTABLE_PROFILE_KEYS
         .iter()
         .map(|key| match *key {
+            "headers" => "headers.<name>",
             "parameters" => "parameters.<field>",
             key => key,
         })
@@ -274,8 +279,16 @@ fn parse_profile_change(key: &str, value: Option<&str>) -> anyhow::Result<Profil
         })
     };
     let mut changes = ProfileChanges::default();
+    if let Some(name) = key.strip_prefix("headers.") {
+        if name.is_empty() {
+            anyhow::bail!("`headers.` needs a header name");
+        }
+        changes.headers =
+            SubtableChange::Field(name.to_string(), value.map(toml_edit::Value::from));
+        return Ok(changes);
+    }
     if let Some(field) = key.strip_prefix("parameters.") {
-        changes.parameters = ParametersChange::Field(
+        changes.parameters = SubtableChange::Field(
             parameter_field(field)?.to_string(),
             value
                 .map(|value| parameter_from_literal(field, value))
@@ -285,13 +298,19 @@ fn parse_profile_change(key: &str, value: Option<&str>) -> anyhow::Result<Profil
     }
     match key {
         "model" => changes.model = patch(value, |value| Ok(value.to_string()))?,
+        "headers" => {
+            if value.is_some() {
+                anyhow::bail!("`headers` is set one name at a time, as `headers.<name> <value>`");
+            }
+            changes.headers = SubtableChange::Remove;
+        }
         "parameters" => {
             if value.is_some() {
                 anyhow::bail!(
                     "`parameters` is set one field at a time, as `parameters.<field> <value>`"
                 );
             }
-            changes.parameters = ParametersChange::Remove;
+            changes.parameters = SubtableChange::Remove;
         }
         "fallbacks" => {
             changes.fallbacks = patch(value, |value| {
@@ -359,6 +378,21 @@ fn parameter_field(field: &str) -> anyhow::Result<&str> {
     Ok(field)
 }
 
+/// The `--header NAME=VALUE` flags of `profile add` and `account add`, each value a header value
+/// as typed, an empty one included: `--header trace=` is sent empty rather than dropped.
+pub(super) fn header_flags(flags: &[String]) -> anyhow::Result<Vec<(String, String)>> {
+    flags
+        .iter()
+        .map(|flag| {
+            let Some((name, value)) = flag.split_once('=').filter(|(name, _)| !name.is_empty())
+            else {
+                anyhow::bail!("`--header` takes NAME=VALUE (no `=` found)");
+            };
+            Ok((name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
 /// The `--parameter FIELD=VALUE` flags of `profile add`, each value a TOML literal.
 fn parameter_flags(flags: &[String]) -> anyhow::Result<Vec<(String, toml_edit::Value)>> {
     flags
@@ -368,7 +402,7 @@ fn parameter_flags(flags: &[String]) -> anyhow::Result<Vec<(String, toml_edit::V
                 .split_once('=')
                 .filter(|(field, _)| !field.trim().is_empty())
             else {
-                anyhow::bail!("`--parameter` takes FIELD=VALUE, got '{flag}'");
+                anyhow::bail!("`--parameter` takes FIELD=VALUE (no `=` found)");
             };
             let field = parameter_field(field.trim())?;
             Ok((field.to_string(), parameter_from_literal(field, value)?))
@@ -412,7 +446,10 @@ fn unsettable_key_refusal(key: &str) -> anyhow::Error {
 /// the same words as `set modle x`. Checking it inside the value branch instead would leave
 /// `--unset` to accept any spelling and report success, having changed nothing.
 fn ensure_settable_key(key: &str) -> anyhow::Result<()> {
-    if SETTABLE_PROFILE_KEYS.contains(&key) || key.starts_with("parameters.") {
+    if SETTABLE_PROFILE_KEYS.contains(&key)
+        || key.starts_with("headers.")
+        || key.starts_with("parameters.")
+    {
         return Ok(());
     }
     Err(unsettable_key_refusal(key))
@@ -436,7 +473,12 @@ fn run_set(
         ),
     };
     edit_profile(name, &parse_profile_change(key, value)?, false, directories)?;
+    // A header value may hold a secret, so its `set` names the key alone, where another
+    // setting's names the value it took.
     match value {
+        Some(_) if key == "headers" || key.starts_with("headers.") => {
+            tracing::info!("set {key} on profile '{name}'")
+        }
         Some(value) => tracing::info!("set {key} = {value} on profile '{name}'"),
         None => tracing::info!("cleared {key} on profile '{name}'"),
     }
@@ -607,10 +649,11 @@ fn budget_is_worth_asking_about(thinking: Option<meka_base::config::ThinkingMode
     thinking == Some(meka_base::config::ThinkingMode::Budgeted)
 }
 
-/// The `profile add` flag that states `key`: its own name, singular for the two that repeat.
+/// The `profile add` flag that states `key`: its own name, singular for the three that repeat.
 fn add_flag(key: &str) -> String {
     match key {
         "fallbacks" => "--fallback".to_string(),
+        "headers" => "--header".to_string(),
         "parameters" => "--parameter".to_string(),
         key => format!("--{}", key.replace('_', "-")),
     }
@@ -655,9 +698,11 @@ fn resolve_tuning(
             inert.join(", ")
         );
     }
-    // A field the backend writes itself, or a value no request can carry, refused before the
-    // prompts too, in the words the write would use.
+    // A name Meka writes itself, a field the backend writes itself, or a value no request can
+    // carry, refused before the prompts too, in the words the write would use.
     refuse_unsendable_parameters(backend, &flags.parameters)
+        .map_err(|error| anyhow::anyhow!("profile '{profile_name}': {error}"))?;
+    refuse_unsendable_headers(backend, &flags.headers)
         .map_err(|error| anyhow::anyhow!("profile '{profile_name}': {error}"))?;
     let complete = flags.context_window.is_some()
         && flags.effort.is_some()
@@ -751,6 +796,7 @@ fn resolve_tuning(
         encrypted_reasoning: flags.encrypted_reasoning,
         reasoning_summary: flags.reasoning_summary,
         cyber_access_program: flags.cyber_access_program,
+        headers: flags.headers,
         parameters: flags.parameters,
     })
 }

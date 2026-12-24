@@ -1,6 +1,6 @@
 # Providers overview
 
-A backend is how Meka reaches an LLM inference service. Meka ships with five, each selectable as an account's `backend`:
+A backend is how Meka reaches an LLM inference service. Meka ships with five drivers, each selectable as an account's `backend`:
 
 | Backend | Protocol | Endpoint | Auth |
 |---------|----------|----------|------|
@@ -10,9 +10,7 @@ A backend is how Meka reaches an LLM inference service. Meka ships with five, ea
 | [`openai-responses`](./openai-responses.md) | OpenAI Responses | `{base}/responses` | API key |
 | [`chatgpt-subscription`](./chatgpt-subscription.md) | OpenAI Responses | `chatgpt.com/backend-api/codex/responses` | ChatGPT subscription |
 
-**A backend names the wire protocol, not a vendor.** That is deliberate, and it cuts both ways. One vendor can serve several protocols: OpenAI publishes Chat Completions *and* Responses, and they are different request shapes, not options on one. One protocol is served by many vendors: `/v1/messages` is implemented by Anthropic, Amazon Bedrock, Databricks, LiteLLM and Ollama, so calling it "the Claude API" would misname it the moment you point it elsewhere.
-
-The two subscription backends are the exception, and carry a vendor name instead. What you pick there is a billing relationship; the endpoint and the client shape come with it and are not yours to choose.
+A backend names the wire protocol, not a vendor, with one exception: a product whose endpoint and client shape are fixed is named for the product, because what you pick there is a billing relationship rather than a protocol. OpenAI publishes Chat Completions *and* Responses, and they are different request shapes, not options on one. One protocol is served by many vendors: `/v1/messages` is implemented by Anthropic, Amazon Bedrock, Databricks, LiteLLM and Ollama, so calling it "the Claude API" would misname it the moment you point it elsewhere.
 
 Synthetic is the clearest case for why this matters. One vendor, two protocols, two base URLs:
 

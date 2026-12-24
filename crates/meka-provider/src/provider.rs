@@ -4,8 +4,8 @@
 //! A backend is named for the wire protocol it speaks, not for a vendor or an auth method, because
 //! neither of those identifies the request shape: one vendor serves several protocols (OpenAI has
 //! both Chat Completions and Responses) and one protocol is served by many vendors (`/v1/messages`
-//! by Anthropic, LiteLLM, Databricks, Ollama, …). The two subscription backends carry a vendor name
-//! instead, because what they select is a billing relationship whose endpoint and client shape come
+//! by Anthropic, LiteLLM, Databricks, Ollama, …). A product backend carries the product's name
+//! instead, because what it selects is a billing relationship whose endpoint and client shape come
 //! with it.
 
 // A test panics on failure by design, so the workspace's `[workspace.lints.clippy]` panic lints
@@ -550,9 +550,9 @@ pub trait Provider: Send + Sync {
     ) -> Result<()>;
 
     /// Fetch the account's current rate-limit usage (session / weekly windows and reset times).
-    /// Returns `Ok(None)` for a backend with no per-account usage endpoint, which is every API-key
-    /// backend; the subscription backends override this. Errors propagate so the caller can surface
-    /// a refresh failure rather than silently showing nothing.
+    /// Returns `Ok(None)` for a backend with no per-account usage endpoint; the subscription
+    /// backends override this. Errors propagate so the caller can surface a refresh failure
+    /// rather than silently showing nothing.
     async fn fetch_usage(&self) -> Result<Option<AccountUsage>> {
         Ok(None)
     }

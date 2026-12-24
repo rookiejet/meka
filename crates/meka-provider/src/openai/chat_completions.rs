@@ -518,6 +518,7 @@ impl Provider for OpenAiChatCompletionsProvider {
             system_prompt,
             messages,
             tools,
+            attribution,
             ..
         } = request;
         let (body_json, redaction_notice) =
@@ -578,6 +579,7 @@ impl Provider for OpenAiChatCompletionsProvider {
             system_prompt,
             messages,
             tools,
+            attribution,
             ..
         } = request;
         let (body_json, redaction_notice) =

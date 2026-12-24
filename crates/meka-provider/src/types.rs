@@ -95,9 +95,116 @@ pub(crate) fn assert_writes_its_reserved_fields(
         assert_eq!(fields.get(field), Some(value), "{backend} sends `{field}`");
     }
 }
-/// Pay-as-you-go / extra-usage (overage credits) state. Normalized from Anthropic's `extra_usage` +
-/// `spend` blocks and Codex's `credits` + `spend_control` blocks; every numeric field is optional
-/// because the two providers report different subsets.
+/// The headers each builder test sends beside Meka's own. `accept` is among them on purpose: the
+/// transport sends `accept: */*` when a request carries none and steps aside when it does, so a
+/// builder that writes its own `accept` and a caller's entry both are seen to go out.
+#[cfg(test)]
+pub(crate) fn headers_for_test() -> reqwest::header::HeaderMap {
+    [
+        (
+            reqwest::header::HeaderName::from_static("x-test-ride"),
+            reqwest::header::HeaderValue::from_static("1"),
+        ),
+        (
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/x-probe"),
+        ),
+    ]
+    .into_iter()
+    .collect()
+}
+/// A mock endpoint that captures the head of the one request it receives, lowercased, and refuses
+/// it with a 400: the request is the point of the tests that use it, not an answer.
+#[cfg(test)]
+pub(crate) async fn mock_endpoint_capturing_the_head()
+-> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+    mock_endpoint_answering(
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await
+}
+
+/// A mock endpoint that answers `response` and captures the head of the one request it receives,
+/// lowercased. Shared by the driver tests that assert what a request carries.
+#[cfg(test)]
+pub(crate) async fn mock_endpoint_answering(
+    response: &'static str,
+) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a mock endpoint");
+    let local = listener.local_addr().expect("local addr");
+    let (head_sender, head_receiver) = tokio::sync::oneshot::channel::<String>();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buffer = Vec::with_capacity(4096);
+        loop {
+            let mut chunk = [0u8; 2048];
+            let read = match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            buffer.extend_from_slice(&chunk[..read]);
+            if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let end = buffer
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap_or(buffer.len());
+        let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+        if socket.write_all(response.as_bytes()).await.is_err() {
+            return;
+        }
+        if socket.shutdown().await.is_err() {
+            return;
+        }
+        if head_sender.send(head).is_err() {
+            tracing::debug!("the test dropped its receiver before the head arrived");
+        }
+    });
+    (local, head_receiver)
+}
+/// Assert that the request head a mock endpoint captured, built with every switch on and
+/// [`headers_for_test`], carries exactly the header
+/// lines `backend` reserves plus the test's own, and nothing else. Counted as lines rather than
+/// as names, because a name both a caller and the builder write goes out twice: `header` adds its
+/// value beside one already there, which is why a name Meka writes is refused at the door.
+#[cfg(test)]
+pub(crate) fn assert_writes_its_reserved_headers(backend: meka_base::config::Backend, head: &str) {
+    // `host` and `content-length` are the transport's own, written as the request goes out; no
+    // builder holds them, so the list under test carries them as what may appear and this takes
+    // them off both sides.
+    const TRANSPORT: [&str; 2] = ["content-length", "host"];
+    let mut written: Vec<&str> = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, _)| name.trim())
+        .filter(|name| !TRANSPORT.contains(name))
+        .collect();
+    let mut expected: Vec<&str> = backend
+        .reserved_request_headers()
+        .iter()
+        .copied()
+        .filter(|name| !TRANSPORT.contains(name))
+        .collect();
+    let custom = headers_for_test();
+    expected.extend(custom.keys().map(|name| name.as_str()));
+    written.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(
+        written, expected,
+        "{backend} reserves the headers its builder writes; head:\n{head}"
+    );
+}
+/// Pay-as-you-go / extra-usage (overage credits) state. Normalized from Anthropic's `extra_usage`
+/// +/// Pay-as-you-go / extra-usage (overage credits) state. Normalized from Anthropic's
+/// `extra_usage` + `spend` blocks and Codex's `credits` + `spend_control` blocks; every numeric
+/// field is optional because the two providers report different subsets.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExtraUsage {
     /// Whether extra usage / pay-as-you-go is enabled on the account.

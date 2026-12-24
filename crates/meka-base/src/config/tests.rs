@@ -1008,8 +1008,9 @@ fn load_warns_about_each_stated_key_the_backend_never_sends() {
     assert!(!logged.contains("profile 'blank'"), "{logged}");
 }
 
-/// Unset, the key takes the endpoint's answer: native where the endpoint is fixed or official,
-/// append behind a `base_url`, and Chat Completions never reads it at all.
+/// Unset, the key takes the endpoint's answer: native where the endpoint is known to honor it
+/// (a fixed product or the official API-key endpoint), append behind a `base_url` or at a
+/// gateway whose answer is not known, and Chat Completions never reads it at all.
 #[test]
 fn deferred_tools_defaults_to_native_on_an_official_endpoint_only() {
     use Backend::*;
@@ -1034,7 +1035,7 @@ fn deferred_tools_defaults_to_native_on_an_official_endpoint_only() {
     for backend in Backend::ALL {
         assert_eq!(
             backend.reads_profile_key("deferred_tools"),
-            backend != OpenAiChatCompletions,
+            !matches!(backend, OpenAiChatCompletions),
             "{backend}"
         );
     }
@@ -1112,13 +1113,28 @@ fn prompt_padding_reads_its_words_and_refuses_a_boolean() {
     }
 }
 
-/// The breakpoint key is `anthropic-messages`'s alone, which is what the two CLI write doors
-/// and the load-time check all ask.
+/// The breakpoint key is read by the backend whose provider places the breakpoint at request
+/// time (`anthropic-messages`); `claude-subscription`'s is pinned by its captured wire. The two
+/// CLI write doors and the load-time check all ask.
 #[test]
-fn only_the_messages_backend_reads_the_cache_control_key() {
+fn the_cache_control_key_is_read_wherever_the_breakpoint_may_move() {
     for backend in Backend::ALL {
         assert_eq!(
             backend.reads_profile_key("cache_control"),
+            matches!(backend, Backend::AnthropicMessages),
+            "{backend}"
+        );
+    }
+}
+
+/// The account key is read by the backend whose provider sends the interleaved-thinking beta
+/// when the flag says the endpoint takes it: the API-key Messages provider.
+/// `claude-subscription` pins its own answer to the captured wire.
+#[test]
+fn the_interleaved_thinking_key_is_read_by_the_messages_providers() {
+    for backend in Backend::ALL {
+        assert_eq!(
+            backend.reads_account_key("interleaved_thinking"),
             matches!(backend, Backend::AnthropicMessages),
             "{backend}"
         );
