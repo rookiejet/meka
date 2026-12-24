@@ -1141,10 +1141,11 @@ fn prompt_padding_reads_its_words_and_refuses_a_boolean() {
     }
 }
 
-/// The breakpoint key is `anthropic-messages`'s alone, which is what the two CLI write doors
-/// and the load-time check all ask.
+/// The breakpoint key is read by the backend whose provider places the breakpoint at request
+/// time (`anthropic-messages`); `claude-subscription`'s is pinned by its captured wire. The two
+/// CLI write doors and the load-time check all ask.
 #[test]
-fn only_the_messages_backend_reads_the_cache_control_key() {
+fn the_cache_control_key_is_read_wherever_the_breakpoint_may_move() {
     for backend in Backend::ALL {
         assert_eq!(
             backend.reads_profile_key("cache_control"),
@@ -1245,6 +1246,20 @@ fn the_google_ai_subscription_backend_reads_a_subscription_s_keys_alone() {
     assert_eq!(Backend::ALL.get(4), Some(&backend));
     assert!(Backend::ALL.is_sorted_by_key(|backend| backend.name()));
     assert!(Backend::ALL.is_sorted());
+}
+
+/// The account key is read by the backend whose provider sends the interleaved-thinking beta
+/// when the flag says the endpoint takes it: the API-key Messages provider.
+/// `claude-subscription` pins its own answer to the captured wire.
+#[test]
+fn the_interleaved_thinking_key_is_read_by_the_messages_providers() {
+    for backend in Backend::ALL {
+        assert_eq!(
+            backend.reads_account_key("interleaved_thinking"),
+            matches!(backend, Backend::AnthropicMessages),
+            "{backend}"
+        );
+    }
 }
 
 /// A config that does not parse must stop Meka, not be swapped for defaults: one mistyped key

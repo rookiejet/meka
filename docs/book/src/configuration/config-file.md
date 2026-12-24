@@ -135,8 +135,8 @@ The driver the account uses (required).
 | `google-ai-subscription` | Google `generateContent`, against Cloud Code | Google AI subscription OAuth |
 
 An API-key backend is named for the protocol it speaks, because `base_url` decides the endpoint and
-the same protocol is served by many vendors. A subscription backend is named for the product,
-because the endpoint is fixed and what the account holds is a billing relationship. See [Providers
+the same protocol is served by many vendors. A product backend is named for the product, because
+the endpoint is fixed and what the account holds is a billing relationship. See [Providers
 overview](../providers/overview.md) for which servers implement which protocol.
 
 ### `base_url`

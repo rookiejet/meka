@@ -213,9 +213,10 @@ fn a_claude_base_url_is_normalized_at_construction() {
 }
 
 /// Whether the endpoint takes the beta is the account's to say: withheld, thinking stays on
-/// and the header stays home; unset, the direct API's answer is sent.
+/// and the interleaved beta header stays home; unset, the direct API's answer is sent. The
+/// binding beta still goes out under adaptive thinking, which is what its field needs.
 #[test]
-fn an_account_that_withholds_the_beta_sends_no_beta_header() {
+fn withholding_betas_still_sends_the_binding_beta_under_adaptive_thinking() {
     let build = |interleaved_thinking: bool| {
         AnthropicMessagesProvider::from_settings(
             "test-key".to_string(),
@@ -229,16 +230,116 @@ fn an_account_that_withholds_the_beta_sends_no_beta_header() {
         )
         .expect("provider")
     };
-    assert_eq!(build(false).compute_betas(false), None);
+    // Adaptive thinking still carries the binding beta its `block_binding` field needs.
+    assert_eq!(
+        build(false).compute_betas(false).as_deref(),
+        Some("thinking-binding-controls-2026-08-01")
+    );
     // The deferred-tools beta rides only on a request that declares one, whatever the
     // account says about thinking.
     assert_eq!(
         build(false).compute_betas(true).as_deref(),
-        Some("advanced-tool-use-2025-11-20")
+        Some("advanced-tool-use-2025-11-20,thinking-binding-controls-2026-08-01")
     );
     assert_eq!(
         build(true).compute_betas(false).as_deref(),
-        Some("interleaved-thinking-2025-05-14")
+        Some("interleaved-thinking-2025-05-14,thinking-binding-controls-2026-08-01")
+    );
+}
+
+/// A replayed thinking block whose prefix moved is dropped by the API, not fatal, but only
+/// when the request asks for it, and only under adaptive thinking, where the setting works.
+/// Budgeted and off requests keep the body they had.
+#[test]
+fn adaptive_thinking_asks_the_api_to_drop_a_stale_block() {
+    let build = |mode: ThinkingMode| {
+        AnthropicMessagesProvider::from_settings(
+            "test-key".to_string(),
+            crate::ProviderBuilder::new(
+                meka_base::config::Backend::AnthropicMessages,
+                meka_store::AuthCredential::ApiKey("test-key".to_string()),
+                "claude-opus-5-5".to_string(),
+            )
+            .thinking(mode, 10000),
+        )
+        .expect("provider")
+    };
+    let binding = |mode: ThinkingMode| {
+        build(mode).build_request_body("be nice", &[], &[], false)["thinking"]
+            .get("block_binding")
+            .cloned()
+    };
+    assert_eq!(
+        binding(ThinkingMode::Adaptive),
+        Some(serde_json::json!({ "prefix_mismatch_behavior": "drop_block" }))
+    );
+    assert_eq!(binding(ThinkingMode::Budgeted), None);
+    assert_eq!(binding(ThinkingMode::Off), None);
+}
+
+/// Budgeted thinking on Sonnet 5.5 cannot ask for the binding, so by default the past turn's
+/// reasoning is removed from the body instead. The same history under budgeted Opus 5.5 keeps
+/// it, and the account's `binding_drop_past_reasoning` overrides the name-derived answer either
+/// way: `false` on Sonnet 5.5 keeps the reasoning, `true` on Opus 5.5 drops it.
+#[test]
+fn budgeted_sonnet_5_5_drops_past_turn_reasoning_from_the_body_unless_the_account_says_otherwise() {
+    use meka_base::conversation::{ContentBlock, OpaqueReasoning, ReasoningPart, Role};
+
+    let history = vec![
+        Message::user("first"),
+        Message {
+            role: Role::Assistant,
+            provider_fields: None,
+            content: vec![
+                ContentBlock::Thinking {
+                    parts: vec![ReasoningPart::reasoning("old")],
+                    opaque: Some(OpaqueReasoning::Signed {
+                        signature: "sig".to_string(),
+                    }),
+                    provider_fields: None,
+                },
+                ContentBlock::Text {
+                    text: "answer".to_string(),
+                    provider_fields: None,
+                },
+            ],
+        },
+        Message::user("second"),
+    ];
+    let body_for = |model: &str, stated: Option<bool>| {
+        AnthropicMessagesProvider::from_settings(
+            "test-key".to_string(),
+            crate::ProviderBuilder::new(
+                meka_base::config::Backend::AnthropicMessages,
+                meka_store::AuthCredential::ApiKey("test-key".to_string()),
+                model.to_string(),
+            )
+            .thinking(ThinkingMode::Budgeted, 10000)
+            .binding_drop_past_reasoning(stated),
+        )
+        .expect("provider")
+        .build_request_body("be nice", &history, &[], false)
+    };
+
+    let stripped = body_for("claude-sonnet-5-5", None);
+    assert_eq!(
+        stripped["messages"][1]["content"],
+        serde_json::json!([{ "type": "text", "text": "answer" }])
+    );
+    assert_eq!(stripped["thinking"]["type"], "enabled");
+    assert!(stripped["thinking"].get("block_binding").is_none());
+
+    let kept = body_for("claude-opus-5-5", None);
+    assert_eq!(kept["messages"][1]["content"][0]["type"], "thinking");
+
+    // The account's answer is its endpoint's fact and overrides the name-derived default.
+    let kept_anyway = body_for("claude-sonnet-5-5", Some(false));
+    assert_eq!(kept_anyway["messages"][1]["content"][0]["type"], "thinking");
+
+    let dropped_anyway = body_for("claude-opus-5-5", Some(true));
+    assert_eq!(
+        dropped_anyway["messages"][1]["content"],
+        serde_json::json!([{ "type": "text", "text": "answer" }])
     );
 }
 
@@ -642,4 +743,79 @@ async fn a_successful_answer_is_the_main_thread_s_last_and_a_refusal_is_not() {
     );
     let refused = main_thread_after("400 Bad Request").await;
     assert_eq!(*meka_base::sync::lock(&refused.last), None);
+}
+
+/// The generic backend sends what it always sent.
+#[tokio::test]
+async fn a_generic_messages_request_carries_no_session_header() {
+    let (local, head_receiver) = crate::mock_endpoint_capturing_the_head().await;
+    let provider = AnthropicMessagesProvider::from_settings(
+        "test-key".to_string(),
+        crate::ProviderBuilder::new(
+            meka_base::config::Backend::AnthropicMessages,
+            meka_store::AuthCredential::ApiKey("test-key".to_string()),
+            "claude-opus-5".to_string(),
+        )
+        .base_url(Some(format!("http://{local}"))),
+    )
+    .expect("provider");
+    if provider
+        .complete(
+            CompletionRequest::new("", &[Message::user("hello")], &[]),
+            CancellationToken::new(),
+        )
+        .await
+        .is_ok()
+    {
+        panic!("a 400 from the endpoint must not read as a completed completion");
+    }
+    let head = head_receiver.await.expect("the mock saw the request");
+    assert!(
+        !head.contains("x-opencode-session"),
+        "a generic backend must not name a session; head:\n{head}"
+    );
+    assert!(
+        !head.contains("user-agent: meka/"),
+        "a generic backend must keep its wire identity; head:\n{head}"
+    );
+}
+/// The headers this builder writes are exactly the names a profile's or account's `headers`
+/// may not take, minus the two the transport writes; the account's and the profile's ride
+/// beside them.
+#[tokio::test]
+async fn the_reserved_headers_are_what_the_builder_writes() {
+    for backend in [meka_base::config::Backend::AnthropicMessages] {
+        let (local, head_receiver) = crate::mock_endpoint_capturing_the_head().await;
+        let builder = crate::ProviderBuilder::new(
+            backend,
+            meka_store::AuthCredential::ApiKey("test-key".to_string()),
+            "claude-opus-5-5".to_string(),
+        )
+        .base_url(Some(format!("http://{local}")))
+        .thinking(ThinkingMode::Budgeted, 10_000)
+        .effort(Some("high".to_string()))
+        .max_output_tokens(Some(64_000))
+        .headers(crate::headers_for_test());
+        let provider = AnthropicMessagesProvider::from_settings("test-key".to_string(), builder)
+            .expect("build test provider");
+        let (sender, _receiver) = mpsc::channel(8);
+        if provider
+            .stream(
+                CompletionRequest::new("", &[Message::user("hello")], &[]).attributed(
+                    crate::Attribution {
+                        session_id: Some(uuid::Uuid::new_v4()),
+                        ..Default::default()
+                    },
+                ),
+                sender,
+                CancellationToken::new(),
+            )
+            .await
+            .is_ok()
+        {
+            panic!("a 400 from the endpoint must not read as a completed stream");
+        }
+        let head = head_receiver.await.expect("the mock saw the request");
+        crate::assert_writes_its_reserved_headers(backend, &head);
+    }
 }

@@ -632,9 +632,9 @@ pub trait Provider: Send + Sync {
     ) -> Result<()>;
 
     /// Fetch the account's current rate-limit usage (session / weekly windows and reset times).
-    /// Returns `Ok(None)` for a backend with no per-account usage endpoint, which is every API-key
-    /// backend; the subscription backends override this. Errors propagate so the caller can surface
-    /// a refresh failure rather than silently showing nothing.
+    /// Returns `Ok(None)` for a backend with no per-account usage endpoint; the subscription
+    /// backends override this. Errors propagate so the caller can surface a refresh failure
+    /// rather than silently showing nothing.
     async fn fetch_usage(&self) -> Result<Option<AccountUsage>> {
         Ok(None)
     }
