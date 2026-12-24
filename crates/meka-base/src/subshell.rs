@@ -1772,6 +1772,7 @@ pub fn distribution_name_is_valid(distribution: &str) -> Result<()> {
         "invalid WSL distribution name: {distribution:?}"
     );
     Ok(())
+}
 
 /// The operator's per-invocation guest grants. No native Windows path participates in this scope.
 #[cfg(windows)]

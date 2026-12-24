@@ -2738,6 +2738,88 @@ async fn a_write_preserves_the_modes_of_the_file_it_replaces() {
     );
 }
 
+/// The guest-native write route resolves a canonical UNC target to the workspace grant it lives
+/// under and the components beneath it, in guest spelling: a file in another distribution or
+/// under no grant names no destination, and a non-WSL path names none. Grants are disjoint —
+/// no grant beneath another — so the one grant a file lives under is the only one it can name.
+#[cfg(windows)]
+#[test]
+fn a_guest_publish_destination_resolves_beneath_its_grant() {
+    use std::path::Path;
+
+    let directories = meka_base::paths::Directories::new(None, None);
+    let grant = |spelling: &str| {
+        meka_base::paths::WslDirectory::from_run_directory(Path::new(spelling))
+            .expect("classify")
+            .expect("a WSL spelling")
+    };
+    let target = Arc::new(
+        meka_base::subshell::Target::from_grants(
+            "test-guest",
+            meka_base::subshell::DEFAULT_RUNNER,
+            &[
+                grant(r"\\wsl.localhost\test-guest\home\project"),
+                grant(r"\\wsl.localhost\test-guest\home\other"),
+            ],
+            &[],
+            &[],
+            &directories,
+        )
+        .expect("a target"),
+    );
+
+    // Deep beneath its grant, with the file's own components beneath it.
+    let resolved = guest_publish_destination(
+        &target,
+        Path::new(r"\\wsl.localhost\test-guest\home\project\nested\bin\run.sh"),
+    );
+    assert_eq!(
+        resolved,
+        Some(("/home/project".to_owned(), vec![
+            "nested".to_owned(),
+            "bin".to_owned(),
+            "run.sh".to_owned()
+        ]))
+    );
+    // Directly beneath the other grant.
+    let resolved = guest_publish_destination(
+        &target,
+        Path::new(r"\\wsl.localhost\test-guest\home\other\notes.txt"),
+    );
+    assert_eq!(
+        resolved,
+        Some(("/home/other".to_owned(), vec!["notes.txt".to_owned()]))
+    );
+    // Another distribution, no grant beneath, and a native path name no destination: those
+    // writes stay local, exactly as they were before the route existed.
+    assert_eq!(
+        guest_publish_destination(
+            &target,
+            Path::new(r"\\wsl.localhost\other-guest\home\project\notes.txt"),
+        ),
+        None
+    );
+    assert_eq!(
+        guest_publish_destination(
+            &target,
+            Path::new(r"\\wsl.localhost\test-guest\home\elsewhere\notes.txt"),
+        ),
+        None
+    );
+    assert_eq!(
+        guest_publish_destination(&target, Path::new(r"D:\src\notes.txt")),
+        None
+    );
+    // The grant itself is a directory, never a publish destination.
+    assert_eq!(
+        guest_publish_destination(
+            &target,
+            Path::new(r"\\wsl.localhost\test-guest\home\project"),
+        ),
+        None
+    );
+}
+
 /// Creating a file has nothing to lose, so the guard must not demand a prior read.
 #[tokio::test]
 async fn writing_a_new_file_needs_no_prior_read() {

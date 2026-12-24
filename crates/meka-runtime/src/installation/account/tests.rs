@@ -1286,10 +1286,17 @@ fn each_subscription_backend_gets_its_own_vendors_login() {
         credential_kind(config::Backend::OpenAiResponses),
         CredentialKind::ApiKey
     );
-    assert_eq!(
-        credential_kind(config::Backend::GeminiInteractions),
-        CredentialKind::ApiKey
-    );
+    for backend in [
+        config::Backend::AnthropicMessages,
+        config::Backend::OpenAiChatCompletions,
+        config::Backend::GeminiInteractions,
+    ] {
+        assert_eq!(
+            credential_kind(backend),
+            CredentialKind::ApiKey,
+            "{backend}"
+        );
+    }
 }
 
 /// The same as the Claude test below, for the other subscription backend.

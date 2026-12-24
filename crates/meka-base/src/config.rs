@@ -27,11 +27,11 @@ pub use profile::PROFILE_KEY_ORDER;
 pub(crate) use profile::refuse_unrunnable_profiles;
 pub use profile::{
     ANTHROPIC_MAX_REQUEST_BYTES, AccountConfig, Backend, DEFAULT_CONTEXT_WINDOW, ProfileCatalog,
-    ProfileConfig, ProfileRefusal, ProfileRequest, ProfileSettings, account_for, chain_may_bill,
-    default_profile_on_disk, expand_assembled_headers, expand_request_headers,
-    refuse_an_unrunnable_profile, request_headers, request_parameters, require_model,
-    require_profile, resolve_device_id, resolve_profile, select_profile, sort_account_keys,
-    sort_profile_keys, stated_text, validate_max_output_tokens,
+    ProfileConfig, ProfileRefusal, ProfileRequest, ProfileSettings, SESSION_ID_VARIABLE,
+    account_for, chain_may_bill, default_profile_on_disk, expand_assembled_headers,
+    expand_request_headers, expand_session_headers, refuse_an_unrunnable_profile, request_headers,
+    request_parameters, require_model, require_profile, resolve_device_id, resolve_profile,
+    select_profile, sort_account_keys, sort_profile_keys, stated_text, validate_max_output_tokens,
 };
 
 pub use self::{mcp::*, serve::*};
@@ -1732,6 +1732,8 @@ impl Backend {
             // A `google-ai-subscription` model id carries its tier (`gemini-4-neon-high`), so that
             // backend has no field for one.
             "effort" => !matches!(self, Self::GoogleAiSubscription),
+            // Chat Completions has no declaration to make, whatever endpoint speaks it.
+            "deferred_tools" => !matches!(self, Self::OpenAiChatCompletions),
             // Not the subscriptions: their request copies an official client's, against an
             // endpoint that cannot vary.
             "parameters" | "headers" => !self.is_subscription(),
@@ -2952,7 +2954,22 @@ pub struct Expansion {
 /// in production). The one grammar for every string `config.toml` expands, an MCP server's fields
 /// and `[serve]`'s tokens and URLs alike; what a caller does about a miss or a malformed reference
 /// is its own policy.
-pub fn expand_env_vars<F>(input: &str, mut lookup: F) -> Expansion
+pub fn expand_env_vars<F>(input: &str, lookup: F) -> Expansion
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    expand_env_vars_preserving(input, lookup, &[])
+}
+
+/// [`expand_env_vars`] with the names in `preserved` left as written, default and all, and never
+/// reported missing: the reference belongs to a later expansion, as `${session-id}` in a request
+/// header belongs to the request that carries it. A malformed preserved
+/// reference is still reported malformed, since the grammar has no reading of it at any stage.
+pub(crate) fn expand_env_vars_preserving<F>(
+    input: &str,
+    mut lookup: F,
+    preserved: &[&str],
+) -> Expansion
 where
     F: FnMut(&str) -> Option<String>,
 {
@@ -3000,6 +3017,8 @@ where
         // `}` and expand to the literal inner reference with nothing reported missing.
         if var_name.is_empty() || default.is_some_and(|def| def.contains("${")) {
             expansion.malformed.push(reference.to_string());
+            expansion.text.push_str(reference);
+        } else if preserved.contains(&var_name) {
             expansion.text.push_str(reference);
         } else {
             match lookup(var_name) {
@@ -5213,7 +5232,8 @@ impl DeferredTools {
         }
     }
 
-    /// What an unset key means for `backend`, given whether the account names a `base_url`.
+    /// What an unset key means for `backend`, given whether the account names a `base_url`:
+    /// every endpoint Meka cannot vouch for errs toward `append`.
     pub(crate) const fn default_for(backend: Backend, has_base_url: bool) -> Self {
         match backend {
             Backend::ClaudeSubscription | Backend::ChatGptSubscription => Self::Native,

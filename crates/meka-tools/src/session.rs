@@ -537,6 +537,10 @@ impl SessionCells {
     pub fn site(&self) -> ToolSite {
         ToolSite {
             permission: self.permission.clone(),
+            #[cfg(windows)]
+            wsl: self.wsl.clone(),
+            #[cfg(windows)]
+            native_wsl: self.native_wsl.clone(),
             cwd: self.cwd.clone(),
             roots: self.roots.clone(),
             read_only_roots: self.read_only_roots.clone(),
@@ -557,6 +561,16 @@ impl SessionCells {
 #[derive(Clone)]
 pub struct ToolSite {
     pub(crate) permission: meka_base::permission::SharedPermission,
+    /// The managed WSL target this session may reach now, the same live cell the shell tools
+    /// read: the file tools' guest-native write route asks it per call, so a working-directory
+    /// move's republished target reaches them without a registry rebuild.
+    #[cfg(windows)]
+    pub(crate) wsl: SharedManagedWsl,
+    /// The native WSL target beside it, the same live cell: a session on the native `wsl`
+    /// shell holds this one instead of a managed target, and its file writes publish through
+    /// it under the session's confinement.
+    #[cfg(windows)]
+    pub(crate) native_wsl: SharedManagedWsl,
     pub(crate) cwd: meka_base::workspace::SharedCwd,
     pub(crate) roots: meka_base::workspace::SharedRoots,
     /// See [`SessionCells::read_only_roots`].
@@ -584,6 +598,10 @@ impl ToolSite {
     ) -> Self {
         Self {
             permission,
+            #[cfg(windows)]
+            wsl: SharedManagedWsl::default(),
+            #[cfg(windows)]
+            native_wsl: SharedManagedWsl::default(),
             cwd,
             roots: meka_base::workspace::SharedRoots::default(),
             read_only_roots: meka_base::workspace::SharedRoots::default(),

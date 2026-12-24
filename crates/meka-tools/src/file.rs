@@ -984,19 +984,274 @@ async fn read_local_text(
         })
 }
 
+/// Write `bytes` to the local `target` (the spelling the caller used is `path`, for the errors),
+/// through the guest when the target is a guest-native file this session may publish to and the
+/// running binary is the Windows host.
+///
+/// The guest write is the atomic temp-then-rename a Unix host performs natively, done by the
+/// runner: a Windows host opening the guest tree over UNC can carry no POSIX mode, so its own
+/// rename would reset an existing file to the 9P server's default mode — an executable losing
+/// `+x`, a `0600` secret coming back world-readable. The runner writes its temp file at the
+/// destination's own mode and renames it over, which is the whole of the difference here; the
+/// permission fence has already judged this target at this level before the call, and the runner
+/// re-admits it — under a grant on a managed session, under the session's confinement on a
+/// native one.
+///
+/// A target the guest route does not reach — not in this distribution, not under a workspace
+/// grant, a directory the runner refuses — is written locally, exactly as it was before the
+/// route existed. Only a target that resolves to a routed destination but whose publish the
+/// runner refused is an error rather than a fallback: falling back to the UNC write would
+/// silently reset the mode the route exists to keep.
+#[cfg(windows)]
+async fn write_local_bytesby_route(
+    site: &crate::session::ToolSite,
+    cancellation: &tokio_util::sync::CancellationToken,
+    target: &Path,
+    path: &str,
+    bytes: &[u8],
+    _tool_name: &str,
+) -> std::result::Result<(), String> {
+    let lease = site.permission.lease();
+    let level = lease.level;
+    if !matches!(level, Permission::Workspace | Permission::Unrestricted) {
+        return write_file_bytes(target, bytes)
+            .await
+            .map_err(|error| error.to_string());
+    }
+    if let Some(target_arc) = site.wsl.get()
+        && let Some((workspace, relative)) = guest_publish_destination(&target_arc, target)
+    {
+        let stop = meka_base::process::Stop::Graceful(cancellation);
+        let published = tokio::select! {
+            biased;
+            () = lease.revoked() => {
+                return Err(format!(
+                    "failed to write '{path}': permission was lowered while the guest write ran"
+                ));
+            }
+            () = cancellation.cancelled() => {
+                return Err("interrupted".to_owned());
+            }
+            published = meka_base::sandbox::wsl_host::publish_file(
+                &target_arc,
+                &workspace,
+                &relative,
+                bytes,
+                level,
+                Some(stop),
+            ) => published,
+        };
+        return published
+            .map(|_entry| ())
+            .map_err(|error| format!("failed to write '{path}': {error:#}"));
+    }
+    if let Some(native) = site.native_wsl.get()
+        && let Some(destination) = guest_native_publish_destination(site, &native, target)
+    {
+        let (working_directory, relative, confinement) = destination;
+        let stop = meka_base::process::Stop::Graceful(cancellation);
+        let published = tokio::select! {
+            biased;
+            () = lease.revoked() => {
+                return Err(format!(
+                    "failed to write '{path}': permission was lowered while the guest write ran"
+                ));
+            }
+            () = cancellation.cancelled() => {
+                return Err("interrupted".to_owned());
+            }
+            published = meka_base::sandbox::wsl_host::publish_file_native(
+                &native,
+                &working_directory,
+                &confinement,
+                &relative,
+                bytes,
+                level,
+                Some(stop),
+            ) => published,
+        };
+        return published
+            .map(|_entry| ())
+            .map_err(|error| format!("failed to write '{path}': {error:#}"));
+    }
+    write_file_bytes(target, bytes)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The native publish `target` rides, when its canonical UNC spelling names a file in this
+/// distribution beneath the session's working directory: the working directory in guest
+/// spelling, the validated components beneath it, and the session's confinement translated into
+/// guest spelling — the same translation `shell_execute`'s native route performs, so the write
+/// is admitted under exactly the boundary a native command there would run under.
+///
+/// A target outside the working directory, in another distribution, or over a component no
+/// transfer could carry names no destination and the write stays local.
+#[cfg(windows)]
+fn guest_native_publish_destination(
+    site: &crate::session::ToolSite,
+    native: &meka_base::subshell::Target,
+    target: &Path,
+) -> Option<(String, Vec<String>, meka_base::subshell::NativeCommand)> {
+    let directory = meka_base::paths::WslDirectory::from_run_directory(target).ok()??;
+    if directory.distribution() != native.distribution() {
+        return None;
+    }
+    let cwd = meka_base::paths::WslDirectory::from_run_directory(&site.cwd.get()).ok()??;
+    if cwd.distribution() != native.distribution() {
+        return None;
+    }
+    let guest = directory.guest_path();
+    let root = cwd.guest_path();
+    let relative = guest
+        .strip_prefix(root)
+        .and_then(|suffix| suffix.strip_prefix('/'))
+        .filter(|tail| !tail.is_empty())?
+        .split('/')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if relative
+        .iter()
+        .any(|component| !meka_base::subshell::is_transfer_component(component))
+    {
+        return None;
+    }
+    let guest_path = |path: &Path| -> Option<std::path::PathBuf> {
+        meka_base::paths::WslDirectory::from_run_directory(path)
+            .ok()
+            .flatten()
+            .map(|directory| std::path::PathBuf::from(directory.guest_path()))
+    };
+    let scope = site.write_scope(
+        meka_base::workspace::WriteLocks::default(),
+        &meka_base::paths::Directories::new(None, None),
+    );
+    let confinement = meka_base::sandbox::Confinement::resolve(
+        true,
+        site.permission.lease().level,
+        &scope,
+        &site.read_scope(),
+        &site.cwd,
+        site.network,
+    );
+    let writable: Vec<std::path::PathBuf> = confinement
+        .writable()
+        .iter()
+        .filter_map(|path| guest_path(path))
+        .collect();
+    let readable: Option<Vec<std::path::PathBuf>> = confinement
+        .readable()
+        .map(|roots| roots.iter().filter_map(|path| guest_path(path)).collect());
+    Some((
+        root.to_owned(),
+        relative,
+        meka_base::subshell::NativeCommand {
+            backend: native.sandbox_backend(),
+            writable,
+            readable,
+        },
+    ))
+}
+
+/// The guest workspace and components `target` publishes under, when its canonical Windows
+/// spelling names a file in this distribution beneath a workspace grant. The grant is matched in
+/// guest spelling, so the case the volume stores and the case the grant spells need not agree to
+/// name the same directory.
+///
+/// The UNC spelling is read, not canonicalized again: the caller hands over a path it already
+/// resolved and fenced, and re-resolving it here would ask the 9P server for a second walk whose
+/// only answer is the same name. A path that is not a WSL directory, is in another distribution,
+/// or is not beneath a workspace grant names no destination and the write stays local.
+#[cfg(windows)]
+fn guest_publish_destination(
+    target: &meka_base::subshell::Target,
+    path: &Path,
+) -> Option<(String, Vec<String>)> {
+    let directory = meka_base::paths::WslDirectory::from_run_directory(path).ok()??;
+    if directory.distribution() != target.distribution() {
+        return None;
+    }
+    let guest = directory.guest_path();
+    // The workspace grant with the most components beneath the file: the longest guest root is
+    // the one the host admitted as the file's directory, as the managed route's own selection
+    // judges it.
+    let workspace = target
+        .workspace_grants()
+        .iter()
+        .filter(|root| {
+            guest == **root
+                || guest
+                    .strip_prefix(root.as_str())
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+        .max_by_key(|root| root.len())?
+        .clone();
+    let relative = guest
+        .strip_prefix(&workspace)
+        .and_then(|suffix| suffix.strip_prefix('/'))
+        .filter(|tail| !tail.is_empty())?
+        .split('/')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if relative
+        .iter()
+        .any(|component| !meka_base::subshell::is_transfer_component(component))
+    {
+        return None;
+    }
+    Some((workspace, relative))
+}
+
+/// Write `bytes` to `target` locally: the guest route when it reaches the target on a Windows
+/// host, the host's own atomic write everywhere else. This is the one definition of "write these
+/// bytes to this path" the local write tools share, so `file_write`, `file_edit` and
+/// `scratchpad_save_file` cannot disagree about which filesystem a guest-native file lands on.
+#[cfg(windows)]
+pub(super) async fn write_local_bytes(
+    site: &crate::session::ToolSite,
+    cancellation: &tokio_util::sync::CancellationToken,
+    target: &Path,
+    path: &str,
+    bytes: &[u8],
+    tool_name: &str,
+) -> std::result::Result<(), String> {
+    write_local_bytesby_route(site, cancellation, target, path, bytes, tool_name).await
+}
+
+#[cfg(not(windows))]
+pub(super) async fn write_local_bytes(
+    _site: &crate::session::ToolSite,
+    _cancellation: &tokio_util::sync::CancellationToken,
+    target: &Path,
+    _path: &str,
+    bytes: &[u8],
+    _tool_name: &str,
+) -> std::result::Result<(), String> {
+    let _ = _tool_name;
+    write_file_bytes(target, bytes)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Write `content` to `target` through `route`, returning the route the write *actually* took.
 ///
 /// The returned route is not always the one passed in: a client that answers the write
 /// [`Delegation::Local`] leaves it on disk. The disclosure has to be built from what happened
 /// rather than from what was planned, or that case reports nothing while being the one where the
 /// client holds a buffer the write has just diverged from.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one write's route, target, content, tool name and stop are its call's own facts"
+)]
 async fn apply_write(
+    site: &crate::session::ToolSite,
     files: &Arc<dyn meka_base::ports::Files>,
     route: FileRoute,
     target: &Path,
     path: &str,
     content: &str,
     tool_name: &str,
+    cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<FileRoute> {
     if route.is_delegated() {
         match files.write(target, content).await {
@@ -1019,12 +1274,25 @@ async fn apply_write(
         }
     }
 
-    write_file_bytes(target, content.as_bytes())
-        .await
-        .map_err(|error| MekaError::ToolExecution {
-            tool_name: tool_name.to_string(),
-            message: format!("failed to write '{path}': {error}"),
-        })?;
+    write_local_bytes(
+        site,
+        cancellation,
+        target,
+        path,
+        content.as_bytes(),
+        tool_name,
+    )
+    .await
+    .map_err(|error| {
+        if error == "interrupted" {
+            MekaError::Interrupted
+        } else {
+            MekaError::ToolExecution {
+                tool_name: tool_name.to_string(),
+                message: error,
+            }
+        }
+    })?;
 
     Ok(match route {
         FileRoute::Delegated => FileRoute::LocalWriteUnsupported,
@@ -1641,12 +1909,14 @@ impl Tool for EditFileTool {
         // Write back through whichever filesystem produced `content`. Re-deciding here instead of
         // reusing the route is what would let a diff taken from the editor's buffer land on disk.
         let route = apply_write(
+            &self.site,
             &context.files,
             route,
             &canonical,
             &path,
             &new_content,
             "file_edit",
+            &context.cancellation,
         )
         .await?;
 
@@ -1932,12 +2202,14 @@ impl Tool for WriteFileTool {
 
         // Write through whichever filesystem the probe selected. Same shape as `file_edit`.
         let route = apply_write(
+            &self.site,
             &context.files,
             route,
             &target,
             &path,
             &content,
             "file_write",
+            &context.cancellation,
         )
         .await?;
 
