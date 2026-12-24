@@ -2249,9 +2249,111 @@ fn a_failed_tool_result_carries_no_is_error_key() {
     assert_eq!(tool_message["content"], "Error: no such file");
 }
 
+fn session_header_provider(local: std::net::SocketAddr) -> OpenAiChatCompletionsProvider {
+    let headers: reqwest::header::HeaderMap = [(
+        reqwest::header::HeaderName::from_static("commandcode-session-id"),
+        reqwest::header::HeaderValue::from_static("${session-id}"),
+    )]
+    .into_iter()
+    .collect();
+    OpenAiChatCompletionsProvider::from_settings(
+        "test-key".to_string(),
+        crate::ProviderBuilder::new(
+            meka_base::config::Backend::OpenAiChatCompletions,
+            meka_store::AuthCredential::ApiKey("test-key".to_string()),
+            "kimi-k3".to_string(),
+        )
+        .base_url(Some(format!("http://{local}")))
+        .headers(headers),
+    )
+    .expect("provider")
+}
+
+/// A completion whose `headers` state `${session-id}` under a gateway's own header name
+/// stamps the conversation's id there; it is the one fact that makes the gateway accept the
+/// request at all.
+#[tokio::test]
+async fn a_completion_carries_the_session_from_a_custom_header() {
+    let (local, head_receiver) = crate::mock_endpoint_capturing_the_head().await;
+    let provider = session_header_provider(local);
+    let session_id = uuid::Uuid::new_v4();
+    // The refusal is the point of the mock, not of the test.
+    if provider
+        .complete(
+            CompletionRequest::new("", &[Message::user("hello")], &[]).attributed(
+                crate::Attribution {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                },
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .is_ok()
+    {
+        panic!("a 400 from the endpoint must not read as a completed completion");
+    }
+    let head = head_receiver.await.expect("the mock saw the request");
+    assert!(
+        head.lines()
+            .any(|line| line == format!("commandcode-session-id: {session_id}")),
+        "the completion must carry the session; head:\n{head}"
+    );
+}
+
+/// The streaming path stamps the same header; the two request sites must not drift.
+#[tokio::test]
+async fn a_stream_carries_the_session_from_a_custom_header() {
+    let (local, head_receiver) = crate::mock_endpoint_capturing_the_head().await;
+    let provider = session_header_provider(local);
+    let session_id = uuid::Uuid::new_v4();
+    let (sender, _receiver) = mpsc::channel(8);
+    if let Ok(()) = provider
+        .stream(
+            CompletionRequest::new("", &[Message::user("hello")], &[]).attributed(
+                crate::Attribution {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                },
+            ),
+            sender,
+            CancellationToken::new(),
+        )
+        .await
+    {
+        panic!("a 400 from the endpoint must not read as a completed stream");
+    }
+    let head = head_receiver.await.expect("the mock saw the request");
+    assert!(
+        head.lines()
+            .any(|line| line == format!("commandcode-session-id: {session_id}")),
+        "the stream must carry the session; head:\n{head}"
+    );
+}
+
+/// A request with no session to substitute refuses the send rather than going out bare: the
+/// gateway would refuse it too, and a placeholder sent as written would group every
+/// sessionless request into one conversation.
+#[tokio::test]
+async fn a_sessionless_request_is_refused_rather_than_sent_bare() {
+    let (local, _head_receiver) = crate::mock_endpoint_capturing_the_head().await;
+    let provider = session_header_provider(local);
+    let refused = provider
+        .complete(
+            CompletionRequest::new("", &[Message::user("hello")], &[]),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("no session, no send");
+    assert!(
+        refused.to_string().contains("needs a session id"),
+        "{refused}"
+    );
+}
+
 /// The generic backend sends what it always sent: no session header, no Meka user agent.
 #[tokio::test]
-async fn a_generic_chat_completions_request_carries_neither_gateway_header() {
+async fn a_generic_chat_completions_request_carries_no_session_header() {
     let (local, head_receiver) = crate::mock_endpoint_capturing_the_head().await;
     let provider = OpenAiChatCompletionsProvider::from_settings(
         "test-key".to_string(),

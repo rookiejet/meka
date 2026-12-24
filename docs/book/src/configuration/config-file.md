@@ -278,18 +278,20 @@ device_id = "your-stable-id-here"
 
 `anthropic-messages`, `openai-chat-completions` and `openai-responses` only. Header entries every
 request the account's profiles make carries, as written: a tracing id, a gateway's routing key,
-anything else
-the endpoint reads and Meka has no field for. Each key is a header name and its value a header
-value, an empty one sent empty rather than dropped. A name Meka writes on the request itself is
-refused when the config loads and by every command that writes an account or a profile, naming the
-name; Meka reserves the header names it writes on that backend, so what is refused follows the wire
-the backend speaks.
+anything else the endpoint reads and Meka has no field for. Each key is a header name and its
+value a header value, an empty one sent empty rather than dropped. A name Meka writes on the
+request itself is refused when the config loads and by every command that writes an account or a
+profile, naming the name; Meka reserves the header names it writes on that backend, so what is
+refused follows the wire the backend speaks.
 
 A profile's own `headers` table joins this one: a name both state goes out with the profile's
 value, in the account's position. Values may hold a secret, so listings and the HTTP API show the
 names alone. A `${VAR}` or `${VAR:-default}` in a value resolves against Meka's environment as
 the request is assembled; one that cannot resolve refuses the send rather than going out as its
-placeholder.
+placeholder. The one exception is `${session-id}`, which is not an env var: it is replaced on
+each request with the id of the session the request serves, so a gateway that reads one stable
+id per conversation takes it from whichever header name it expects, on any of the three backends. See
+[`headers`](#headers-1) on a profile for the gateways that need it, and the examples there.
 
 The two subscription backends send the official client's request and read no `headers`; a table on
 such an account is reported at startup and refused by `meka account add`. Set entries with
@@ -592,13 +594,45 @@ cyber_access_program = "daybreak_blue"
 `anthropic-messages`, `openai-chat-completions` and `openai-responses` only. Header entries every
 request the profile makes carries, joining the [account's](#headers) table: a name both state goes
 out with the profile's value. They ride every request to the model, compaction summaries and
-sub-agents on the
-profile included. A name Meka writes on the request itself is refused when the config loads and by
-every command that writes a profile, naming the name; Meka reserves the header names it writes
-on that backend, so what is refused follows the wire the backend speaks. Values may hold a
-secret, so listings and the HTTP API show the names alone. A `${VAR}` or
+sub-agents on the profile included. A name Meka writes on the request itself is refused when the
+config loads and by every command that writes a profile, naming the name; Meka reserves the
+header names it writes on that backend, so what is refused follows the wire the backend speaks.
+Values may hold a secret, so listings and the HTTP API show the names alone. A `${VAR}` or
 `${VAR:-default}` in a value resolves against Meka's environment as the request is assembled; one
 that cannot resolve refuses the send rather than going out as its placeholder.
+
+`${session-id}` is the one reference that is not taken from the environment. It is replaced on
+each request with the id of the session the request serves — the same id across a resume, and a
+sub-agent's own id on its requests — so a gateway that requires one stable value per conversation
+reads it from whichever header name it expects. A request with no session, which only Meka's own
+side queries make, takes the reference's `${session-id:-default}` default where one is stated
+and refuses the send where it is not, rather than sending the placeholder as one shared
+conversation's id. Two gateways that need it, reached on the generic backends:
+
+```toml
+# Command Code's Provider API requires `CommandCode-Session-Id` on every
+# request, one stable value per conversation.
+[accounts.commandcode]
+backend  = "anthropic-messages"
+base_url = "https://api.commandcode.ai/provider/v1"
+
+[accounts.commandcode.headers]
+commandcode-session-id = "${session-id}"
+
+# OpenCode Go's gateway requires the same id in `x-opencode-session`; state
+# its endpoint as the account's `base_url`.
+[accounts.oc-go]
+backend  = "openai-chat-completions"
+base_url = "https://opencode.ai/zen/go/v1"
+
+[accounts.oc-go.headers]
+x-opencode-session = "${session-id}"
+```
+
+The header may sit on the account, as above, or on a profile; a profile's entry replaces the
+account's under the same name. Either gateway also accepts the other spellings its docs list —
+`x-session-id`, `session-id` and the rest — because the name is the user's to state; only the
+value is substituted.
 
 The two subscription backends read no `headers`, because their request is the official client's; a
 table on such a profile is reported at startup and refused by `meka profile add` and

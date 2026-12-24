@@ -1499,12 +1499,25 @@ impl Tool for ScratchpadSaveFileTool {
         }
 
         let byte_count = content.len();
-        super::file::write_file_bytes(&target, content.as_bytes())
-            .await
-            .map_err(|error| MekaError::ToolExecution {
-                tool_name: "scratchpad_save_file".to_string(),
-                message: format!("failed to write '{path}': {error}"),
-            })?;
+        super::file::write_local_bytes(
+            &self.site,
+            &context.cancellation,
+            &target,
+            &path,
+            content.as_bytes(),
+            "scratchpad_save_file",
+        )
+        .await
+        .map_err(|error| {
+            if error == "interrupted" {
+                MekaError::Interrupted
+            } else {
+                MekaError::ToolExecution {
+                    tool_name: "scratchpad_save_file".to_string(),
+                    message: error,
+                }
+            }
+        })?;
 
         // Stamped like any other write Meka performs, so the next `file_write` or `file_edit` on
         // this path does not mistake Meka's own bytes for someone else's. `FileRoute::Local`

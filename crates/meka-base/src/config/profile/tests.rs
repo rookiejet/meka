@@ -207,6 +207,94 @@ fn a_header_reference_resolves_where_a_request_goes_out_and_fails_closed() {
     );
 }
 
+/// `${session-id}` is not an env reference: env expansion leaves it as written, default and
+/// all, and the per-request expansion substitutes the session it is given, falls to the stated
+/// default without one, and refuses a value that states neither rather than sending the
+/// placeholder as a shared conversation's id. A gateway therefore reads one stable id per
+/// conversation out of whichever header name the user states, on any API-key backend.
+#[test]
+fn a_session_id_reference_is_preserved_then_substituted_per_request() {
+    let values = std::collections::HashMap::from([("MEKA_TEST_HEADERS_VAR", "resolved")]);
+    let map_of = |text: &str| {
+        let map: reqwest::header::HeaderMap = [(
+            reqwest::header::HeaderName::from_static("x-ride"),
+            reqwest::header::HeaderValue::from_str(text).expect("a header value"),
+        )]
+        .into_iter()
+        .collect();
+        expand_request_headers(&map, |name| values.get(name).copied().map(str::to_owned))
+            .expect("resolves")
+    };
+    let preserved = map_of(
+        "${MEKA_TEST_HEADERS_VAR}:${session-id}:${session-id:-fallback}:${MEKA_TEST_HEADERS_UNSET:-plain}",
+    );
+    assert_eq!(
+        preserved
+            .get("x-ride")
+            .and_then(|value| value.to_str().ok()),
+        Some("resolved:${session-id}:${session-id:-fallback}:plain"),
+        "env names resolve here; the session reference is the request's to fill"
+    );
+    assert_eq!(
+        expand_session_headers(&preserved, Some("uuid-1"))
+            .expect("substitutes")
+            .get("x-ride")
+            .and_then(|value| value.to_str().ok()),
+        Some("resolved:uuid-1:uuid-1:plain"),
+        "every occurrence takes the session, wherever it stands in the value"
+    );
+    assert_eq!(
+        expand_session_headers(&preserved, None).expect_err("no session, no send"),
+        "the value of `headers.x-ride` needs a session id (`${session-id}`) but this request \
+         has none"
+    );
+    let defaulted = map_of("${session-id:-fallback}/${session-id:-}");
+    assert_eq!(
+        expand_session_headers(&defaulted, None)
+            .expect("defaults")
+            .get("x-ride")
+            .and_then(|value| value.to_str().ok()),
+        Some("fallback/"),
+        "a stated default, empty included, covers a request with no session"
+    );
+    assert_eq!(
+        expand_session_headers(&defaulted, Some("uuid-2"))
+            .expect("substitutes")
+            .get("x-ride")
+            .and_then(|value| value.to_str().ok()),
+        Some("uuid-2/uuid-2"),
+        "the session beats the default where both are present"
+    );
+    // A non-session reference that reaches this stage arrived inside an env var's value, already
+    // resolved as far as this header is concerned: it goes out as written.
+    let literal: reqwest::header::HeaderMap = [(
+        reqwest::header::HeaderName::from_static("x-ride"),
+        reqwest::header::HeaderValue::from_static("${OTHER}"),
+    )]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        expand_session_headers(&literal, Some("uuid-3"))
+            .expect("leaves it")
+            .get("x-ride")
+            .and_then(|value| value.to_str().ok()),
+        Some("${OTHER}")
+    );
+    // A malformed session reference is refused here as anywhere: the grammar has no reading of
+    // a default that opens another reference, at either stage.
+    let malformed: reqwest::header::HeaderMap = [(
+        reqwest::header::HeaderName::from_static("x-ride"),
+        reqwest::header::HeaderValue::from_static("${session-id:-${OTHER}}"),
+    )]
+    .into_iter()
+    .collect();
+    let refused = expand_request_headers(&malformed, |_| None).expect_err("malformed");
+    assert!(
+        refused.contains("which is not a `${VAR}` or `${VAR:-default}` reference"),
+        "{refused}"
+    );
+}
+
 /// A `Debug` print of anything holding request headers names them and counts them, never
 /// prints a value: the resolved settings derive `Debug`, and a value may hold a secret.
 #[test]

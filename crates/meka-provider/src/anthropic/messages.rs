@@ -252,18 +252,18 @@ impl shared::ClaudeBackend for AnthropicMessagesProvider {
         _has_tools: bool,
         declares_deferred: bool,
         stream: bool,
-        _attribution: &crate::Attribution,
+        attribution: &crate::Attribution,
     ) -> Result<reqwest::RequestBuilder> {
         let request = if stream {
             request.header("accept-encoding", "identity")
         } else {
             request
         };
-        let mut request = self.apply_headers(request, declares_deferred);
-        for (name, value) in &self.headers {
-            request = request.header(name.clone(), value.clone());
-        }
-        Ok(request)
+        crate::apply_request_headers(
+            self.apply_headers(request, declares_deferred),
+            attribution,
+            &self.headers,
+        )
     }
 }
 

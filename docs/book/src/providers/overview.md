@@ -106,6 +106,15 @@ Three backends, two protocols:
 
 The first two differ by protocol; the last two differ only by auth and endpoint.
 
+## Gateways that require a session header
+
+Some gateways require every request to carry one stable session id per conversation — CommandCode's
+Provider API (`CommandCode-Session-Id`) and OpenCode Go (`x-opencode-session`) among them. Meka
+has no backend of its own for them: state the gateway's endpoint as the account's `base_url` on
+the generic backend that speaks its protocol, and the id in whichever header name it expects,
+with `${session-id}` as the value. See [`headers`](../configuration/config-file.md) in the config
+file reference for both.
+
 ## Streaming vs non-streaming
 
 By default, Meka uses streaming mode: tokens appear in the terminal as they are generated. Use `--no-stream` to wait for the complete response before displaying it.

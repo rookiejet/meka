@@ -59,14 +59,23 @@ pub(crate) fn add_parameters(
 /// name the builder also writes goes out beside its value instead of replacing it; a configured
 /// name may never be one the builder writes, which the config door refuses before a request is
 /// built.
+///
+/// A `${session-id}` in a value is replaced by the session `attribution` names, as
+/// [`meka_base::config::expand_session_headers`] states it: the session belongs to the request,
+/// so no provider reused across sessions can hold the substituted value. A value that cannot be
+/// substituted refuses the request rather than going out bare.
 pub(crate) fn apply_request_headers(
     mut request: reqwest::RequestBuilder,
+    attribution: &Attribution,
     headers: &reqwest::header::HeaderMap,
-) -> reqwest::RequestBuilder {
-    for (name, value) in headers {
+) -> Result<reqwest::RequestBuilder> {
+    let session_id = attribution.session_id.map(|id| id.to_string());
+    let headers = meka_base::config::expand_session_headers(headers, session_id.as_deref())
+        .map_err(MekaError::Provider)?;
+    for (name, value) in &headers {
         request = request.header(name.clone(), value.clone());
     }
-    request
+    Ok(request)
 }
 /// The parameters each builder test sends: a number and an object, beside Meka's own fields.
 #[cfg(test)]
@@ -214,6 +223,7 @@ pub(crate) fn assert_writes_its_reserved_headers(backend: meka_base::config::Bac
         "{backend} reserves the headers its builder writes; head:\n{head}"
     );
 }
+
 /// Pay-as-you-go / extra-usage (overage credits) state. Normalized from Anthropic's `extra_usage` +
 /// `spend` blocks and Codex's `credits` + `spend_control` blocks; every numeric field is optional
 /// because the two providers report different subsets.

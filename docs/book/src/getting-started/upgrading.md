@@ -87,6 +87,22 @@ still says which that is. Each named distribution needs its own trusted runner w
 table's `runner` path has one, as before. `GET /v1/info` states the list under
 `working_directory_targets.wsl.distributions`; the singular `distribution` member is gone.
 
+**The `opencode-go*` backends are removed.** Reach OpenCode Go on the generic backend that
+speaks the model's protocol, naming the gateway as `base_url` and its required session header
+in `headers`, where `${session-id}` is replaced with the session's id on each request:
+
+```toml
+[accounts.oc-go]
+backend  = "openai-chat-completions"   # or openai-responses, anthropic-messages
+base_url = "https://opencode.ai/zen/go/v1"
+
+[accounts.oc-go.headers]
+x-opencode-session = "${session-id}"
+```
+
+Profiles on the account keep their models and settings. `meka account usage` no longer reports
+OpenCode Go's subscription windows, which generic backends do not expose.
+
 ## 0.96 to 0.97
 
 The store moves forward on its first open, behind the automatic backup: a turn or a compaction can

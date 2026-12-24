@@ -255,6 +255,54 @@ fn an_unconfigured_effort_omits_the_effort() {
     assert!(body.get("instructions").is_none(), "{body}");
 }
 
+/// A stream whose `headers` state `${session-id}` under a gateway's own header name stamps
+/// the conversation's id there (both `complete` and `stream` route through
+/// `authenticated_request`, so one wire test covers the shared site).
+#[tokio::test]
+async fn a_responses_stream_carries_the_session_from_a_custom_header() {
+    let (local, head_receiver) = crate::mock_endpoint_capturing_the_head().await;
+    let headers: reqwest::header::HeaderMap = [(
+        reqwest::header::HeaderName::from_static("x-session-id"),
+        reqwest::header::HeaderValue::from_static("${session-id}"),
+    )]
+    .into_iter()
+    .collect();
+    let provider = OpenAiResponsesProvider::from_settings(
+        "test-key".to_string(),
+        crate::ProviderBuilder::new(
+            meka_base::config::Backend::OpenAiResponses,
+            meka_store::AuthCredential::ApiKey("test-key".to_string()),
+            "gpt-5.6-luna".to_string(),
+        )
+        .base_url(Some(format!("http://{local}")))
+        .headers(headers),
+    )
+    .expect("provider");
+    let session_id = uuid::Uuid::new_v4();
+    let (sender, _receiver) = mpsc::channel(8);
+    if let Ok(()) = provider
+        .stream(
+            CompletionRequest::new("", &[Message::user("hello")], &[]).attributed(
+                crate::Attribution {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                },
+            ),
+            sender,
+            CancellationToken::new(),
+        )
+        .await
+    {
+        panic!("a 400 from the endpoint must not read as a completed stream");
+    }
+    let head = head_receiver.await.expect("the mock saw the request");
+    assert!(
+        head.lines()
+            .any(|line| line == format!("x-session-id: {session_id}")),
+        "the stream must carry the session; head:\n{head}"
+    );
+}
+
 /// The generic backend sends what it always sent.
 #[tokio::test]
 async fn a_generic_responses_request_carries_no_session_header() {

@@ -728,6 +728,13 @@ fn check_request_headers(
     }
     Ok(())
 }
+/// The name `${session-id}` in a request header's value references instead of an env var: the id
+/// of the session the request serves, replaced where the request goes out by
+/// [`expand_session_headers`]. It is a builtin of the `headers` tables alone, so the same name in
+/// any other string Meka expands is an ordinary env reference, and an env var of this name never
+/// supplies a header.
+pub const SESSION_ID_VARIABLE: &str = "session-id";
+
 /// The request's `headers` with every `${VAR}` reference in a value resolved against `lookup`, or
 /// the first reference that stopped it.
 ///
@@ -735,7 +742,8 @@ fn check_request_headers(
 /// as the placeholder where a credential was meant. Asked where a request goes out, by the
 /// provider assembly, so a config that cannot expand here has already been accepted as the file's
 /// terms by [`request_headers`]. The lookup is a value the host supplies, rather than a process
-/// read here: only `main` reads the process environment.
+/// read here: only `main` reads the process environment. A `${session-id}` reference is the one
+/// exception: it is left as written for [`expand_session_headers`] to substitute per request.
 pub fn expand_request_headers<F>(
     headers: &reqwest::header::HeaderMap,
     lookup: F,
@@ -771,12 +779,12 @@ where
 {
     let mut expanded = reqwest::header::HeaderMap::new();
     for (name, value) in entries {
-        // Every value reached this map as a config string, so it is visible ASCII; one that did
-        // not is Meka's own bug rather than the user's configuration.
-        let text = value.to_str().map_err(|error| {
-            format!("the value of `headers.{name}` is not a header value: {error}")
-        })?;
-        let expansion = crate::config::expand_env_vars(text, &mut lookup);
+        let text = header_value_text(name, value)?;
+        // `${session-id}` is preserved as written, default and all: its value is the request's
+        // session, which a provider built once and cached cannot hold, so it is substituted where
+        // each request goes out (see `expand_session_headers`). Every other name resolves here.
+        let expansion =
+            crate::config::expand_env_vars_preserving(text, &mut lookup, &[SESSION_ID_VARIABLE]);
         if let Some(reference) = expansion.malformed.first() {
             return Err(format!(
                 "the value of `headers.{name}` holds `{reference}`, which is not a `${{VAR}}` or \
@@ -789,6 +797,93 @@ where
             ));
         }
         let value = reqwest::header::HeaderValue::from_str(&expansion.text)
+            .map_err(|_| format!("the value of `headers.{name}` is not a header value"))?;
+        expanded.insert(name.clone(), value);
+    }
+    Ok(expanded)
+}
+/// One header value as text. Every value reached this map as a config string, so it is visible
+/// ASCII; one that did not is Meka's own bug rather than the user's configuration.
+fn header_value_text<'a>(
+    name: &reqwest::header::HeaderName,
+    value: &'a reqwest::header::HeaderValue,
+) -> std::result::Result<&'a str, String> {
+    value
+        .to_str()
+        .map_err(|error| format!("the value of `headers.{name}` is not a header value: {error}"))
+}
+/// The request's `headers` with every `${session-id}` reference in a value replaced by
+/// `session_id`, or why a value cannot go out with it.
+///
+/// The second half of [`expand_request_headers`], asked where each request goes out because the
+/// session belongs to the request, not to the provider a whole process reuses: a gateway reading
+/// one stable id per conversation (CommandCode's `CommandCode-Session-Id`, OpenCode's
+/// `x-opencode-session`) takes it from a header the user names, on any API-key backend. Every
+/// other byte of a value is left as [`expand_request_headers`] resolved it. A reference with no
+/// session to substitute falls to its `${session-id:-default}` default where it states one, and
+/// refuses the request where it does not, rather than sending the placeholder as one shared
+/// conversation's id.
+pub fn expand_session_headers(
+    headers: &reqwest::header::HeaderMap,
+    session_id: Option<&str>,
+) -> std::result::Result<reqwest::header::HeaderMap, String> {
+    let mut expanded = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        let text = header_value_text(name, value)?;
+        let mut substituted = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes.get(i) != Some(&b'$') || bytes.get(i + 1) != Some(&b'{') {
+                // As in `expand_env_vars`: `i` is on a char boundary, so the whole scalar goes.
+                let rest = &text[i..];
+                #[allow(
+                    clippy::expect_used,
+                    reason = "the `while i < bytes.len()` guard keeps `rest` non-empty"
+                )]
+                let ch = rest.chars().next().expect("non-empty slice");
+                substituted.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            let start = i + 2;
+            let Some(end_offset) = bytes.iter().skip(start).position(|&b| b == b'}') else {
+                // Unterminated: `expand_request_headers` refuses these in a stated value, so one
+                // here arrived inside an env var's value and goes out as written.
+                substituted.push_str(&text[i..]);
+                break;
+            };
+            let end = start + end_offset;
+            let reference = &text[i..=end];
+            let body = &text[start..end];
+            let (var_name, default) = match body.split_once(":-") {
+                Some((name, def)) => (name.trim(), Some(def)),
+                None => (body.trim(), None),
+            };
+            if var_name != SESSION_ID_VARIABLE {
+                substituted.push_str(reference);
+            } else if default.is_some_and(|def| def.contains("${")) {
+                return Err(format!(
+                    "the value of `headers.{name}` holds `{reference}`, which is not a `${{VAR}}` \
+                     or `${{VAR:-default}}` reference"
+                ));
+            } else {
+                match session_id {
+                    Some(session_id) => substituted.push_str(session_id),
+                    None => match default {
+                        Some(def) => substituted.push_str(def),
+                        None => {
+                            return Err(format!(
+                                "the value of `headers.{name}` needs a session id \
+                                 (`${{{SESSION_ID_VARIABLE}}}`) but this request has none"
+                            ));
+                        }
+                    },
+                }
+            }
+            i = end + 1;
+        }
+        let value = reqwest::header::HeaderValue::from_str(&substituted)
             .map_err(|_| format!("the value of `headers.{name}` is not a header value"))?;
         expanded.insert(name.clone(), value);
     }

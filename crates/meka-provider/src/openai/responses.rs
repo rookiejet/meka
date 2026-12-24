@@ -190,17 +190,18 @@ impl ResponsesBackend for OpenAiResponsesProvider {
     async fn authenticated_request(
         &self,
         request: reqwest::RequestBuilder,
-        _attribution: &crate::Attribution,
+        attribution: &crate::Attribution,
     ) -> Result<reqwest::RequestBuilder> {
-        Ok(crate::apply_request_headers(
+        crate::apply_request_headers(
             request
                 .header("Authorization", meka_base::text::bearer(&self.api_key))
                 .header("Accept", "text/event-stream")
                 // Identity: an SSE body that fails in the decompressor looks exactly
                 // like one the gateway truncated.
                 .header("accept-encoding", "identity"),
+            attribution,
             &self.headers,
-        ))
+        )
     }
 }
 

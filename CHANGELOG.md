@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The append renderer (`--renderer append`).
 - The append composer: status row, bracketed paste, working row.
 - Append mode folds MCP progress and completes slash commands.
-- Custom request `headers` on accounts and profiles.
+- Custom request `headers` on accounts and profiles, with `${session-id}` in a value substituted
+  with the serving session's id on each request.
 - A session header that sends empty, a refusal when it cannot expand.
 - FreeBSD: `shell_execute` runs confined by `jailbrokerd` at `read`/`workspace`.
 - `[shell].jailbroker_socket` names the jailbroker daemon's socket.
@@ -39,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** the `opencode-go`, `opencode-go-responses` and `opencode-go-messages` backends are
+  removed. Reach OpenCode Go on the generic backend that speaks its protocol, with
+  `base_url = "https://opencode.ai/zen/go/v1"` and `x-opencode-session = "${session-id}"` in the
+  account's or profile's `headers`; `meka account usage` no longer reports its windows.
 - **Breaking:** a background stop is recorded intent; the row stays `stopping`.
 - **Breaking:** a WSL working directory opens on the native `wsl` shell, not under the
   `host` shell beside the managed route.
