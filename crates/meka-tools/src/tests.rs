@@ -447,6 +447,10 @@ async fn every_builtin_schema_converts_to_a_gemini_schema() {
     }
 
     for name in BUILTIN_TOOL_NAMES {
+        // Shared config can name the guest tools even on hosts that cannot register them.
+        if !cfg!(windows) && meka_base::subshell::is_tool(name) {
+            continue;
+        }
         assert!(
             swept.contains(*name),
             "{name} was never examined: `registry_with_every_builtin` does not register it"
