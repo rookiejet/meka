@@ -1732,8 +1732,9 @@ impl Backend {
             // A `google-ai-subscription` model id carries its tier (`gemini-4-neon-high`), so that
             // backend has no field for one.
             "effort" => !matches!(self, Self::GoogleAiSubscription),
-            // Chat Completions has no declaration to make, whatever endpoint speaks it.
-            "deferred_tools" => !matches!(self, Self::OpenAiChatCompletions),
+            // `native` alone turns on the backend, through
+            // [`Self::loads_deferred_tools_natively`]; `append` and `indirect` are taken
+            // everywhere, so no backend is turned away here.
             // Not the subscriptions: their request copies an official client's, against an
             // endpoint that cannot vary.
             "parameters" | "headers" => !self.is_subscription(),

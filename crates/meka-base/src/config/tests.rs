@@ -420,14 +420,16 @@ fn request_headers_keep_their_order_and_refuse_what_a_request_cannot_carry() {
     assert!(error.to_string().contains("integer"), "{error}");
 }
 
-/// `headers` is read by the six API-key backends alone; their reserved header lists name the
+/// `headers` is read by the four API-key backends alone; their reserved header lists name the
 /// headers every builder writes, while the subscriptions read none.
 #[test]
 fn headers_are_read_by_api_key_backends_alone() {
     for backend in Backend::ALL {
         let subscription = matches!(
             backend,
-            Backend::ClaudeSubscription | Backend::ChatGptSubscription
+            Backend::ClaudeSubscription
+                | Backend::ChatGptSubscription
+                | Backend::GoogleAiSubscription
         );
         assert_eq!(
             backend.reads_profile_key("headers"),
